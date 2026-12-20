@@ -1,0 +1,306 @@
+"""Music theory source of truth: everything here is computed by music21, not guessed by a model.
+
+The chat model receives this analysis as facts to explain. Chord symbols come from Claude
+vision (homr does not read them); music21 parses each one and derives its Roman numeral.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Literal
+
+from music21 import clef, converter, harmony, key, meter, note, stream, tempo
+from music21.musicxml.m21ToXml import GeneralObjectExporter
+from pydantic import BaseModel
+
+MAX_MEASURE_LINES = 120  # measures of note text sent to the chat model
+
+
+class ChordInfo(BaseModel):
+    measure: int | None
+    symbol: str
+    roman: str | None = None
+    pitches: list[str] = []
+
+
+class Analysis(BaseModel):
+    titles: list[str] = []
+    key_signature: str | None = None
+    estimated_key: str | None = None
+    key_confidence: float | None = None
+    time_signatures: list[str] = []
+    clefs: list[str] = []
+    measures: int = 0
+    first_measure: int = 0
+    last_measure: int = 0
+    notes: int = 0
+    rests: int = 0
+    pitch_range: str | None = None
+    quality: Literal["good", "fair", "poor"] = "poor"
+    wrong_length_measures: int = 0
+    chords: list[ChordInfo] = []
+    chords_aligned: bool = False
+    measure_text: list[str] = []
+    rotation_applied: int = 0
+    warnings: list[str] = []
+
+
+class PlaybackMeasure(BaseModel):
+    n: int  # measure number
+    start: float  # quarter notes from the start of the piece
+    dur: float
+
+
+class Playback(BaseModel):
+    """Note timings for the browser synth. Times are in quarter notes."""
+
+    tempo_bpm: int
+    measures: list[PlaybackMeasure]
+    events: list[tuple[float, float, int, int]]  # (start, duration, MIDI pitch, voice: 0 notes, 1 chord symbol)
+
+
+DEFAULT_TEMPO = 96
+
+
+def build_playback(score: stream.Score) -> Playback:
+    parts = list(score.parts) or [score]
+    measures = [
+        PlaybackMeasure(n=m.number, start=float(m.getOffsetInHierarchy(parts[0])), dur=float(m.duration.quarterLength))
+        for m in parts[0].getElementsByClass(stream.Measure)
+    ]
+    marks = list(score.flatten().getElementsByClass(tempo.MetronomeMark))
+    bpm = int(marks[0].getQuarterBPM() or DEFAULT_TEMPO) if marks else DEFAULT_TEMPO
+
+    events: list[tuple[float, float, int, int]] = []
+    for part in parts:
+        merged = part.stripTies()  # tied notes become one long note
+        chord_marks: list[tuple[float, harmony.ChordSymbol, float]] = []
+        for el in merged.recurse().notes:
+            start = float(el.getOffsetInHierarchy(merged))
+            if isinstance(el, harmony.ChordSymbol):
+                m = el.getContextByClass(stream.Measure)
+                bar_end = float(m.getOffsetInHierarchy(merged) + m.duration.quarterLength) if m else start + 4
+                chord_marks.append((start, el, bar_end))
+                continue
+            dur = float(el.duration.quarterLength)
+            if dur <= 0:  # grace notes
+                continue
+            for p in el.pitches:
+                events.append((start, dur, int(p.midi), 0))
+        # A chord symbol sounds until the next one, or the end of its bar.
+        chord_marks.sort(key=lambda c: c[0])
+        for i, (start, cs, bar_end) in enumerate(chord_marks):
+            end = min(chord_marks[i + 1][0] if i + 1 < len(chord_marks) else bar_end, bar_end)
+            midis = sorted(int(p.midi) for p in cs.pitches)
+            if not midis or end <= start:
+                continue
+            shift = 12 * max(0, (48 - midis[0] + 11) // 12) - 12 * max(0, (midis[-1] - 76 + 11) // 12)
+            events.extend((start, end - start, m + shift, 1) for m in midis)
+    events.sort(key=lambda e: (e[0], e[3], e[2]))
+    return Playback(tempo_bpm=bpm, measures=measures, events=events)
+
+
+@dataclass
+class Quality:
+    measures: int
+    wrong: int
+
+    @property
+    def wrong_ratio(self) -> float:
+        return self.wrong / self.measures if self.measures else 1.0
+
+    @property
+    def label(self) -> Literal["good", "fair", "poor"]:
+        r = self.wrong_ratio
+        return "good" if r < 0.15 else "fair" if r < 0.4 else "poor"
+
+
+def parse_musicxml(xml: str) -> stream.Score:
+    score = converter.parseData(xml, format="musicxml")
+    if not isinstance(score, stream.Score):
+        wrapper = stream.Score()
+        wrapper.insert(0, score)
+        score = wrapper
+    return score
+
+
+def _measures(score: stream.Score) -> list[stream.Measure]:
+    return list(score.parts[0].getElementsByClass(stream.Measure)) if score.parts else []
+
+
+def reading_quality(score: stream.Score) -> Quality:
+    """Count measures whose contents don't add up to the time signature: a cheap misread signal."""
+    measures = _measures(score)
+    wrong = 0
+    for m in measures:
+        ts = m.getContextByClass(meter.TimeSignature)
+        if ts is not None and abs(m.duration.quarterLength - ts.barDuration.quarterLength) > 0.01:
+            wrong += 1
+    return Quality(measures=len(measures), wrong=wrong)
+
+
+_DUR = {"whole": "w", "half": "h", "quarter": "q", "eighth": "8th", "16th": "16th", "32nd": "32nd"}
+
+
+def _note_text(n: note.GeneralNote) -> str:
+    d = _DUR.get(n.duration.type, n.duration.type) + "." * n.duration.dots
+    if n.isRest:
+        return f"rest {d}"
+    if n.isChord:
+        return "[" + " ".join(p.nameWithOctave for p in n.pitches) + f"] {d}"
+    return f"{n.pitch.nameWithOctave} {d}"
+
+
+def _key_sig_text(sharps: int) -> str:
+    ks = key.KeySignature(sharps)
+    count = "no sharps or flats" if sharps == 0 else f"{abs(sharps)} {'sharp' if sharps > 0 else 'flat'}{'s' if abs(sharps) > 1 else ''}"
+    return f"{count} ({ks.asKey('major').name} / {ks.asKey('minor').name})"
+
+
+def normalize_chord_symbol(symbol: str) -> str:
+    """Printed symbols → music21 figures: ♭/♯ glyphs, and a flat root written 'b' → '-'."""
+    s = symbol.strip().replace("♭", "b").replace("♯", "#").replace("Δ", "maj7").replace("ø", "m7b5")
+    s = s.replace("°", "dim")
+    s = re.sub(r"\+(?=\d)", "#", s)  # G7+5 → G7#5
+    s = s.replace("+", "aug")  # C+ → Caug
+    if len(s) >= 2 and s[0] in "ABCDEFG" and s[1] == "b":
+        s = s[0] + "-" + s[2:]
+    if "/" in s:  # slash bass note: "GM9/F#", "Bb7/F"
+        head, bass = s.split("/", 1)
+        if len(bass) >= 2 and bass[1] == "b":
+            bass = bass[0] + "-" + bass[2:]
+        s = f"{head}/{bass}"
+    return s
+
+
+_NUMERALS = ["I", "II", "III", "IV", "V", "VI", "VII"]
+_ROOT_RE = re.compile(r"^[A-G][-#]?")
+
+
+def jazz_roman(figure: str, cs: harmony.ChordSymbol, tonality: key.Key) -> str | None:
+    """Roman numeral in lead-sheet style: EbM7 in G → bVImaj7, Am7 → ii7, C#dim7 → #ivo7."""
+    root = cs.root()
+    degree, accidental = tonality.getScaleDegreeAndAccidentalFromPitch(root)
+    if degree is None:
+        return None
+    alter = accidental.alter if accidental is not None else 0
+    prefix = "b" * int(-alter) if alter < 0 else "#" * int(alter)
+    numeral = _NUMERALS[degree - 1]
+
+    head, _, bass = figure.partition("/")
+    suffix = _ROOT_RE.sub("", head)
+    if suffix.startswith("m7b5"):
+        numeral, suffix = numeral.lower(), "ø7" + suffix[4:]
+    elif suffix.startswith("dim"):
+        numeral, suffix = numeral.lower(), "o" + suffix[3:]
+    elif suffix.startswith("m") and not suffix.startswith("maj"):
+        numeral, suffix = numeral.lower(), suffix[1:]
+    elif suffix.startswith("M"):
+        suffix = "maj" + suffix[1:]
+    suffix = suffix.replace("aug", "+")
+    text = f"{prefix}{numeral}{suffix}"
+    return f"{text}/{bass.replace('-', 'b')}" if bass else text
+
+
+def chord_info(symbol: str, measure: int | None, tonality: key.Key | None) -> tuple[ChordInfo, harmony.ChordSymbol | None]:
+    info = ChordInfo(measure=measure, symbol=symbol)
+    try:
+        figure = normalize_chord_symbol(symbol)
+        cs = harmony.ChordSymbol(figure)
+        pitches = [p.name.replace("-", "b") for p in cs.pitches]
+        if not pitches:
+            return info, None
+        info.pitches = pitches
+        if tonality is not None:
+            info.roman = jazz_roman(figure, cs, tonality)
+        return info, cs
+    except Exception:  # noqa: BLE001 - an unreadable symbol is kept as text only
+        return info, None
+
+
+def analyze(
+    xml: str,
+    chord_symbols: list[tuple[int, list[str]]] | None = None,
+    titles: list[str] | None = None,
+    rotation: int = 0,
+) -> tuple[Analysis, str, Playback]:
+    """Analyze homr's MusicXML. Returns the analysis, MusicXML with chord symbols merged in,
+    and note timings for playback."""
+    score = parse_musicxml(xml)
+    flat = score.flatten()
+    notes = list(flat.getElementsByClass(note.Note)) + list(flat.getElementsByClass("Chord"))
+    pitches = [p for n in notes for p in n.pitches]
+    measures = _measures(score)
+    q = reading_quality(score)
+
+    result = Analysis(
+        titles=[t for t in (titles or []) if t.strip()],
+        time_signatures=sorted({ts.ratioString for ts in flat.getElementsByClass(meter.TimeSignature)}),
+        clefs=sorted({f"{c.sign}{c.line}" for c in flat.getElementsByClass(clef.Clef)}),
+        measures=len(measures),
+        first_measure=measures[0].number if measures else 0,
+        last_measure=measures[-1].number if measures else 0,
+        notes=len(notes),
+        rests=len(flat.getElementsByClass(note.Rest)),
+        pitch_range=(
+            f"{min(pitches).nameWithOctave}–{max(pitches).nameWithOctave}" if pitches else None
+        ),
+        quality=q.label,
+        wrong_length_measures=q.wrong,
+        rotation_applied=rotation,
+    )
+
+    sigs = list(flat.getElementsByClass(key.KeySignature))
+    if sigs:
+        result.key_signature = _key_sig_text(sigs[0].sharps)
+        if len({s.sharps for s in sigs}) > 1:
+            result.warnings.append("The key signature changes (or was misread) partway through.")
+
+    tonality: key.Key | None = None
+    if notes:
+        try:
+            tonality = score.analyze("key")
+            result.estimated_key = f"{tonality.tonic.name} {tonality.mode}"
+            result.key_confidence = round(float(tonality.correlationCoefficient), 2)
+        except Exception:  # noqa: BLE001
+            result.warnings.append("The key could not be estimated.")
+
+    # Chord symbols from the vision stage: analyze each, and merge into the score when the
+    # measure numbers fit the score homr produced.
+    by_number = {m.number: m for m in measures}
+    if chord_symbols:
+        max_measure = max((m for m, _ in chord_symbols), default=0)
+        aligned = 0 < max_measure <= len(measures) + 1
+        for number, symbols in chord_symbols:
+            m = by_number.get(number) if aligned else None
+            for i, symbol in enumerate(symbols):
+                info, cs = chord_info(symbol, number, tonality)
+                result.chords.append(info)
+                if m is not None and cs is not None:
+                    offset = i * m.duration.quarterLength / max(len(symbols), 1)
+                    m.insert(offset, cs)
+        result.chords_aligned = aligned
+        if not aligned:
+            result.warnings.append(
+                "Chord symbols were read but couldn't be lined up with the measures; they are listed in order."
+            )
+
+    for m in measures[:MAX_MEASURE_LINES]:
+        items = [_note_text(n) for n in m.notesAndRests]
+        result.measure_text.append(f"m{m.number}: " + (", ".join(items) if items else "(empty)"))
+    if len(measures) > MAX_MEASURE_LINES:
+        result.warnings.append(f"Only the first {MAX_MEASURE_LINES} measures are included in the chat context.")
+
+    if len(result.titles) > 1:
+        result.warnings.append(
+            f"This photo holds {len(result.titles)} pieces ({', '.join(result.titles)}). They are analyzed "
+            "together, so the key estimate mixes them. Crop to one piece for a cleaner analysis."
+        )
+    if q.label == "poor":
+        result.warnings.append(
+            f"{q.wrong} of {q.measures} measures don't add up to the time signature, so parts of this reading "
+            "are likely wrong. A flatter, better-lit photo of one page usually helps."
+        )
+
+    merged_xml = GeneralObjectExporter(score).parse().decode("utf-8")
+    return result, merged_xml, build_playback(score)

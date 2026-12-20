@@ -1,0 +1,69 @@
+"""One error type for the whole app; every failure leaves as the same JSON envelope.
+
+    {"error": {"code": "...", "message": "...", "request_id": "...", "details": {...}}}
+"""
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any
+
+
+class ErrorCode(str, Enum):
+    INVALID_REQUEST = "INVALID_REQUEST"
+    INVALID_IMAGE = "INVALID_IMAGE"
+    IMAGE_TOO_LARGE = "IMAGE_TOO_LARGE"
+    IMAGE_TOO_SMALL = "IMAGE_TOO_SMALL"
+    NOT_SHEET_MUSIC = "NOT_SHEET_MUSIC"
+    OMR_FAILED = "OMR_FAILED"
+    OMR_TIMEOUT = "OMR_TIMEOUT"
+    ANALYSIS_FAILED = "ANALYSIS_FAILED"
+    INVALID_SIGNATURE = "INVALID_SIGNATURE"
+    OFF_TOPIC = "OFF_TOPIC"
+    RATE_LIMITED = "RATE_LIMITED"
+    FORBIDDEN = "FORBIDDEN"
+    LLM_NOT_CONFIGURED = "LLM_NOT_CONFIGURED"
+    LLM_AUTH = "LLM_AUTH"
+    MODEL_THROTTLED = "MODEL_THROTTLED"
+    MODEL_REFUSAL = "MODEL_REFUSAL"
+    MODEL_UNAVAILABLE = "MODEL_UNAVAILABLE"
+    INTERNAL = "INTERNAL"
+
+
+_STATUS = {
+    ErrorCode.INVALID_REQUEST: 400,
+    ErrorCode.INVALID_IMAGE: 400,
+    ErrorCode.IMAGE_TOO_LARGE: 413,
+    ErrorCode.IMAGE_TOO_SMALL: 400,
+    ErrorCode.NOT_SHEET_MUSIC: 422,
+    ErrorCode.OMR_FAILED: 422,
+    ErrorCode.OMR_TIMEOUT: 504,
+    ErrorCode.ANALYSIS_FAILED: 422,
+    ErrorCode.INVALID_SIGNATURE: 400,
+    ErrorCode.OFF_TOPIC: 422,
+    ErrorCode.RATE_LIMITED: 429,
+    ErrorCode.FORBIDDEN: 403,
+    ErrorCode.LLM_NOT_CONFIGURED: 503,
+    ErrorCode.LLM_AUTH: 503,
+    ErrorCode.MODEL_THROTTLED: 429,
+    ErrorCode.MODEL_REFUSAL: 422,
+    ErrorCode.MODEL_UNAVAILABLE: 502,
+    ErrorCode.INTERNAL: 500,
+}
+
+
+class AppError(Exception):
+    def __init__(self, code: ErrorCode, message: str, details: dict[str, Any] | None = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+    @property
+    def status(self) -> int:
+        return _STATUS[self.code]
+
+    def to_dict(self, request_id: str | None) -> dict[str, Any]:
+        body: dict[str, Any] = {"code": self.code.value, "message": self.message, "request_id": request_id}
+        if self.details:
+            body["details"] = self.details
+        return {"error": body}

@@ -1,0 +1,25 @@
+"""HMAC signatures for analysis results.
+
+The server is stateless: the browser keeps the analysis and sends it back with each chat
+message. The signature proves it is the analysis the server produced, so a tampered copy
+can't slip invented "facts" (or prompt-injection text) into the chat model's source of truth.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+
+from .analysis import Analysis
+
+
+def _canonical(analysis: Analysis) -> bytes:
+    return json.dumps(analysis.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()
+
+
+def sign(analysis: Analysis, secret: str) -> str:
+    return hmac.new(secret.encode(), _canonical(analysis), hashlib.sha256).hexdigest()
+
+
+def verify(analysis: Analysis, signature: str, secret: str) -> bool:
+    return hmac.compare_digest(sign(analysis, secret), signature)

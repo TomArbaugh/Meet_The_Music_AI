@@ -1,0 +1,11 @@
+.venv
+.env
+.git
+**/__pycache__
+.pytest_cache
+tests
+spike
+deploy
+*.md
+kb/omt2.vectors.*
+kb/SOURCES.md.bak

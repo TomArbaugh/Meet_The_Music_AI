@@ -1,0 +1,159 @@
+"""Optical music recognition with homr, run as a subprocess.
+
+A subprocess gives a hard timeout and keeps a crash in the OMR models from taking down the
+API process. homr writes <name>.musicxml next to the input image.
+"""
+from __future__ import annotations
+
+import contextvars
+import re
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from PIL import Image
+
+from .analysis import parse_musicxml, reading_quality
+from .prepare import prepare
+from .config import Settings
+from .errors import AppError, ErrorCode
+from .logging_setup import timed
+from .orientation import axis_candidates, rotate
+from .validation import to_png_bytes
+
+_STAFFS_RE = re.compile(r"Found (\d+) staffs")
+
+
+@dataclass
+class OmrAttempt:
+    rotation: int
+    musicxml: str | None
+    staffs: int
+    measures: int = 0
+    notes: int = 0
+    wrong_ratio: float = 1.0
+    error: str | None = None
+
+    @property
+    def usable(self) -> bool:
+        return self.musicxml is not None and self.notes > 0
+
+
+@dataclass
+class OmrResult:
+    musicxml: str
+    rotation: int  # total degrees CCW applied to the normalized upload
+    staffs: int
+    upright_image: Image.Image
+    attempts: list[OmrAttempt] = field(default_factory=list)
+
+
+def _homr_command(settings: Settings, path: Path) -> list[str]:
+    """homr via homr_run.py (keeps the clef across staves that print none), using the python next to homr."""
+    python = Path(settings.homr_bin).with_name("python")
+    if not python.exists():
+        return [settings.homr_bin, str(path)]
+    return [str(python), str(Path(__file__).with_name("homr_run.py")), str(path)]
+
+
+def run_homr(img: Image.Image, settings: Settings) -> tuple[str | None, int, str]:
+    """Run homr on one image. Returns (musicxml or None, staffs found, log tail)."""
+    with tempfile.TemporaryDirectory(prefix="mt-omr-") as tmp:
+        path = Path(tmp) / "page.png"
+        path.write_bytes(to_png_bytes(img))
+        try:
+            proc = subprocess.run(
+                _homr_command(settings, path),
+                capture_output=True,
+                text=True,
+                timeout=settings.homr_timeout_s,
+                cwd=tmp,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise AppError(ErrorCode.OMR_TIMEOUT, "Reading the music took too long.") from exc
+        except FileNotFoundError as exc:
+            raise AppError(ErrorCode.INTERNAL, "The music reader (homr) is not installed.") from exc
+        output = proc.stdout + proc.stderr
+        staffs = max((int(n) for n in _STAFFS_RE.findall(output)), default=0)
+        xml_path = path.with_suffix(".musicxml")
+        xml = xml_path.read_text(encoding="utf-8") if proc.returncode == 0 and xml_path.exists() else None
+        return xml, staffs, output[-2000:]
+
+
+def _attempt(img: Image.Image, rotation: int, settings: Settings) -> OmrAttempt:
+    with timed("omr_attempt", rotation=rotation) as log:
+        xml, staffs, tail = run_homr(prepare(img) if settings.prepare_pages else img, settings)
+        attempt = OmrAttempt(rotation=rotation, musicxml=xml, staffs=staffs)
+        if xml is None:
+            attempt.error = "no staffs found" if "No staffs found" in tail else "homr failed"
+        else:
+            try:
+                score = parse_musicxml(xml)
+                q = reading_quality(score)
+                attempt.measures, attempt.wrong_ratio = q.measures, q.wrong_ratio
+                attempt.notes = len(score.flatten().notes)
+            except Exception as exc:  # noqa: BLE001 - unparseable output counts as a failed attempt
+                attempt.error = f"unparseable output ({type(exc).__name__})"
+                attempt.musicxml = None
+        log.update(staffs=staffs, measures=attempt.measures, notes=attempt.notes, wrong_ratio=round(attempt.wrong_ratio, 3),
+                   attempt_error=attempt.error)
+    return attempt
+
+
+def _better(a: OmrAttempt, b: OmrAttempt) -> OmrAttempt:
+    if not a.usable:
+        return b
+    if not b.usable:
+        return a
+    # Fewer badly-timed measures wins; more staffs found breaks near-ties.
+    if abs(a.wrong_ratio - b.wrong_ratio) > 0.05:
+        return a if a.wrong_ratio < b.wrong_ratio else b
+    return a if a.staffs >= b.staffs else b
+
+
+def _run_all(img: Image.Image, rotations: list[int], settings: Settings) -> list[OmrAttempt]:
+    rotations = list(dict.fromkeys(r % 360 for r in rotations))
+    # Each worker runs in a copy of this context, so its log lines keep the request_id.
+    contexts = [contextvars.copy_context() for _ in rotations]
+    with ThreadPoolExecutor(max_workers=min(len(rotations), 4)) as pool:
+        return list(pool.map(lambda c, r: c.run(_attempt, rotate(img, r), r, settings), contexts, rotations))
+
+
+def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | None = None) -> OmrResult:
+    """Fix orientation, run homr, and keep the best reading.
+
+    `upside_down_hint` comes from Claude vision; None means unknown. A flipped page can still
+    give plausible-looking measures (Phase 1 test: 8% vs 2% bad measures), so without a hint
+    both orientations are read, in parallel, and compared. Pages whose axis is ambiguous
+    (charts with many vertical lines) are also read sideways.
+    """
+    axes = axis_candidates(img)
+    if upside_down_hint is None:
+        attempts = _run_all(img, [a + flip for a in axes for flip in (0, 180)], settings)
+    else:
+        attempts = _run_all(img, [a + (180 if upside_down_hint else 0) for a in axes], settings)
+    best = attempts[0]
+    for other in attempts[1:]:
+        best = _better(best, other)
+    if upside_down_hint is not None and (not best.usable or best.wrong_ratio > settings.flip_retry_threshold):
+        # The hint may be wrong: try the flipped reading too.
+        flipped = _run_all(img, [a.rotation + 180 for a in attempts], settings)
+        attempts += flipped
+        for other in flipped:
+            best = _better(best, other)
+
+    if not best.usable:
+        raise AppError(
+            ErrorCode.OMR_FAILED,
+            "No music could be read from this photo. Try a flat page, even lighting, and one page per photo.",
+            {"attempts": [{"rotation": a.rotation, "error": a.error, "notes": a.notes} for a in attempts]},
+        )
+    return OmrResult(
+        musicxml=best.musicxml,
+        rotation=best.rotation,
+        staffs=best.staffs,
+        upright_image=rotate(img, best.rotation),
+        attempts=attempts,
+    )

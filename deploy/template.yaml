@@ -1,0 +1,157 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Meet the Music (production). A container Lambda behind CloudFront. Bedrock is called in another region if you say so.
+
+# This account's organization policy only allows Lambda, ECR and CloudFormation in us-east-2 (not us-east-1 or us-west-2),
+# so the stack lives in us-east-2 and calls Bedrock where the models are enabled (BedrockRegion, us-east-1).
+# Deploy with deploy/deploy.sh, which builds the image, pushes it and runs this template.
+
+Parameters:
+  ImageUri: {Type: String, Description: "ECR image to run."}
+  SigningSecret: {Type: String, NoEcho: true, MinLength: 32, Description: "Signs analysis results. Keep it the same across deploys."}
+  OriginSecret: {Type: String, NoEcho: true, MinLength: 24, Description: "CloudFront sends this to the app; the app refuses requests without it."}
+  AlertEmail: {Type: String, Description: "Gets the budget warning."}
+  MonthlyBudgetUsd: {Type: Number, Default: 10}
+  BedrockRegion: {Type: String, Default: us-east-1, Description: "Where Nova Lite and Titan are called."}
+  ChatModel: {Type: String, Default: "us.amazon.nova-lite-v1:0"}
+  SoggyNotesUrl: {Type: String, Default: "https://soggynotes.com"}
+  DomainName: {Type: String, Default: "", Description: "Optional, such as meetthemusic.live. Needs CertificateArn."}
+  CertificateArn: {Type: String, Default: "", Description: "ACM certificate for DomainName, made in us-east-1 (CloudFront only reads certificates from there)."}
+  ReservedConcurrency:
+    Type: Number
+    Default: -1
+    Description: "Cap on simultaneous requests (a cost guard). -1 = none. New accounts often can't reserve any."
+
+Conditions:
+  CapConcurrency: !Not [!Equals [!Ref ReservedConcurrency, -1]]
+  HasDomain: !And [!Not [!Equals [!Ref DomainName, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
+
+Resources:
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/meetthemusic
+      RetentionInDays: 30
+
+  App:
+    Type: AWS::Serverless::Function
+    DependsOn: Logs
+    Properties:
+      FunctionName: meetthemusic
+      PackageType: Image
+      ImageUri: !Ref ImageUri
+      Architectures: [arm64]
+      MemorySize: 6144        # homr needs about 6 GB; Lambda gives CPU in proportion to memory
+      Timeout: 180
+      EphemeralStorage: {Size: 1024}
+      ReservedConcurrentExecutions: !If [CapConcurrency, !Ref ReservedConcurrency, !Ref "AWS::NoValue"]
+      Environment:
+        Variables:
+          MT_ENV: production
+          MT_SIGNING_SECRET: !Ref SigningSecret
+          MT_ORIGIN_SECRET: !Ref OriginSecret
+          MT_AWS_REGION: !Ref BedrockRegion
+          MT_LLM_PROVIDER: converse
+          MT_CONVERSE_CHAT_MODEL: !Ref ChatModel
+          MT_CONVERSE_GUARD_MODEL: !Ref ChatModel
+          MT_CONVERSE_VISION_MODEL: !Ref ChatModel
+          MT_EMBEDDINGS: bedrock
+          MT_SOGGY_NOTES_URL: !Ref SoggyNotesUrl
+          MT_RATE_LIMIT_PER_MINUTE: "20"
+          MT_LOG_LEVEL: INFO
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+              Resource:
+                - "arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0"
+                - "arn:aws:bedrock:*::foundation-model/amazon.titan-embed-text-v2:0"
+                - !Sub "arn:aws:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${ChatModel}"
+      FunctionUrlConfig:
+        AuthType: NONE        # not secret: every request must carry CloudFront's origin secret (checked in the app)
+        InvokeMode: RESPONSE_STREAM
+
+  # Since late 2025 a public function URL also needs this second permission.
+  UrlInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref App
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+  # What CloudFront tells the app about the visitor (their address, for rate limiting), and nothing else it doesn't need.
+  OriginRequest:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: meetthemusic-origin-request
+        HeadersConfig: {HeaderBehavior: whitelist, Headers: [CloudFront-Viewer-Address, Content-Type, Accept]}
+        CookiesConfig: {CookieBehavior: none}
+        QueryStringsConfig: {QueryStringBehavior: all}
+
+  Cdn:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: Meet the Music
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100
+        Aliases: !If [HasDomain, [!Ref DomainName], !Ref "AWS::NoValue"]
+        ViewerCertificate: !If
+          - HasDomain
+          - {AcmCertificateArn: !Ref CertificateArn, SslSupportMethod: sni-only, MinimumProtocolVersion: TLSv1.2_2021}
+          - {CloudFrontDefaultCertificate: true}
+        Origins:
+          - Id: app
+            DomainName: !Select [2, !Split ["/", !GetAtt AppUrl.FunctionUrl]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+              OriginReadTimeout: 60     # the most CloudFront allows by default; reading a photo can take 20-40 seconds
+            OriginCustomHeaders:
+              - {HeaderName: x-origin-secret, HeaderValue: !Ref OriginSecret}
+        DefaultCacheBehavior:
+          TargetOriginId: app
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # AWS managed "CachingDisabled": replies are never stored
+          OriginRequestPolicyId: !Ref OriginRequest
+          Compress: false     # streamed chat replies must not be buffered for compression
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: meetthemusic-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref MonthlyBudgetUsd, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 80, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+
+  ErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: meetthemusic-errors
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref App}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  SiteUrl:
+    Description: Open this. Add its address to Soggy Notes' VITE_ALLOWED_PARENT_ORIGINS so the pop-up plays.
+    Value: !If [HasDomain, !Sub "https://${DomainName}", !Sub "https://${Cdn.DomainName}"]
+  CloudFrontDomain:
+    Description: Point a CNAME for your own domain here.
+    Value: !GetAtt Cdn.DomainName

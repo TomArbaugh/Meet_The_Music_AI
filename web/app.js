@@ -1,0 +1,720 @@
+// Meet the Music front end. Photos, readings and chats are stored in this browser (IndexedDB);
+// the server keeps nothing between requests.
+"use strict";
+
+const MAX_UPLOAD_MB = 15;
+const $ = (id) => document.getElementById(id);
+
+// ---------- IndexedDB ------------------------------------------------------------------
+const DB_NAME = "meet-the-music";
+const LEGACY_DB_NAME = "music-talks"; // the app's earlier name
+
+function openDb(name, create) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(name, 1);
+    req.onupgradeneeded = () => {
+      if (create) req.result.createObjectStore("sessions", { keyPath: "id" });
+      else req.transaction.abort(); // the old database doesn't exist: don't create it
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => (create ? reject(req.error) : resolve(null));
+  });
+}
+
+// Copy pieces saved under the old name into the new database, once, then delete the old one.
+async function migrateLegacy(target) {
+  const old = await openDb(LEGACY_DB_NAME, false);
+  if (!old) return;
+  try {
+    if (old.objectStoreNames.contains("sessions")) {
+      const rows = await new Promise((resolve, reject) => {
+        const req = old.transaction("sessions").objectStore("sessions").getAll();
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      await new Promise((resolve, reject) => {
+        const tx = target.transaction("sessions", "readwrite");
+        for (const row of rows) tx.objectStore("sessions").put(row);
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+    }
+    old.close();
+    indexedDB.deleteDatabase(LEGACY_DB_NAME);
+  } catch (e) {
+    old.close(); // leave the old data in place if anything went wrong
+  }
+}
+
+const db = openDb(DB_NAME, true).then(async (d) => { await migrateLegacy(d); return d; });
+
+async function store(mode, fn) {
+  const tx = (await db).transaction("sessions", mode);
+  const result = fn(tx.objectStore("sessions"));
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve(result.result);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+const saveSession = (s) => store("readwrite", (os) => os.put(s));
+const loadSession = (id) => store("readonly", (os) => os.get(id));
+const listSessions = () => store("readonly", (os) => os.getAll());
+const deleteSession = (id) => store("readwrite", (os) => os.delete(id));
+
+// ---------- State ----------------------------------------------------------------------
+let current = null; // { id, created, title, image (Blob), musicxml, analysis, signature, history }
+let osmd = null;
+let photoUrl = null;
+
+function show(el, visible) { $(el).classList.toggle("hidden", !visible); }
+
+function setStatus(text) {
+  $("status").textContent = text || "";
+  show("status", !!text);
+}
+
+function setError(err) {
+  if (!err) { show("error", false); return; }
+  const id = err.request_id ? ` (reference: ${err.request_id})` : "";
+  $("error").textContent = `${err.message || "Something went wrong."}${id}`;
+  show("error", true);
+}
+
+// ---------- Sessions menu ----------------------------------------------------------------
+async function refreshSessionMenu() {
+  const sessions = (await listSessions()).sort((a, b) => b.created - a.created);
+  const menu = $("sessions");
+  menu.replaceChildren();
+  if (!sessions.length) {
+    menu.append(new Option("No saved pieces", ""));
+    menu.disabled = true;
+    $("delete-session").disabled = true;
+    return;
+  }
+  menu.disabled = false;
+  $("delete-session").disabled = !current;
+  for (const s of sessions) {
+    const when = new Date(s.created).toLocaleDateString();
+    menu.append(new Option(`${s.title} · ${when}`, s.id, false, current && s.id === current.id));
+  }
+}
+
+$("sessions").addEventListener("change", async (e) => {
+  if (!e.target.value) return;
+  await openSession(await loadSession(e.target.value));
+});
+
+$("delete-session").addEventListener("click", async () => {
+  if (!current || !confirm(`Delete "${current.title}" from this browser?`)) return;
+  await deleteSession(current.id);
+  current = null;
+  player.stop();
+  show("now-playing", false);
+  show("result", false);
+  show("empty", true);
+  document.body.classList.remove("has-piece");
+  setView("music");
+  $("messages").replaceChildren();
+  enableChat(false);
+  await refreshSessionMenu();
+});
+
+// ---------- Soggy Notes pop-up (soggynotes.com) ------------------------------------------------------
+// The server decides what to play and builds the address; this only shows it in a frame inside a pop-up.
+let soggy = null; // { origin, config } of the request on screen
+const soggyOpener = () => $("soggy-modal");
+
+// Replies name notes by letter only: "C4, E4" becomes "C, E".
+const dropOctaves = (text) => text.replace(/\b([A-G][#b♯♭]?)[0-9]\b/g, "$1");
+
+function openSoggy(event) {
+  let origin;
+  try { origin = new URL(event.url).origin; } catch { return; }
+  if (origin !== event.origin) return;
+  soggy = { origin, config: event.config, started: false };
+  $("soggy-title").textContent = `Soggy Notes · ${event.label}`;
+  $("soggy-frame").src = event.url; // the address sets the key and pattern; playing starts when the page says it is ready
+  show("soggy-modal", true);
+  $("soggy-close").focus();
+}
+
+function closeSoggy() {
+  show("soggy-modal", false);
+  $("soggy-frame").src = "about:blank"; // also stops the sound
+  soggy = null;
+}
+
+$("soggy-close").addEventListener("click", closeSoggy);
+$("soggy-modal").addEventListener("pointerdown", (e) => { if (e.target === $("soggy-modal")) closeSoggy(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("soggy-modal").classList.contains("hidden")) closeSoggy(); });
+function playSoggy() {
+  if (!soggy) return;
+  $("soggy-frame").contentWindow?.postMessage({ type: "ear-trainer:configure", ...soggy.config, play: true }, soggy.origin);
+}
+$("soggy-replay").addEventListener("click", playSoggy);
+
+// Soggy Notes says "ready" when it has loaded; start the sound then, once. (Starting on load, from the address, let
+// two starts overlap in development: the second stopped the first note, so only the upper note was heard.)
+window.addEventListener("message", (e) => {
+  if (!soggy || soggy.started) return;
+  if (e.origin !== soggy.origin || e.source !== $("soggy-frame").contentWindow) return;
+  if (e.data?.type !== "ear-trainer:ready") return;
+  soggy.started = true;
+  playSoggy();
+});
+
+// ---------- Phone layout: one pane at a time ------------------------------------------------------
+// Below 760px wide the sheet music and the chat each fill the screen. A small picture of the hidden one floats
+// above the playback bar; tapping it swaps them. The playback bar stays at the bottom the whole time.
+const phone = window.matchMedia("(max-width: 760px)");
+
+function updateSwitch() {
+  const chatShowing = document.body.dataset.view === "chat";
+  const label = chatShowing ? "Show the sheet music" : "Show the chat";
+  $("view-switch").setAttribute("aria-label", label);
+  $("view-switch").title = label;
+  if (!chatShowing) {
+    const last = [...$("messages").querySelectorAll(".msg.assistant, .msg.user")].pop();
+    $("switch-snippet").textContent = last ? last.textContent.trim().slice(0, 90) : "Ask about your page";
+  }
+}
+
+function setView(view) {
+  document.body.dataset.view = view;
+  $("view-switch").classList.remove("unread");
+  updateSwitch();
+  if (view === "chat") $("messages").scrollTop = $("messages").scrollHeight;
+  else $("music").scrollTop = 0;
+}
+$("view-switch").addEventListener("click", () => setView(document.body.dataset.view === "chat" ? "music" : "chat"));
+document.body.dataset.view = "music";
+
+// Keep the page clear of the playback bar: its height goes into a CSS variable.
+const nowPlaying = $("now-playing");
+const syncBarHeight = () => document.documentElement.style.setProperty("--np-h", nowPlaying.classList.contains("hidden") ? "0px" : `${nowPlaying.offsetHeight}px`);
+new ResizeObserver(syncBarHeight).observe(nowPlaying);
+new MutationObserver(syncBarHeight).observe(nowPlaying, { attributes: true, attributeFilter: ["class"] });
+
+// ---------- Upload + analyze -------------------------------------------------------------
+const IMAGE_EXT = /\.(jpe?g|png|webp|heic|heif|avif|tiff?|bmp|gif)$/i;
+const ONLY_IMAGES = "Only image files can be uploaded (JPEG, PNG, HEIC, WebP, AVIF, TIFF, BMP or GIF).";
+
+function validateFile(file) {
+  if (file.type === "image/svg+xml" || /\.svg$/i.test(file.name)) return ONLY_IMAGES + " SVG drawings aren't supported.";
+  const declaredImage = file.type.startsWith("image/");
+  const unknownType = file.type === "" || file.type === "application/octet-stream";
+  if (!declaredImage && !(unknownType && IMAGE_EXT.test(file.name))) return ONLY_IMAGES;
+  if (/\.[a-z0-9]+$/i.test(file.name) && !IMAGE_EXT.test(file.name)) return ONLY_IMAGES;
+  if (file.size > MAX_UPLOAD_MB * 1024 * 1024) return `That photo is over ${MAX_UPLOAD_MB} MB.`;
+  if (file.size === 0) return "That file is empty.";
+  return null;
+}
+
+for (const id of ["file", "camera"]) {
+  $(id).addEventListener("change", (e) => {
+    const file = e.target.files[0];
+    e.target.value = ""; // allow re-choosing the same file
+    if (file) analyzeFile(file);
+  });
+}
+
+// Drag and drop: drop a photo anywhere on the page. Dropping on the chat box still
+// inserts text as usual; only files are intercepted.
+let dragDepth = 0;
+let analyzing = false;
+const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+window.addEventListener("dragenter", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  if (++dragDepth === 1) document.body.classList.add("dragging");
+});
+window.addEventListener("dragover", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault(); // required, or the browser opens the file itself
+  e.dataTransfer.dropEffect = analyzing ? "none" : "copy";
+});
+window.addEventListener("dragleave", (e) => {
+  if (!hasFiles(e)) return;
+  if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove("dragging"); }
+});
+window.addEventListener("drop", (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove("dragging");
+  const files = [...e.dataTransfer.files];
+  if (!files.length) return;
+  if (analyzing) { setError({ message: "Still reading the last photo. Drop the next one when it's done." }); return; }
+  if (files.length > 1) setError({ message: "One photo at a time: reading the first one you dropped." });
+  analyzeFile(files[0], files.length > 1);
+});
+
+// Paste: copy a photo (Finder, Photos, a screenshot, "Copy image" in a browser such as Google Images)
+// and press ⌘V anywhere, including in the chat box. Nothing is downloaded or saved first.
+function imageFromHtml(html) {
+  // Some browsers copy an image as a snippet of HTML with the picture inline (a data: address) and no file.
+  const m = /<img[^>]+src=["']data:(image\/[a-z0-9.+-]+);base64,([^"']+)["']/i.exec(html || "");
+  if (!m) return null;
+  try {
+    const bytes = Uint8Array.from(atob(m[2]), (c) => c.charCodeAt(0));
+    return new File([bytes], `image.${m[1].split("/")[1].replace("jpeg", "jpg")}`, { type: m[1].toLowerCase() });
+  } catch { return null; }
+}
+
+window.addEventListener("paste", (e) => {
+  const data = e.clipboardData;
+  const text = (data?.getData("text/plain") || "").trim();
+  const html = data?.getData("text/html") || "";
+  const file = [...(data?.files || [])].find((f) => f.type.startsWith("image/") || IMAGE_EXT.test(f.name)) || (text ? null : imageFromHtml(html));
+  const inTextBox = e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement;
+  if (!file) {
+    // Only a link to the picture came across (no image data, no text): say what to do instead of doing nothing.
+    if (!text && /<img[^>]+src=["']https?:/i.test(html)) {
+      e.preventDefault();
+      setError({ message: LINK_ONLY });
+    }
+    return; // everything else is a normal paste
+  }
+  // In a text box, text that came along with the image (not just the file's own name) wins: it is a normal text paste.
+  if (inTextBox && text && text !== file.name) return;
+  e.preventDefault();
+  if (analyzing) { setError({ message: "Still reading the last photo. Paste the next one when it's done." }); return; }
+  analyzeFile(pastedName(file));
+});
+
+// Screenshots and browser copies arrive as "image.png"; give them a friendlier title.
+function pastedName(file) {
+  if (file.name && !/^image(\.\w+)?$/i.test(file.name)) return file;
+  const ext = (file.type.split("/")[1] || "png").replace("jpeg", "jpg");
+  return new File([file], `Pasted photo ${new Date().toLocaleTimeString()}.${ext}`, { type: file.type });
+}
+
+// ---------- Right-click menu on the upload box ---------------------------------------------------
+// Browsers offer no Paste when you right-click something that isn't a text box, so this one is ours.
+const LINK_ONLY = "That copied a link to the picture, not the picture itself. In your browser, right-click the image and choose “Copy image” (not “Copy image address”), or drag it onto this page.";
+const menu = $("ctx-menu");
+const menuItems = () => [...menu.querySelectorAll("button")];
+
+function hideMenu() { menu.hidden = true; }
+function showMenu(x, y) {
+  menu.hidden = false;
+  const box = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(4, Math.min(x, window.innerWidth - box.width - 4))}px`;
+  menu.style.top = `${Math.max(4, Math.min(y, window.innerHeight - box.height - 4))}px`;
+  menuItems()[0].focus();
+}
+
+document.querySelectorAll(".dropzone").forEach((zone) =>
+  zone.addEventListener("contextmenu", (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY); }));
+document.addEventListener("pointerdown", (e) => { if (!menu.hidden && !menu.contains(e.target)) hideMenu(); });
+window.addEventListener("blur", hideMenu);
+window.addEventListener("resize", hideMenu);
+window.addEventListener("scroll", hideMenu, true);
+menu.addEventListener("keydown", (e) => {
+  const items = menuItems(), at = items.indexOf(document.activeElement);
+  if (e.key === "Escape") { hideMenu(); document.querySelector(".dropzone")?.focus(); }
+  else if (e.key === "ArrowDown") { e.preventDefault(); items[(at + 1) % items.length].focus(); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); items[(at - 1 + items.length) % items.length].focus(); }
+});
+$("ctx-browse").addEventListener("click", () => { hideMenu(); $("file").click(); });
+$("ctx-camera").addEventListener("click", () => { hideMenu(); $("camera").click(); });
+$("ctx-paste").addEventListener("click", pasteFromClipboard);
+$("paste-button").addEventListener("click", pasteFromClipboard);
+
+// On a phone, "New photo" offers the camera, the photo library and paste. Computers go straight to the file picker.
+document.querySelector('.header-actions label[for="file"]').addEventListener("click", (e) => {
+  if (!phone.matches) return;
+  e.preventDefault();
+  const r = e.currentTarget.getBoundingClientRect();
+  showMenu(r.right - 190, r.bottom + 6);
+});
+
+async function pasteFromClipboard() {
+  hideMenu();
+  if (analyzing) { setError({ message: "Still reading the last photo. Paste the next one when it's done." }); return; }
+  if (!navigator.clipboard?.read) { setError({ message: "This browser can't paste from a menu. Press ⌘V on this page instead." }); return; }
+  let items;
+  try { items = await navigator.clipboard.read(); }
+  catch { setError({ message: "The browser didn't allow reading the clipboard. Allow it when asked, or press ⌘V on this page." }); return; }
+  let file = null, html = "";
+  for (const item of items) {
+    const kind = item.types.find((t) => t.startsWith("image/"));
+    if (kind) { const blob = await item.getType(kind); file = new File([blob], "image", { type: kind }); break; }
+    if (item.types.includes("text/html")) html = await (await item.getType("text/html")).text();
+  }
+  file = file || imageFromHtml(html);
+  if (!file) {
+    setError({ message: /<img[^>]+src=["']https?:/i.test(html) ? LINK_ONLY : "There's no picture on the clipboard. Copy an image first, then choose Paste again." });
+    return;
+  }
+  analyzeFile(pastedName(file));
+}
+
+async function analyzeFile(file, keepNotice = false) {
+  if (analyzing) return;
+  if (!keepNotice) setError(null);
+  const problem = validateFile(file);
+  if (problem) { setError({ message: problem }); return; }
+
+  analyzing = true;
+  show("empty", false);
+  setStatus("Reading the music. This takes 10–60 seconds…");
+  const form = new FormData();
+  form.append("image", file);
+  try {
+    const res = await fetch("/api/analyze", { method: "POST", body: form });
+    const body = await res.json().catch(() => null);
+    if (!res.ok) throw body?.error || { message: `Server error (${res.status}).` };
+    const session = {
+      id: crypto.randomUUID(),
+      created: Date.now(),
+      title: body.analysis.titles[0] || file.name.replace(/\.[^.]+$/, ""),
+      // Keep the server's upright JPEG preview, not the original (HEIC doesn't display everywhere).
+      image: await (await fetch(`data:image/jpeg;base64,${body.preview_jpeg}`)).blob(),
+      musicxml: body.musicxml,
+      analysis: body.analysis,
+      signature: body.signature,
+      playback: body.playback,
+      history: [],
+    };
+    await saveSession(session);
+    await openSession(session);
+  } catch (err) {
+    setError(err instanceof Error ? { message: "Couldn't reach the server. Is it running?" } : err);
+    if (!current) show("empty", true);
+  } finally {
+    analyzing = false;
+    setStatus(null);
+  }
+}
+
+// ---------- Rendering --------------------------------------------------------------------
+async function openSession(session) {
+  current = session;
+  setError(null);
+  show("empty", false);
+  show("result", true);
+
+  if (photoUrl) URL.revokeObjectURL(photoUrl);
+  photoUrl = URL.createObjectURL(session.image);
+  $("photo").src = photoUrl;
+  $("switch-photo").src = photoUrl;
+  document.body.classList.add("has-piece");
+  show("view-switch", true);
+  setView("music");
+
+  renderFacts(session.analysis);
+  renderChords(session.analysis);
+  renderMessages();
+  updateSwitch();
+  enableChat(true);
+  setupNowPlaying(session);
+  await refreshSessionMenu();
+  await renderScore(session.musicxml);
+}
+
+function renderFacts(a) {
+  const rows = [
+    ["Title", a.titles.length ? a.titles.join(", ") : "—"],
+    ["Key signature", a.key_signature || "—"],
+    ["Estimated key", a.estimated_key ? `${a.estimated_key} (confidence ${a.key_confidence})` : "—"],
+    ["Time", a.time_signatures.join(", ") || "—"],
+    ["Measures", `${a.measures} · ${a.notes} notes · range ${a.pitch_range || "—"}`],
+  ];
+  const dl = $("facts");
+  dl.replaceChildren();
+  for (const [k, v] of rows) {
+    const dt = document.createElement("dt"); dt.textContent = k;
+    const dd = document.createElement("dd"); dd.textContent = v;
+    dl.append(dt, dd);
+  }
+  const dt = document.createElement("dt"); dt.textContent = "Reading quality";
+  const dd = document.createElement("dd");
+  const badge = document.createElement("span");
+  badge.className = `badge ${a.quality}`;
+  badge.textContent = a.quality;
+  dd.append(badge, ` ${a.wrong_length_measures} of ${a.measures} measures don't fit the meter`);
+  dl.append(dt, dd);
+
+  const ul = $("warnings");
+  ul.replaceChildren(...a.warnings.map((w) => { const li = document.createElement("li"); li.textContent = w; return li; }));
+}
+
+function renderChords(a) {
+  show("chords-card", a.chords.length > 0);
+  const body = $("chords").querySelector("tbody");
+  body.replaceChildren(...a.chords.map((c) => {
+    const tr = document.createElement("tr");
+    for (const v of [c.measure ?? "—", c.symbol, c.roman || "—", c.pitches.join(" ") || "—"]) {
+      const td = document.createElement("td"); td.textContent = v; tr.append(td);
+    }
+    return tr;
+  }));
+}
+
+async function renderScore(xml) {
+  const el = $("score");
+  el.replaceChildren();
+  if (!window.opensheetmusicdisplay) {
+    el.textContent = "The score viewer couldn't load (it comes from a CDN).";
+    return;
+  }
+  try {
+    osmd = new opensheetmusicdisplay.OpenSheetMusicDisplay(el, { autoResize: true, drawTitle: false, drawingParameters: "compacttight" });
+    await osmd.load(xml);
+    osmd.render();
+  } catch (e) {
+    el.textContent = "The reading couldn't be drawn as a score, but the analysis and chat still work.";
+  }
+}
+
+// ---------- Playback ---------------------------------------------------------------------
+const player = new Player();
+const np = $("now-playing");
+
+player.onProgress = (n) => { $("np-bar").textContent = `bar ${n}`; };
+player.onEnd = () => { np.classList.remove("playing"); $("np-bar").textContent = ""; };
+
+function measureBounds() {
+  const ms = current?.playback?.measures || [];
+  return ms.length ? { lo: ms[0].n, hi: ms[ms.length - 1].n } : null;
+}
+
+function setupNowPlaying(session) {
+  player.stop();
+  show("now-playing", true);
+  $("np-title").textContent = session.title;
+  const b = measureBounds();
+  const hasAudio = !!b;
+  for (const id of ["play-all", "from", "to"]) $(id).disabled = !hasAudio;
+  if (!hasAudio) {
+    $("np-range").textContent = "re-analyze this photo to enable playback";
+    return;
+  }
+  $("from").min = $("to").min = b.lo;
+  $("from").max = $("to").max = b.hi;
+  $("from").value = b.lo;
+  $("to").value = b.hi;
+  $("tempo").value = $("tempo-out").value = session.playback.tempo_bpm;
+  $("np-range").textContent = `bars ${b.lo}–${b.hi}`;
+}
+
+// Play [first, last] inclusive; last null = to the end. Returns an error message or null.
+function playRange(first, last) {
+  const b = measureBounds();
+  if (!b) return "Playback isn't available for this piece. Re-analyze the photo to enable it.";
+  if (last == null) last = b.hi;
+  if (first > last) [first, last] = [last, first];
+  if (first < b.lo || last > b.hi) return `This reading has bars ${b.lo}–${b.hi}.`;
+  const ok = player.play(current.playback, first, last, {
+    bpm: +$("tempo").value,
+    chords: $("with-chords").checked,
+    swing: $("swing").checked ? +$("swing-amount").value / 100 : 0.5,
+  });
+  if (!ok) return "Nothing to play in that range.";
+  np.classList.add("playing");
+  $("np-range").textContent = first === last ? `bar ${first}` : `bars ${first}–${last}`;
+  $("from").value = first;
+  $("to").value = last;
+  return null;
+}
+
+// The one ▶ button plays the bars in the from/to boxes (the whole piece by default). The boxes
+// reset to the whole piece only when a piece is opened; chat commands and typed ranges update them.
+function playSelected() {
+  const b = measureBounds();
+  if (!b) return;
+  let first = parseInt($("from").value, 10);
+  let last = parseInt($("to").value, 10);
+  if (Number.isNaN(first)) first = b.lo;
+  if (Number.isNaN(last)) last = b.hi;
+  const msg = playRange(Math.max(b.lo, Math.min(first, b.hi)), Math.max(b.lo, Math.min(last, b.hi)));
+  if (msg) addMessage("cue", msg, "cue");
+}
+$("play-all").addEventListener("click", playSelected);
+for (const id of ["from", "to"]) {
+  $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); playSelected(); } });
+}
+$("stop").addEventListener("click", () => player.stop());
+$("tempo").addEventListener("input", (e) => { $("tempo-out").value = e.target.value; });
+$("swing").addEventListener("change", (e) => { $("swing-amount-field").hidden = !e.target.checked; });
+
+function cueText(first, last) {
+  return first === last ? `▶ playing bar ${first}` : `▶ playing bars ${first}–${last}`;
+}
+
+// ---------- Chat -----------------------------------------------------------------------
+let chatAbort = null; // aborts the reply that is streaming in
+$("stop-chat").addEventListener("click", () => chatAbort?.abort());
+
+function enableChat(on) {
+  $("chat-input").disabled = !on;
+  $("send").disabled = !on;
+}
+
+// Minimal, safe markdown: escape everything, then allow **bold**, *italic*, `code`, lists.
+function renderMarkdown(text) {
+  const esc = text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const inline = (s) => s
+    .replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>")
+    .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
+    .replace(/`([^`]+)`/g, "<code>$1</code>");
+  return esc.split(/\n{2,}/).map((block) => {
+    const lines = block.split("\n");
+    if (lines.every((l) => /^\s*([-*]|\d+\.)\s+/.test(l))) {
+      return "<ul>" + lines.map((l) => `<li>${inline(l.replace(/^\s*([-*]|\d+\.)\s+/, ""))}</li>`).join("") + "</ul>";
+    }
+    return `<p>${inline(block).replace(/\n/g, "<br>")}</p>`;
+  }).join("");
+}
+
+function addMessage(role, text, extraClass) {
+  const div = document.createElement("div");
+  div.className = `msg ${role}${extraClass ? " " + extraClass : ""}`;
+  if (role === "assistant") div.innerHTML = renderMarkdown(dropOctaves(text));
+  else div.textContent = text;
+  $("messages").append(div);
+  div.scrollIntoView({ block: "end" });
+  return div;
+}
+
+// "Read more in Open Music Theory: Modal mixture ↗" under a reply that used the theory library.
+const OMT_URL = /^https:\/\/human\.libretexts\.org\/Bookshelves\/Music\/Music_Theory\/Open_Music_Theory_2e_/;
+function addSources(bubble, sources) {
+  const links = (sources || []).filter((s) => s && typeof s.title === "string" && OMT_URL.test(s.url));
+  if (!links.length) return;
+  const line = document.createElement("div");
+  line.className = "sources";
+  line.append("Read more in Open Music Theory: ");
+  links.forEach((s, i) => {
+    if (i) line.append(" · ");
+    const a = document.createElement("a");
+    a.href = s.url; a.target = "_blank"; a.rel = "noopener noreferrer"; a.textContent = `${s.title} ↗`;
+    line.append(a);
+  });
+  bubble.append(line);
+}
+
+function renderMessages() {
+  $("messages").replaceChildren();
+  if (!current.history.length) {
+    addMessage("assistant", "I've read your page. Ask me anything about it: the key, the chord progression, a tricky passage, or how to practice it.");
+  }
+  for (const t of current.history) {
+    const div = addMessage(t.role, t.content);
+    if (t.sources) addSources(div, t.sources);
+  }
+}
+
+$("chat-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("chat-form").requestSubmit(); }
+});
+
+$("chat-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const message = $("chat-input").value.trim();
+  if (!message || !current) return;
+  $("chat-input").value = "";
+
+  const command = parsePlayCommand(message);
+  if (command) {
+    addMessage("user", message);
+    const b = measureBounds();
+    const range = command === "all" ? (b ? { first: b.lo, last: b.hi } : { first: 1, last: 1 }) : command;
+    const problem = playRange(range.first, range.last);
+    addMessage("cue", problem || cueText(range.first, range.last ?? b?.hi), "cue");
+    return;
+  }
+  enableChat(false);
+  addMessage("user", message);
+  const bubble = addMessage("assistant", "…");
+  const abort = new AbortController();
+  chatAbort = abort;
+  show("send", false);
+  show("stop-chat", true);
+  let reply = "";
+  let stopped = false;
+  let failed = null;
+  let guarded = false;
+  let sources = [];
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      signal: abort.signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        analysis: current.analysis,
+        signature: current.signature,
+        history: current.history.slice(-40).map(({ role, content }) => ({ role, content })), // last 20 exchanges
+        message,
+      }),
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      throw body?.error || { message: `Server error (${res.status}).` };
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let cut;
+      while ((cut = buffer.indexOf("\n\n")) >= 0) {
+        const line = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        if (!line.startsWith("data: ")) continue;
+        const event = JSON.parse(line.slice(6));
+        if (event.type === "text") { reply += event.text; bubble.innerHTML = renderMarkdown(dropOctaves(reply)); }
+        else if (event.type === "sources") sources = event.sources || [];
+        else if (event.type === "soggy") openSoggy(event);
+        else if (event.type === "error") failed = event;
+        else if (event.type === "play") {
+          const problem = playRange(event.first, event.last);
+          const cue = addMessage("cue", problem || cueText(event.first, event.last), "cue");
+          $("messages").insertBefore(cue, bubble); // cue above the reply that is still streaming
+        }
+        else if (event.type === "done") guarded = !!event.guarded;
+      }
+    }
+  } catch (err) {
+    if (err?.name === "AbortError") stopped = true; // the person pressed Stop
+    else failed = err instanceof Error ? { message: "Couldn't reach the server." } : err;
+  }
+  chatAbort = null;
+  show("stop-chat", false);
+  show("send", true);
+
+  if (stopped) {
+    if (!reply) { bubble.remove(); }
+    else {
+      bubble.classList.add("stopped");
+      bubble.append(Object.assign(document.createElement("div"), { className: "stopped-note", textContent: "Stopped." }));
+      current.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply) });
+      await saveSession(current);
+    }
+  } else if (failed) {
+    if (!reply) bubble.remove();
+    const id = failed.request_id ? ` (reference: ${failed.request_id})` : "";
+    addMessage("error", `${failed.message}${id}`, "error");
+  } else if (guarded) {
+    bubble.classList.add("guarded"); // off-topic redirect: not added to the conversation
+  } else {
+    addSources(bubble, sources);
+    current.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply), ...(sources.length ? { sources } : {}) });
+    await saveSession(current);
+  }
+  enableChat(true);
+  if (document.body.dataset.view === "music" && phone.matches) $("view-switch").classList.add("unread"); // answered while you were looking at the music
+  updateSwitch();
+  if (!phone.matches) $("chat-input").focus();
+});
+
+// Reopen the most recent piece, if any.
+(async () => {
+  const sessions = (await listSessions()).sort((a, b) => b.created - a.created);
+  if (sessions.length) await openSession(sessions[0]);
+  else await refreshSessionMenu();
+})();

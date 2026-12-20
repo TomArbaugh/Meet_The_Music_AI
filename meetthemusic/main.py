@@ -1,0 +1,427 @@
+"""Meet the Music: HTTP API and static web app.
+
+    POST /api/analyze   photo → MusicXML + music21 analysis (+ signature for chat)
+    POST /api/chat      streaming tutor reply (Server-Sent Events)
+    GET  /api/health
+
+Run locally:  .venv/bin/uvicorn meetthemusic.main:app --reload
+"""
+from __future__ import annotations
+
+import asyncio
+
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import re
+import time
+import uuid
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Annotated, Any, AsyncIterator, Literal
+
+from fastapi import FastAPI, File, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator
+from starlette.concurrency import run_in_threadpool
+
+from .analysis import Analysis, Playback, analyze
+from .config import Settings, get_settings
+from .soggynotes import asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, key_in_message, summarize_bar_modes, tonic_of
+from .errors import AppError, ErrorCode
+from .converse import ConverseLLM
+from .local import OllamaLLM
+from .bars import bars_block, cited_bars
+from .library import Library, format_library, sources_of, tokenize
+from .llm import LLM, ChatTurn, VisionReading
+from .logging_setup import configure_logging, log_event, request_id_var, timed
+from .omr import read_music
+from .orientation import axis_candidates, rotate
+from .prompts import OFF_TOPIC_REPLY
+from .signing import sign, verify
+from .validation import check_declared_type, to_jpeg_bytes, validate_and_normalize
+
+settings = get_settings()
+configure_logging(settings.log_level)
+PRODUCTION = settings.env == "production"
+# In production the interactive API docs and the schema are not served.
+app = FastAPI(title="Meet the Music", version="0.1.0",
+              docs_url=None if PRODUCTION else "/docs", redoc_url=None if PRODUCTION else "/redoc",
+              openapi_url=None if PRODUCTION else "/openapi.json")
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+library = Library.load(embeddings=settings.embeddings, aws_region=settings.aws_region, titan_model=settings.titan_embed_model)  # Open Music Theory passages; empty (and harmless) if kb/omt2.jsonl is missing
+log_event("library_loaded", passages=len(library.passages))
+_llm: LLM | ConverseLLM | OllamaLLM | None = None
+
+
+def get_llm() -> LLM | ConverseLLM | OllamaLLM:
+    global _llm
+    if _llm is None:
+        if settings.llm_provider == "converse":
+            _llm = ConverseLLM(settings)
+        elif settings.llm_provider == "ollama":
+            _llm = OllamaLLM(settings)
+        else:
+            _llm = LLM(settings)  # raises LLM_NOT_CONFIGURED when the provider is "none"
+    return _llm
+
+
+# --- Middleware: request id, access log, rate limit ---------------------------------------
+
+_hits: dict[str, deque[float]] = defaultdict(deque)
+
+
+def _client_key(request: Request) -> str:
+    ip = request.client.host if request.client else "unknown"
+    if settings.client_ip_header:
+        # CloudFront's own header ("1.2.3.4:5678" or "[2001:db8::1]:5678"); only reached by requests that passed the origin check.
+        seen = request.headers.get(settings.client_ip_header, "").strip()
+        if seen:
+            ip = seen[1:].split("]")[0] if seen.startswith("[") else seen.rsplit(":", 1)[0] if seen.count(":") == 1 else seen
+    return hashlib.sha256(ip.encode()).hexdigest()[:12]  # never log raw IPs
+
+
+def _rate_limited(client: str, limit: int) -> bool:
+    now = time.monotonic()
+    window = _hits[client]
+    while window and now - window[0] > 60:
+        window.popleft()
+    if len(window) >= limit:
+        return True
+    window.append(now)
+    return False
+
+
+def _security_headers() -> dict[str, str]:
+    soggy_origin = settings.soggy_notes_url.rstrip("/")
+    return {
+        "Content-Security-Policy": (
+            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
+            "font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+            f"frame-src {soggy_origin}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        ),
+        "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "strict-origin-when-cross-origin",
+        "Permissions-Policy": "camera=(self), microphone=(), geolocation=(), autoplay=(self \"" + soggy_origin + "\")",
+    }
+
+
+@app.middleware("http")
+async def request_context(request: Request, call_next):
+    incoming = request.headers.get("x-request-id", "")
+    request_id = incoming if re.fullmatch(r"[A-Za-z0-9-]{8,64}", incoming) else uuid.uuid4().hex
+    token = request_id_var.set(request_id)
+    client = _client_key(request)
+    started = time.perf_counter()
+    try:
+        if PRODUCTION and request.url.path != "/api/health" and not hmac.compare_digest(
+            request.headers.get("x-origin-secret", "").encode(), settings.origin_secret.encode()
+        ):
+            err = AppError(ErrorCode.FORBIDDEN, "Not available at this address.")
+            log_event("origin_rejected", logging.WARNING, path=request.url.path[:80])
+            response = JSONResponse(err.to_dict(request_id), status_code=err.status)
+        elif (
+            request.method == "POST"
+            and request.url.path.startswith("/api/")
+            and _rate_limited(client, settings.rate_limit_per_minute)
+        ):
+            err = AppError(ErrorCode.RATE_LIMITED, "Too many requests. Please wait a minute.")
+            response = JSONResponse(err.to_dict(request_id), status_code=err.status)
+        else:
+            response = await call_next(request)
+        response.headers["x-request-id"] = request_id
+        if PRODUCTION:
+            for name, value in _security_headers().items():
+                response.headers.setdefault(name, value)
+        if request.url.path.startswith("/api/"):
+            log_event(
+                "http_request",
+                method=request.method,
+                path=request.url.path,
+                status=response.status_code,
+                client=client,
+                duration_ms=round((time.perf_counter() - started) * 1000),
+            )
+        return response
+    finally:
+        request_id_var.reset(token)
+
+
+# --- Error handlers: every failure leaves as the same envelope ----------------------------
+
+
+@app.exception_handler(AppError)
+async def app_error_handler(request: Request, exc: AppError):
+    log_event("app_error", logging.WARNING, code=exc.code.value, error_message=exc.message, details=exc.details)
+    return JSONResponse(exc.to_dict(request_id_var.get()), status_code=exc.status)
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error_handler(request: Request, exc: RequestValidationError):
+    problems = [
+        {"field": ".".join(str(p) for p in e.get("loc", [])[1:]), "problem": e.get("msg")} for e in exc.errors()
+    ]
+    err = AppError(ErrorCode.INVALID_REQUEST, "The request is invalid.", {"problems": problems})
+    log_event("invalid_request", logging.WARNING, problems=problems)
+    return JSONResponse(err.to_dict(request_id_var.get()), status_code=err.status)
+
+
+@app.exception_handler(Exception)
+async def unhandled_error_handler(request: Request, exc: Exception):
+    logging.getLogger("meetthemusic").exception("unhandled_error", extra={"event": "unhandled_error"})
+    err = AppError(ErrorCode.INTERNAL, "Something went wrong on our side.")
+    return JSONResponse(err.to_dict(request_id_var.get()), status_code=err.status)
+
+
+# --- Endpoints ----------------------------------------------------------------------------
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    return {"status": "ok", "llm_provider": settings.llm_provider}
+
+
+class AnalyzeResponse(BaseModel):
+    request_id: str | None
+    analysis: Analysis
+    signature: str
+    musicxml: str
+    playback: Playback
+    preview_jpeg: str  # base64 JPEG of the upright page, for browsers that can't show HEIC
+
+
+async def _read_upload(file: UploadFile, s: Settings) -> bytes:
+    limit = int(s.max_upload_mb * 1024 * 1024)
+    data = await file.read(limit + 1)  # never buffer more than the limit
+    if len(data) > limit:
+        raise AppError(ErrorCode.IMAGE_TOO_LARGE, f"The image is larger than {s.max_upload_mb:g} MB.")
+    return data
+
+
+@app.post("/api/analyze", response_model=AnalyzeResponse)
+async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of sheet music")]):
+    check_declared_type(image.content_type, image.filename)
+    data = await _read_upload(image, settings)
+
+    with timed("validate_image") as log:
+        norm = await run_in_threadpool(validate_and_normalize, data, settings)
+        log.update(sha256=norm.sha256, format=norm.original_format, size=list(norm.original_size))
+
+    warnings: list[str] = []
+    reading: VisionReading | None = None
+    if settings.llm_provider == "none":
+        warnings.append("Chord symbols and titles need an AI model, which isn't configured on this server.")
+    elif not getattr(get_llm(), "supports_vision", True):
+        warnings.append("Chord symbols and titles need a model that can see images; the local model can't, so only the notes were read.")
+    else:
+        with timed("vision") as log:
+            upright = await run_in_threadpool(lambda: rotate(norm.image, axis_candidates(norm.image)[0]))
+            try:
+                reading = await get_llm().vision(await run_in_threadpool(to_jpeg_bytes, upright))
+                log.update(
+                    chords=sum(len(c.symbols) for c in reading.chord_symbols),
+                    titles=len(reading.titles),
+                    upside_down=reading.upside_down,
+                )
+            except AppError as err:
+                # Degrade gracefully: OMR and music21 still work without the vision stage.
+                log.update(vision_error=err.code.value)
+                warnings.append(f"Chord symbols couldn't be read this time ({err.message}).")
+        if reading is not None and not reading.is_sheet_music:
+            raise AppError(ErrorCode.NOT_SHEET_MUSIC, "This photo doesn't look like sheet music.")
+
+    with timed("omr") as log:
+        omr = await run_in_threadpool(
+            read_music, norm.image, settings, reading.upside_down if reading else None
+        )
+        log.update(rotation=omr.rotation, staffs=omr.staffs, attempts=len(omr.attempts))
+
+    with timed("analysis") as log:
+        chords = [(c.measure, c.symbols) for c in reading.chord_symbols] if reading else None
+        try:
+            result, merged_xml, playback = await run_in_threadpool(
+                analyze, omr.musicxml, chords, reading.titles if reading else None, omr.rotation
+            )
+        except AppError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise AppError(ErrorCode.ANALYSIS_FAILED, "The music was read but couldn't be analyzed.") from exc
+        if reading and reading.photo_issues:
+            warnings.append("Photo issues noticed: " + "; ".join(reading.photo_issues) + ".")
+        result.warnings = warnings + result.warnings
+        log.update(measures=result.measures, quality=result.quality, key=result.estimated_key,
+                   chords=len(result.chords), warnings=len(result.warnings))
+
+    return AnalyzeResponse(
+        request_id=request_id_var.get(),
+        analysis=result,
+        signature=sign(result, settings.signing_secret),
+        musicxml=merged_xml,
+        playback=playback,
+        preview_jpeg=base64.b64encode(
+            await run_in_threadpool(to_jpeg_bytes, omr.upright_image, 900, 80)
+        ).decode("ascii"),
+    )
+
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+class Turn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=settings.max_history_chars)
+
+    @field_validator("content")
+    @classmethod
+    def clean(cls, v: str) -> str:
+        return _CONTROL_CHARS.sub("", v)
+
+
+class ChatRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    analysis: Analysis
+    signature: str = Field(pattern=r"^[0-9a-f]{64}$")
+    history: list[Turn] = Field(default_factory=list, max_length=settings.max_history_turns * 2)
+    message: str = Field(min_length=1, max_length=settings.max_message_chars)
+
+    @field_validator("message")
+    @classmethod
+    def clean_message(cls, v: str) -> str:
+        v = _CONTROL_CHARS.sub("", v).strip()
+        if not v:
+            raise ValueError("message is empty")
+        return v
+
+    @field_validator("history")
+    @classmethod
+    def alternating(cls, v: list[Turn]) -> list[Turn]:
+        for i, turn in enumerate(v):
+            if turn.role != ("user" if i % 2 == 0 else "assistant"):
+                raise ValueError("history must alternate user/assistant, starting with user")
+        return v
+
+
+def _sse(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+@app.post("/api/chat")
+async def chat(req: ChatRequest):
+    if not verify(req.analysis, req.signature, settings.signing_secret):
+        raise AppError(
+            ErrorCode.INVALID_SIGNATURE,
+            "This analysis wasn't produced by this server (or the server restarted). Please analyze the photo again.",
+        )
+    llm = get_llm()
+
+    history = [ChatTurn(role=t.role, content=t.content) for t in req.history]
+    verdict = None
+    if settings.guard_enabled:
+        with timed("guard") as log:
+            verdict = await llm.guard(req.message, history)
+            log.update(on_topic=verdict.on_topic, reason=verdict.reason, lookup=verdict.lookup, search_query=verdict.search_query[:200])
+        if not verdict.on_topic:
+            async def redirect() -> AsyncIterator[str]:
+                yield _sse({"type": "text", "text": OFF_TOPIC_REPLY})
+                yield _sse({"type": "done", "guarded": True})
+
+            return StreamingResponse(redirect(), media_type="text/event-stream")
+
+    request_id = request_id_var.get()
+
+    # Did they ask to hear an interval or a mode? Soggy Notes (soggynotes.com) opens in a pop-up and plays it.
+    soggy = None
+    worked_out = ""
+    direct_reply = ""
+    asked_bars, _ = cited_bars(req.message)
+    if verdict is not None and not verdict.soggy_pattern and asked_bars and asks_about_modes(req.message):
+        # A small classifier can miss this: bars were named and the question is about modes, so it is about the music.
+        verdict.soggy_pattern, verdict.soggy_from_piece = "arpeggio", True
+    if verdict is not None and verdict.soggy_pattern:
+        key, modes, together, message = verdict.soggy_key, verdict.soggy_modes, verdict.soggy_together and asked_together(req.message), req.message
+        if verdict.soggy_pattern != "interval" and (verdict.soggy_from_piece or asked_bars):
+            # "What modes are in bars 1-3": work them out from the notes, and sound them together.
+            said = next((k for k in (key_in_message(x) for x in [req.message] + [h.content for h in reversed(req.history) if h.role == "user"]) if k), None)
+            home = said or tonic_of(req.analysis.estimated_key) or "C"
+            pairs = bar_modes(req.analysis.measure_text, asked_bars, home)
+            if pairs:
+                found = list(dict.fromkeys(mode for _, mode in pairs))
+                key, modes, together, message = home, [str(n) for n in found], True, ""
+                worked_out = describe_bar_modes(pairs, home)
+                direct_reply = summarize_bar_modes(pairs, home, not asked_bars, bool(said))
+        soggy = soggy_request(verdict.soggy_pattern, key, verdict.soggy_intervals, modes, together, settings.soggy_notes_url, message)
+        log_event("soggy_notes", pattern=verdict.soggy_pattern, opened=bool(soggy), label=(soggy or {}).get("label"))
+    soggy_note = f"<app_note>The app is opening the Soggy Notes pop-up now, playing exactly: {soggy['label']}. Talk about those modes and no others, by those names, in that key.{' The app worked this out from the notes, so state it as fact and explain it plainly: ' + worked_out if worked_out else ''} When you name notes, use letter names only (C, E, G or B♭), never octave numbers like C4.</app_note>" if soggy else ""
+
+    # Which bars did the user name? They are counted against the piece, and the phrase is dropped from the search.
+    cited, plain = cited_bars(req.message)
+    bars = bars_block(req.analysis, cited)
+    if cited:
+        log_event("bars_cited", bars=[str(b) for b in cited][:16], found=bool(bars) and "not in this reading" not in bars)
+
+    # Theory passages. The model words the search (a clean phrase in textbook terms, or "no lookup");
+    # if it gave nothing (guard off or unavailable), search the question itself.
+    if verdict is not None and not verdict.lookup:
+        query = ""
+    elif verdict is not None and verdict.search_query.strip():
+        query = verdict.search_query.strip()[:200]
+    else:
+        query = plain
+        if len(tokenize(query)) < 2 and history:  # a bare follow-up ("why?") borrows the previous question
+            query = f"{history[-2].content if len(history) >= 2 else ''} {query}"
+    passages, trace = [], {"keyword": [], "meaning": []}
+    if query:
+        passages, trace = await asyncio.to_thread(library.search_with_trace, query)  # embedding the question takes a moment
+    log_event("library_search", query=query, passages=[p.id for p in passages], **trace)
+
+    async def events() -> AsyncIterator[str]:
+        token = request_id_var.set(request_id)  # streaming runs after the middleware returns
+        chars = 0
+        try:
+            if soggy:
+                yield _sse({"type": "soggy", "url": soggy["url"], "origin": soggy["origin"], "config": soggy["config"], "label": soggy["label"]})
+            if passages:
+                yield _sse({"type": "sources", "sources": sources_of(passages)})
+            if direct_reply:  # worked out from the notes, so no model is asked to guess it
+                yield _sse({"type": "text", "text": direct_reply})
+                yield _sse({"type": "done"})
+                log_event("chat_complete", reply_chars=len(direct_reply), direct=True)
+                return
+            async for event in llm.chat(req.analysis, history, req.message, "\n\n".join(b for b in (soggy_note, bars, format_library(passages)) if b)):  # bars + theory passages
+                if event[0] == "play":
+                    yield _sse({"type": "play", "first": event[1], "last": event[2]})
+                else:
+                    chars += len(event[1])
+                    yield _sse({"type": "text", "text": event[1]})
+            yield _sse({"type": "done"})
+            log_event("chat_complete", reply_chars=chars)
+        except AppError as err:
+            log_event("chat_error", logging.WARNING, code=err.code.value, reply_chars=chars)
+            yield _sse({"type": "error", **err.to_dict(request_id)["error"]})
+        except Exception:  # noqa: BLE001
+            logging.getLogger("meetthemusic").exception("chat_stream_failed", extra={"event": "chat_stream_failed"})
+            yield _sse({"type": "error", "code": "INTERNAL", "message": "The reply stopped unexpectedly.",
+                        "request_id": request_id})
+        finally:
+            request_id_var.reset(token)
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+
+if WEB_DIR.exists():
+    class RevalidatingStaticFiles(StaticFiles):
+        """Browsers re-check the page files on every load, so edits show up on a normal reload."""
+
+        async def get_response(self, path, scope):
+            response = await super().get_response(path, scope)
+            response.headers["Cache-Control"] = "no-cache"
+            return response
+
+    app.mount("/", RevalidatingStaticFiles(directory=WEB_DIR, html=True), name="web")

@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#34244a">
+  <title>Meet the Music</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Shrikhand&family=Righteous&family=DM+Sans:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css?v=14">
+  <script src="https://cdn.jsdelivr.net/npm/opensheetmusicdisplay@3.0.0/build/opensheetmusicdisplay.min.js" defer></script>
+  <script src="playback.js?v=8" defer></script>
+  <script src="app.js?v=22" defer></script>
+</head>
+<body>
+  <div class="liquid" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+
+  <header>
+    <div class="brand">
+      <h1>Meet the Music</h1>
+      <p class="tagline">sit in with your sheet music</p>
+    </div>
+    <div class="header-actions">
+      <select id="sessions" aria-label="Saved pieces"></select>
+      <button id="delete-session" class="ghost" title="Delete this piece from this browser">Delete</button>
+      <label class="button" for="file">New photo</label>
+      <input id="file" type="file" accept="image/*,.heic,.heif" hidden>
+      <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+    </div>
+    <a class="home-link" href="https://tomarbaugh.com">Back to TomArbaugh.com</a>
+  </header>
+
+  <main>
+    <section id="music">
+      <div id="empty" class="card hero">
+        <h2>Drop the needle on a new tune</h2>
+        <p>Snap a page of sheet music. Meet the Music reads the notes and chord changes, works out the key and harmony, plays it back, and jams on the theory with you.</p>
+        <ul class="tips">
+          <li>One page per photo, held flat</li>
+          <li>Even light, no shadows across the staff</li>
+          <li>Fill the frame with the music</li>
+        </ul>
+        <label class="dropzone" for="file" title="Drop a photo here, paste one (⌘V or right-click), or click to browse" aria-label="Upload a photo: drop it here, paste it (⌘V or right-click for a Paste option), or click to browse">
+          <svg class="upload-icon" width="40" height="40" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 15V4"/><path d="M7.5 8.5 12 4l4.5 4.5"/><path d="M4 15v3.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V15"/>
+          </svg>
+        </label>
+        <div class="upload-actions">
+          <label class="button big" for="camera">Take a photo</label>
+          <button type="button" class="big ghost" id="paste-button">Paste a copied image</button>
+        </div>
+      </div>
+
+      <div id="status" class="card hidden" role="status"></div>
+      <div id="error" class="card error hidden" role="alert"></div>
+
+      <div id="result" class="hidden">
+        <div class="card">
+          <div class="photo-row">
+            <img id="photo" alt="Your photo">
+            <dl id="facts"></dl>
+          </div>
+          <ul id="warnings"></ul>
+        </div>
+        <div class="card" id="chords-card">
+          <h3>The changes</h3>
+          <table id="chords"><thead><tr><th>Bar</th><th>Chord</th><th>Roman</th><th>Notes</th></tr></thead><tbody></tbody></table>
+        </div>
+        <div class="card">
+          <h3>What the app read <span class="muted">check it against your page, or give it a listen</span></h3>
+          <div id="score" class="paper"></div>
+        </div>
+      </div>
+    </section>
+
+    <section id="chat" class="card">
+      <h2>Talk it over</h2>
+      <div id="messages" aria-live="polite"></div>
+      <form id="chat-form">
+        <textarea id="chat-input" rows="2" maxlength="2000" placeholder="Ask about the changes, or say “play bars 5–8”…" disabled></textarea>
+        <button id="send" type="submit" disabled>Send</button>
+        <button id="stop-chat" type="button" class="hidden" aria-label="Stop the reply">Stop</button>
+      </form>
+      <p class="soggy-hint">🎧 Ask about <b>intervals</b> or <b>modal patterns</b> and I'll play them. Try “play a major third and a perfect fifth from C” or “what does D Dorian sound like?”</p>
+      <p class="credit">Theory explanations draw on <a href="https://human.libretexts.org/Bookshelves/Music/Music_Theory/Open_Music_Theory_2e_(Gotham_et_al.)" target="_blank" rel="noopener noreferrer">Open Music Theory</a>, <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener noreferrer">CC BY-SA 4.0</a>.</p>
+    </section>
+  </main>
+
+  <footer id="now-playing" class="hidden" aria-label="Playback">
+    <div class="vinyl" aria-hidden="true"><div class="label"></div></div>
+    <div class="np-info">
+      <div class="np-title" id="np-title">—</div>
+      <div class="np-sub"><span id="np-range"></span> <span class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span> <span id="np-bar"></span></div>
+    </div>
+    <div class="np-controls">
+      <button id="play-all" class="round" title="Play the bars shown (first to last by default)" aria-label="Play">▶</button>
+      <button id="stop" class="round ghost" title="Stop" aria-label="Stop">■</button>
+      <div class="np-options">
+      <label class="field">bars <input id="from" type="number" min="1" value="1"> – <input id="to" type="number" min="1" value="1"></label>
+      <label class="field">tempo <input id="tempo" type="range" min="40" max="220" value="96"> <output id="tempo-out">96</output></label>
+      <label class="field check"><input id="with-chords" type="checkbox" checked> chords</label>
+      <label class="field check" title="Play pairs of eighth notes long-short instead of even"><input id="swing" type="checkbox"> swing</label>
+      <label class="field" id="swing-amount-field" hidden>feel <input id="swing-amount" type="range" min="55" max="75" value="67" aria-label="Swing amount"></label>
+      </div>
+    </div>
+  </footer>
+  <button id="view-switch" class="hidden" type="button" aria-label="Show the chat">
+    <img id="switch-photo" alt="">
+    <span id="switch-chat"><b>Chat</b><span id="switch-snippet"></span></span>
+    <i class="dot" aria-hidden="true"></i>
+  </button>
+  <div id="soggy-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="soggy-title">
+    <div class="modal-card">
+      <button id="soggy-close" class="modal-x" type="button" aria-label="Close">×</button>
+      <div id="soggy-title" class="modal-title"></div>
+      <iframe id="soggy-frame" title="Soggy Notes" allow="autoplay"></iframe>
+      <div class="modal-foot">
+        <button id="soggy-replay" type="button" class="ghost">Play again</button>
+        <span>No sound? Tap inside the window once, then play again.</span>
+      </div>
+    </div>
+  </div>
+  <div id="ctx-menu" role="menu" aria-label="Photo options" hidden>
+    <button type="button" role="menuitem" id="ctx-camera" class="touch-only">Take a photo</button>
+    <button type="button" role="menuitem" id="ctx-paste">Paste image</button>
+    <button type="button" role="menuitem" id="ctx-browse">Choose a photo…</button>
+  </div>
+  <div id="drop-overlay" aria-hidden="true"><div><span class="drop-icon">♪</span>Drop your sheet music</div></div>
+</body>
+</html>

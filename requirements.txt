@@ -1,0 +1,18 @@
+# OMR + music theory
+homr[cpu]==1.0.0
+music21==10.5.2
+# API
+fastapi>=0.115
+uvicorn[standard]>=0.30
+python-multipart>=0.0.9
+pydantic-settings>=2.4
+# Images
+pillow-heif>=0.18
+# Claude (Anthropic API or Amazon Bedrock)
+anthropic[bedrock]>=1.0
+boto3>=1.40
+botocore[crt]  # lets the AWS SDK use `aws login` credentials
+httpx>=0.27
+# Erasing words from the page before reading it (meetthemusic/prepare.py); falls back to the plain page without it
+rapidocr==3.10.1
+onnxruntime>=1.20

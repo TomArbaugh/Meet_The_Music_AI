@@ -1,0 +1,133 @@
+"""Settings, read from environment variables prefixed MT_ (or a .env file)."""
+from __future__ import annotations
+
+import secrets
+import sys
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_homr_bin() -> str:
+    # The homr CLI installed next to the running interpreter (the project venv).
+    return str(Path(sys.executable).parent / "homr")
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="MT_", env_file=".env", extra="ignore")
+
+    # --- Environment --------------------------------------------------------
+    # MT_ENV=development (default): anything goes; local models and a random signing secret are fine.
+    # MT_ENV=production: Bedrock only (Nova Lite + Titan embeddings unless you set others), a fixed
+    #   signing secret is required, the topic guard stays on, API docs are off, and security headers are sent.
+    #   A setting that breaks one of these rules stops the app at startup instead of running half-safe.
+    env: Literal["development", "production"] = "development"
+
+    # --- Claude -------------------------------------------------------------
+    # "none": run without Claude (no chord symbols, chat disabled).
+    # "anthropic": Claude API (local dev; credentials from `ant auth login` or ANTHROPIC_API_KEY).
+    # "bedrock": Claude on Amazon Bedrock (credentials from the standard AWS chain).
+    # "ollama": a model running on this computer (nothing leaves your machine).
+    # "converse": any other Bedrock model through the Converse API (default GLM 5.4).
+    llm_provider: Literal["none", "anthropic", "bedrock", "converse", "ollama"] = "none"
+    aws_region: str = "us-east-1"  # where Bedrock (chat models and Titan) is called; the app itself may run in another region
+    chat_model: str = "claude-haiku-5-5"
+    vision_model: str = "claude-haiku-5-5"
+    guard_model: str = "claude-haiku-5-5"
+    # Bedrock only: model the client-side refusal middleware retries on.
+    bedrock_fallback_model: str = "claude-opus-4-8"
+    chat_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
+    vision_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
+    chat_max_tokens: int = 1000  # a reply is at most this long on every provider
+    llm_timeout_s: float = 120.0
+    # Converse provider: Bedrock model or inference-profile IDs.
+    converse_chat_model: str = "us.amazon.nova-lite-v1:0"
+    converse_vision_model: str = "us.amazon.nova-lite-v1:0"
+    converse_guard_model: str = "us.amazon.nova-lite-v1:0"
+    converse_max_tokens: int = 1000
+    # Ollama provider (runs on this computer).
+    ollama_url: str = "http://127.0.0.1:11434"
+    ollama_chat_model: str = "qwen2.5:7b"
+    ollama_vision_model: str = ""  # an image-capable model, e.g. one pulled with `ollama pull`; empty = skip chord reading
+    ollama_guard_model: str = ""  # empty = use the chat model
+    # Meaning search: "off" (keywords only), "local" (a model on this computer; development only),
+    # "bedrock" (Amazon Titan Text Embeddings V2; needs kb/omt2.titan.vectors.* from scripts/build_embeddings.py --titan).
+    embeddings: Literal["off", "local", "bedrock"] = "off"
+    titan_embed_model: str = "amazon.titan-embed-text-v2:0"
+    ollama_num_ctx: int = 12288  # Ollama's default (4096) would cut off the analysis
+    ollama_max_tokens: int = 1000
+    guard_enabled: bool = True
+
+    # --- Uploads ------------------------------------------------------------
+    max_upload_mb: float = 15.0
+    min_short_side_px: int = 800
+    max_pixels: int = 60_000_000  # decompression-bomb guard
+    work_long_side_px: int = 2400  # images are downscaled to this before OMR
+
+    # --- OMR ----------------------------------------------------------------
+    homr_bin: str = Field(default_factory=_default_homr_bin)
+    homr_timeout_s: float = 180.0
+    prepare_pages: bool = True  # erase words (not music terms) before reading; never crops or resizes (meetthemusic/prepare.py)
+    # If more than this share of measures have the wrong length, retry upside down.
+    flip_retry_threshold: float = 0.5
+
+    # --- Chat limits --------------------------------------------------------
+    max_message_chars: int = 2000
+    max_history_turns: int = 30
+    max_history_chars: int = 20000
+
+    # --- Security -----------------------------------------------------------
+    # Signs analysis results so the client can't feed altered "facts" back into chat.
+    # Random per process by default: set it in .env to keep sessions valid across restarts.
+    signing_secret: str = Field(default_factory=lambda: secrets.token_hex(32))
+    rate_limit_per_minute: int = 30
+    # Behind CloudFront the caller's address is in a header CloudFront sets ("cloudfront-viewer-address"). Name it here to
+    # use it for rate limiting (production does). Only trusted together with origin_secret, which proves the request came
+    # through CloudFront.
+    client_ip_header: str = ""
+    # Production: CloudFront adds this value in the "x-origin-secret" header, and the app refuses everything without it,
+    # so the Lambda address can't be used directly to skip CloudFront.
+    origin_secret: str = ""
+
+    # --- Soggy Notes ------------------------------------------
+    # The tutor can open this page in a pop-up to play an interval or a mode. It must list this site's address
+    # in its VITE_ALLOWED_PARENT_ORIGINS or it ignores the settings it is sent.
+    soggy_notes_url: str = "https://soggynotes.com"
+
+    log_level: str = "INFO"
+
+    @model_validator(mode="after")
+    def _apply_environment(self) -> "Settings":
+        if self.env != "production":
+            return self
+        given = self.model_fields_set
+        if "llm_provider" not in given:
+            self.llm_provider = "converse"
+        if "embeddings" not in given:
+            self.embeddings = "bedrock"
+        if "client_ip_header" not in given:
+            self.client_ip_header = "cloudfront-viewer-address"
+        problems = []
+        if self.llm_provider not in ("converse", "bedrock", "anthropic"):
+            problems.append(f"MT_LLM_PROVIDER={self.llm_provider!r} is not allowed in production (use converse or bedrock)")
+        if self.embeddings == "local":
+            problems.append("MT_EMBEDDINGS=local needs PyTorch and is development only (use bedrock or off)")
+        if len(self.origin_secret) < 24:
+            problems.append("MT_ORIGIN_SECRET must be set to at least 24 random characters in production (CloudFront sends it)")
+        if not self.guard_enabled:
+            problems.append("MT_GUARD_ENABLED must stay on in production")
+        if "signing_secret" not in given or len(self.signing_secret) < 32:
+            problems.append("MT_SIGNING_SECRET must be set to at least 32 random characters in production")
+        if not self.soggy_notes_url.startswith("https://"):
+            problems.append("MT_SOGGY_NOTES_URL must be an https:// address in production")
+        if problems:
+            raise ValueError("Production settings rejected: " + "; ".join(problems))
+        return self
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()
