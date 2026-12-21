@@ -20,6 +20,7 @@ import anthropic
 from pydantic import BaseModel, Field
 
 from .analysis import Analysis
+from .budget import Budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
@@ -90,6 +91,7 @@ def map_llm_error(exc: Exception) -> AppError:
 class LLM:
     def __init__(self, settings: Settings):
         self.s = settings
+        self.budget = Budget(settings)
         if settings.llm_provider == "anthropic":
             # Credentials: ANTHROPIC_API_KEY, or a profile from `ant auth login`.
             self.client: Any = anthropic.AsyncAnthropic(timeout=settings.llm_timeout_s)
@@ -116,6 +118,7 @@ class LLM:
 
     def _log_usage(self, call: str, model: str, message: Any, started: float) -> None:
         usage = getattr(message, "usage", None)
+        self.budget.record(usage)
         log_event(
             "llm_call",
             call=call,
@@ -141,6 +144,7 @@ class LLM:
             )
 
     async def vision(self, jpeg: bytes) -> VisionReading:
+        self.budget.check()
         model = self.s.vision_model
         started = time.perf_counter()
         try:
@@ -177,6 +181,7 @@ class LLM:
 
     async def guard(self, text: str, history: list | None = None) -> TopicVerdict:
         """On-topic check. Fails open (on topic) if the classifier itself errors."""
+        self.budget.check()
         model = self.s.guard_model
         started = time.perf_counter()
         try:
@@ -204,6 +209,7 @@ class LLM:
         A manual tool loop: when Claude calls play_measures, the range is checked against the
         piece, a play event goes to the browser, and Claude gets a tool_result and continues.
         """
+        self.budget.check()
         model = self.s.chat_model
         context = json.dumps(analysis.model_dump(mode="json", exclude_none=True), indent=1)
         messages: list[dict[str, Any]] = [{"role": t.role, "content": t.content} for t in history]

@@ -12,7 +12,11 @@ Parameters:
   OriginSecret: {Type: String, NoEcho: true, MinLength: 24, Description: "CloudFront sends this to the app; the app refuses requests without it."}
   AlertEmail: {Type: String, Description: "Gets the budget warning."}
   MonthlyBudgetUsd: {Type: Number, Default: 10}
-  BedrockRegion: {Type: String, Default: us-east-1, Description: "Where Nova Lite and Titan are called."}
+  LlmProvider: {Type: String, Default: anthropic, AllowedValues: [anthropic, converse], Description: "anthropic = the Claude API (Haiku). converse = Amazon Bedrock Nova Lite, once this account's Bedrock limits are raised."}
+  AnthropicApiKey: {Type: String, NoEcho: true, Default: "", Description: "Claude API key. Needed when LlmProvider is anthropic. Use a key from a workspace with its own spend limit."}
+  MonthlyModelBudgetUsd: {Type: Number, Default: 9, Description: "The app refuses new questions once this month's model spend reaches this (minus a small reserve)."}
+  Embeddings: {Type: String, Default: "off", AllowedValues: ["off", bedrock], Description: "off = keyword search only. bedrock = Titan meaning search (needs Bedrock access)."}
+  BedrockRegion: {Type: String, Default: us-east-1, Description: "Where Nova Lite and Titan are called (when used)."}
   ChatModel: {Type: String, Default: "us.amazon.nova-lite-v1:0"}
   SoggyNotesUrl: {Type: String, Default: "https://soggynotes.com"}
   DomainName: {Type: String, Default: "", Description: "Optional, such as meetthemusic.live. Needs CertificateArn."}
@@ -23,10 +27,20 @@ Parameters:
     Description: "Cap on simultaneous requests (a cost guard). -1 = none. New accounts often can't reserve any."
 
 Conditions:
+  UseAnthropic: !Equals [!Ref LlmProvider, anthropic]
   CapConcurrency: !Not [!Equals [!Ref ReservedConcurrency, -1]]
   HasDomain: !And [!Not [!Equals [!Ref DomainName, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
 
 Resources:
+  # The month's model spend, added to after every call so every copy of the function sees the same total.
+  SpendTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: meetthemusic-spend
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: pk, AttributeType: S}]
+      KeySchema: [{AttributeName: pk, KeyType: HASH}]
+
   Logs:
     Type: AWS::Logs::LogGroup
     Properties:
@@ -51,15 +65,23 @@ Resources:
           MT_SIGNING_SECRET: !Ref SigningSecret
           MT_ORIGIN_SECRET: !Ref OriginSecret
           MT_AWS_REGION: !Ref BedrockRegion
-          MT_LLM_PROVIDER: converse
+          MT_LLM_PROVIDER: !Ref LlmProvider
+          ANTHROPIC_API_KEY: !If [UseAnthropic, !Ref AnthropicApiKey, !Ref "AWS::NoValue"]
+          MT_MONTHLY_BUDGET_USD: !Ref MonthlyModelBudgetUsd
+          MT_BUDGET_TABLE: !Ref SpendTable
+          MT_BUDGET_REGION: !Ref "AWS::Region"
           MT_CONVERSE_CHAT_MODEL: !Ref ChatModel
           MT_CONVERSE_GUARD_MODEL: !Ref ChatModel
           MT_CONVERSE_VISION_MODEL: !Ref ChatModel
-          MT_EMBEDDINGS: bedrock
+          MT_EMBEDDINGS: !Ref Embeddings
           MT_SOGGY_NOTES_URL: !Ref SoggyNotesUrl
           MT_RATE_LIMIT_PER_MINUTE: "20"
           MT_LOG_LEVEL: INFO
       Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+              Resource: !GetAtt SpendTable.Arn
         - Statement:
             - Effect: Allow
               Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]

@@ -43,6 +43,18 @@ class Settings(BaseSettings):
     vision_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
     chat_max_tokens: int = 1000  # a reply is at most this long on every provider
     llm_timeout_s: float = 120.0
+    # Monthly spending cap on the paid model, in dollars (0 = no cap). Counted from each call's tokens at the prices below
+    # (Claude Haiku 5.5, per million tokens; check them against the pricing page). Cached reads are priced at the full
+    # input rate on purpose, so the count can only run high.
+    monthly_budget_usd: float = 0.0
+    budget_reserve_usd: float = 0.25  # stop this far below the cap: a few questions can be in flight at once
+    budget_file: str = ".data/spend.json"  # development: where the month's total is kept
+    budget_table: str = ""  # production: DynamoDB table (key "pk") that holds it
+    budget_region: str = "us-east-2"
+    price_input_per_mtok: float = 0.10
+    price_output_per_mtok: float = 0.50
+    price_cache_read_per_mtok: float = 0.10
+    price_cache_write_per_mtok: float = 0.125
     # Converse provider: Bedrock model or inference-profile IDs.
     converse_chat_model: str = "us.amazon.nova-lite-v1:0"
     converse_vision_model: str = "us.amazon.nova-lite-v1:0"
@@ -112,9 +124,13 @@ class Settings(BaseSettings):
             self.client_ip_header = "cloudfront-viewer-address"
         problems = []
         if self.llm_provider not in ("converse", "bedrock", "anthropic"):
-            problems.append(f"MT_LLM_PROVIDER={self.llm_provider!r} is not allowed in production (use converse or bedrock)")
+            problems.append(f"MT_LLM_PROVIDER={self.llm_provider!r} is not allowed in production (use anthropic, converse or bedrock)")
         if self.embeddings == "local":
             problems.append("MT_EMBEDDINGS=local needs PyTorch and is development only (use bedrock or off)")
+        if self.llm_provider == "anthropic" and self.monthly_budget_usd <= 0:
+            problems.append("MT_MONTHLY_BUDGET_USD must be set above 0 in production when the paid Anthropic API is used")
+        if self.monthly_budget_usd > 0 and not self.budget_table:
+            problems.append("MT_BUDGET_TABLE must name a DynamoDB table in production, so every Lambda copy shares one spend total")
         if len(self.origin_secret) < 24:
             problems.append("MT_ORIGIN_SECRET must be set to at least 24 random characters in production (CloudFront sends it)")
         if not self.guard_enabled:
