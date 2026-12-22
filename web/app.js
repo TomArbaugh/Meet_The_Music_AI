@@ -73,10 +73,31 @@ function setStatus(text) {
   show("status", !!text);
 }
 
+// Errors show only their type, never the detail.
+const ERROR_TYPES = {
+  INVALID_REQUEST: "Invalid request", INVALID_IMAGE: "Not a usable image", IMAGE_TOO_LARGE: "Image too large",
+  IMAGE_TOO_SMALL: "Image too small", NOT_SHEET_MUSIC: "Not sheet music", OMR_FAILED: "Couldn't read the music",
+  OMR_TIMEOUT: "Reading took too long", ANALYSIS_FAILED: "Analysis failed", INVALID_SIGNATURE: "Analysis expired",
+  OFF_TOPIC: "Off topic", RATE_LIMITED: "Too many requests", FORBIDDEN: "Not allowed", BUDGET_REACHED: "Monthly budget reached",
+  VISITOR_LIMIT: "Daily limit reached", REQUEST_TOO_LARGE: "Request too large", LLM_NOT_CONFIGURED: "Model not set up",
+  LLM_AUTH: "Model sign-in problem", MODEL_THROTTLED: "Model busy", MODEL_REFUSAL: "Model declined",
+  MODEL_UNAVAILABLE: "Model unavailable", INTERNAL: "Something went wrong", UNREACHABLE: "Couldn't reach the server", BUSY: "Still reading the last photo", ONE_PHOTO: "One photo at a time", NO_MENU_PASTE: "Can't paste from a menu", CLIPBOARD: "Clipboard not allowed",
+};
+const errorType = (err) => ERROR_TYPES[err?.code] || "Something went wrong";
+
+// A pinwheel over the page while a song is opened or read, so it is clear the app is working.
+let busyTimer = 0;
+function setBusy(text) {
+  clearTimeout(busyTimer);
+  if (!text) { show("busy", false); return; }
+  $("busy-text").textContent = text;
+  busyTimer = setTimeout(() => show("busy", true), 150); // a switch that takes a blink needs no pinwheel
+}
+
 function setError(err) {
   if (!err) { show("error", false); return; }
   const id = err.request_id ? ` (reference: ${err.request_id})` : "";
-  $("error").textContent = `${err.message || "Something went wrong."}${id}`;
+  $("error").textContent = `${errorType(err)}${id}`;
   show("error", true);
 }
 
@@ -101,7 +122,8 @@ async function refreshSessionMenu() {
 
 $("sessions").addEventListener("change", async (e) => {
   if (!e.target.value) return;
-  await openSession(await loadSession(e.target.value));
+  setBusy("Opening the song…");
+  try { await openSession(await loadSession(e.target.value)); } finally { setBusy(null); }
 });
 
 $("delete-session").addEventListener("click", async () => {
@@ -244,8 +266,8 @@ window.addEventListener("drop", (e) => {
   document.body.classList.remove("dragging");
   const files = [...e.dataTransfer.files];
   if (!files.length) return;
-  if (analyzing) { setError({ message: "Still reading the last photo. Drop the next one when it's done." }); return; }
-  if (files.length > 1) setError({ message: "One photo at a time: reading the first one you dropped." });
+  if (analyzing) { setError({ code: "BUSY" }); return; }
+  if (files.length > 1) setError({ code: "ONE_PHOTO" });
   analyzeFile(files[0], files.length > 1);
 });
 
@@ -278,7 +300,7 @@ window.addEventListener("paste", (e) => {
   // In a text box, text that came along with the image (not just the file's own name) wins: it is a normal text paste.
   if (inTextBox && text && text !== file.name) return;
   e.preventDefault();
-  if (analyzing) { setError({ message: "Still reading the last photo. Paste the next one when it's done." }); return; }
+  if (analyzing) { setError({ code: "BUSY" }); return; }
   analyzeFile(pastedName(file));
 });
 
@@ -304,8 +326,12 @@ function showMenu(x, y) {
   menuItems()[0].focus();
 }
 
-document.querySelectorAll(".dropzone").forEach((zone) =>
-  zone.addEventListener("contextmenu", (e) => { e.preventDefault(); showMenu(e.clientX, e.clientY); }));
+// Right-click (or ctrl-click) anywhere on the page offers Paste, with a song open or not. Text boxes keep their own menu (copy, paste text).
+document.addEventListener("contextmenu", (e) => {
+  if (e.target.closest("input, textarea, select, [contenteditable]")) return;
+  e.preventDefault();
+  showMenu(e.clientX, e.clientY);
+});
 document.addEventListener("pointerdown", (e) => { if (!menu.hidden && !menu.contains(e.target)) hideMenu(); });
 window.addEventListener("blur", hideMenu);
 window.addEventListener("resize", hideMenu);
@@ -322,20 +348,29 @@ $("ctx-paste").addEventListener("click", pasteFromClipboard);
 $("paste-button").addEventListener("click", pasteFromClipboard);
 
 // On a phone, "New photo" offers the camera, the photo library and paste. Computers go straight to the file picker.
-document.querySelector('.header-actions label[for="file"]').addEventListener("click", (e) => {
-  if (!phone.matches) return;
-  e.preventDefault();
-  const r = e.currentTarget.getBoundingClientRect();
-  showMenu(r.right - 190, r.bottom + 6);
+// (A real button that opens the picker from its own click: some browsers won't open it from a label.)
+$("new-photo").addEventListener("click", (e) => {
+  if (!plainClick(e)) return;
+  if (phone.matches) {
+    const r = e.currentTarget.getBoundingClientRect();
+    showMenu(r.right - 190, r.bottom + 6);
+  } else {
+    $("file").click();
+  }
 });
+// Only a plain left click opens a picker: a right click (or ctrl-click on a Mac) is for the Paste menu.
+const plainClick = (e) => e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey;
+document.querySelector('label[for="camera"]')?.addEventListener("click", (e) => { e.preventDefault(); if (plainClick(e)) $("camera").click(); });
+// The big drop area opens the picker the same way.
+document.querySelector('label.dropzone[for="file"]')?.addEventListener("click", (e) => { e.preventDefault(); if (plainClick(e)) $("file").click(); });
 
 async function pasteFromClipboard() {
   hideMenu();
-  if (analyzing) { setError({ message: "Still reading the last photo. Paste the next one when it's done." }); return; }
-  if (!navigator.clipboard?.read) { setError({ message: "This browser can't paste from a menu. Press ⌘V on this page instead." }); return; }
+  if (analyzing) { setError({ code: "BUSY" }); return; }
+  if (!navigator.clipboard?.read) { setError({ code: "NO_MENU_PASTE" }); return; }
   let items;
   try { items = await navigator.clipboard.read(); }
-  catch { setError({ message: "The browser didn't allow reading the clipboard. Allow it when asked, or press ⌘V on this page." }); return; }
+  catch { setError({ code: "CLIPBOARD" }); return; }
   let file = null, html = "";
   for (const item of items) {
     const kind = item.types.find((t) => t.startsWith("image/"));
@@ -379,9 +414,10 @@ async function analyzeFile(file, keepNotice = false) {
   if (analyzing) return;
   if (!keepNotice) setError(null);
   const problem = validateFile(file);
-  if (problem) { setError({ message: problem }); return; }
+  if (problem) { setError({ code: "INVALID_IMAGE" }); return; }
 
   analyzing = true;
+  setBusy("Opening the song…");
   try {
     // Every song stays saved in this browser. Choosing one again doesn't upload it or use up one of today's songs.
     const hash = await fileHash(file);
@@ -396,12 +432,14 @@ async function analyzeFile(file, keepNotice = false) {
     await readNewSong(file, hash);
   } finally {
     analyzing = false;
+    setBusy(null);
   }
 }
 
 async function readNewSong(file, hash) {
   show("empty", false);
   setStatus("Reading the music. This takes 10–60 seconds…");
+  setBusy("Reading the music. This takes 10–60 seconds…");
   const form = new FormData();
   form.append("image", await shrink(file));
   try {
@@ -424,10 +462,11 @@ async function readNewSong(file, hash) {
     await saveSession(session);
     await openSession(session);
   } catch (err) {
-    setError(err instanceof Error ? { message: "Couldn't reach the server. Is it running?" } : err);
+    setError(err instanceof Error ? { code: "UNREACHABLE" } : err);
     if (!current) show("empty", true);
   } finally {
     setStatus(null);
+    setBusy(null);
   }
 }
 
@@ -465,6 +504,7 @@ async function useStock(id) {
   closeStock();
   if (analyzing) return;
   analyzing = true;
+  setBusy("Opening the song…");
   try {
     const hash = `stock:${id}`;
     const known = (await listSessions()).find((s) => s.hash === hash);
@@ -483,10 +523,11 @@ async function useStock(id) {
     await saveSession(session);
     await openSession(session);
   } catch (err) {
-    setError(err instanceof Error ? { message: "Couldn't reach the server. Is it running?" } : err);
+    setError(err instanceof Error ? { code: "UNREACHABLE" } : err);
   } finally {
     analyzing = false;
     setStatus(null);
+    setBusy(null);
   }
 }
 
@@ -579,8 +620,39 @@ async function renderScore(xml) {
 const player = new Player();
 const np = $("now-playing");
 
-player.onProgress = (n) => { $("np-bar").textContent = `bar ${n}`; };
-player.onEnd = () => { np.classList.remove("playing"); $("np-bar").textContent = ""; };
+const track = $("track");
+let scrubbing = false;   // the person is holding the track bar
+let startFraction = 0;   // where the next ▶ begins, set by moving the track bar while stopped
+player.onProgress = (n, fraction) => {
+  $("np-bar").textContent = `bar ${n}`;
+  if (!scrubbing && fraction != null) track.value = Math.round(fraction * 1000);
+};
+player.onEnd = () => { np.classList.remove("playing"); $("np-bar").textContent = ""; track.value = 0; startFraction = 0; };
+
+// The bars the track bar spans: the ones in the from/to boxes (what ▶ plays).
+function trackSpan() {
+  const ms = current?.playback?.measures || [];
+  const first = parseInt($("from").value, 10), last = parseInt($("to").value, 10);
+  const span = ms.filter((m) => m.n >= Math.min(first, last) && m.n <= Math.max(first, last));
+  return span.length ? span : ms;
+}
+function barAtFraction(f) {
+  const span = trackSpan();
+  if (!span.length) return null;
+  const from = Math.min(...span.map((m) => m.start)), to = Math.max(...span.map((m) => m.start + m.dur));
+  const q = from + f * (to - from);
+  return (span.find((m) => q >= m.start && q < m.start + m.dur) || span[span.length - 1]).n;
+}
+track.addEventListener("input", () => {
+  scrubbing = true;
+  const bar = barAtFraction(track.value / 1000);
+  if (bar != null) $("np-bar").textContent = `bar ${bar}`;
+});
+track.addEventListener("change", () => {
+  scrubbing = false;
+  const f = track.value / 1000;
+  if (player.playing) player.seek(f); else startFraction = f; // stopped: the next ▶ starts from here
+});
 
 function measureBounds() {
   const ms = current?.playback?.measures || [];
@@ -593,7 +665,8 @@ function setupNowPlaying(session) {
   $("np-title").textContent = session.title;
   const b = measureBounds();
   const hasAudio = !!b;
-  for (const id of ["play-all", "from", "to"]) $(id).disabled = !hasAudio;
+  for (const id of ["play-all", "from", "to", "track"]) $(id).disabled = !hasAudio;
+  track.value = 0; startFraction = 0;
   if (!hasAudio) {
     $("np-range").textContent = "re-analyze this photo to enable playback";
     return;
@@ -607,7 +680,7 @@ function setupNowPlaying(session) {
 }
 
 // Play [first, last] inclusive; last null = to the end. Returns an error message or null.
-function playRange(first, last) {
+function playRange(first, last, fromTrack = false) {
   const b = measureBounds();
   if (!b) return "Playback isn't available for this piece. Re-analyze the photo to enable it.";
   if (last == null) last = b.hi;
@@ -617,7 +690,9 @@ function playRange(first, last) {
     bpm: +$("tempo").value,
     chords: $("with-chords").checked,
     swing: $("swing").checked ? +$("swing-amount").value / 100 : 0.5,
+    startFraction: fromTrack ? startFraction : 0, // a chat command starts at the top of its bars; ▶ starts where the track bar was left
   });
+  startFraction = 0;
   if (!ok) return "Nothing to play in that range.";
   np.classList.add("playing");
   $("np-range").textContent = first === last ? `bar ${first}` : `bars ${first}–${last}`;
@@ -635,11 +710,12 @@ function playSelected() {
   let last = parseInt($("to").value, 10);
   if (Number.isNaN(first)) first = b.lo;
   if (Number.isNaN(last)) last = b.hi;
-  const msg = playRange(Math.max(b.lo, Math.min(first, b.hi)), Math.max(b.lo, Math.min(last, b.hi)));
+  const msg = playRange(Math.max(b.lo, Math.min(first, b.hi)), Math.max(b.lo, Math.min(last, b.hi)), true);
   if (msg) addMessage("cue", msg, "cue");
 }
 $("play-all").addEventListener("click", playSelected);
 for (const id of ["from", "to"]) {
+  $(id).addEventListener("change", () => { if (!player.playing) { startFraction = 0; track.value = 0; } });
   $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); playSelected(); } });
 }
 $("stop").addEventListener("click", () => player.stop());
@@ -798,7 +874,7 @@ $("chat-form").addEventListener("submit", async (e) => {
     }
   } catch (err) {
     if (err?.name === "AbortError") stopped = true; // the person pressed Stop
-    else failed = err instanceof Error ? { message: "Couldn't reach the server." } : err;
+    else failed = err instanceof Error ? { code: "UNREACHABLE" } : err;
   }
   chatAbort = null;
   show("stop-chat", false);
@@ -815,7 +891,7 @@ $("chat-form").addEventListener("submit", async (e) => {
   } else if (failed) {
     if (!reply) bubble.remove();
     const id = failed.request_id ? ` (reference: ${failed.request_id})` : "";
-    addMessage("error", `${failed.message}${id}`, "error");
+    addMessage("error", `${errorType(failed)}${id}`, "error");
   } else if (guarded) {
     bubble.classList.add("guarded"); // off-topic redirect: not added to the conversation
   } else {

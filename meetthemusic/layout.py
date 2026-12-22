@@ -42,7 +42,10 @@ def parse_time(text: str | None) -> tuple[int, int] | None:
 
 
 def from_reading(reading) -> Layout:
-    sharps = reading.key_sharps if reading.key_sharps is not None and -7 <= reading.key_sharps <= 7 else None
+    one_staff = reading.staves_per_system in (None, 1)
+    # On a page with several staves each can print its own key signature (a solo part written in another key), so the one read
+    # from the first staff is not imposed on all of them.
+    sharps = reading.key_sharps if one_staff and reading.key_sharps is not None and -7 <= reading.key_sharps <= 7 else None
     # The clef read is the first staff's. It is imposed only on a single-line page: on a piano page the staves have different clefs.
     clef_name = reading.clef if reading.staves_per_system in (None, 1) else None
     return Layout(clef_name, sharps, parse_time(reading.time_signature))
@@ -75,20 +78,24 @@ def apply_layout(xml: str, layout: Layout) -> tuple[str, list[str]]:
         first = measures[0]
 
         if layout.clef is not None:
+            # The page's clef is the one the first staff opens with. It is imposed on that opening clef only: a clef sign printed
+            # later in the line (bass, a few notes in treble, bass again) is a change the page makes, and it stays as homr read it.
             want = CLEFS[layout.clef]()
-            had = {_clef_name(c) for c in part.recurse().getElementsByClass(clef.Clef)}
+            clefs = sorted(part.recurse().getElementsByClass(clef.Clef), key=lambda c: c.getOffsetInHierarchy(part))
+            opening = clefs[0] if clefs else None
             moved = 0
-            for n in part.recurse().notes:
-                old = n.getContextByClass(clef.Clef)
-                if old is not None and old.lowestLine != want.lowestLine:
-                    for p in n.pitches:
-                        _move(p, want.lowestLine - old.lowestLine)
-                    moved += 1
-            for c in list(part.recurse().getElementsByClass(clef.Clef)):
-                c.activeSite.remove(c)
-            first.insert(0, want)
-            if had != {layout.clef}:
-                notes_made.append(f"clef: the note reader had {' and '.join(sorted(had)) or 'none'}, the page has {layout.clef}"
+            if opening is None:
+                first.insert(0, want)
+                notes_made.append(f"clef: the note reader had none, the page has {layout.clef}")
+            elif _clef_name(opening) != layout.clef:
+                for n in part.recurse().notes:
+                    if n.getContextByClass(clef.Clef) is opening:
+                        for p in n.pitches:
+                            _move(p, want.lowestLine - opening.lowestLine)
+                        moved += 1
+                site = opening.activeSite
+                site.replace(opening, want)
+                notes_made.append(f"clef: the note reader had {_clef_name(opening)} at the start, the page has {layout.clef}"
                                   + (f" ({moved} notes moved to match)" if moved else ""))
 
         if layout.time is not None:

@@ -49,7 +49,7 @@ def test_unreadable_chord_symbol_is_kept_as_text():
 
 def test_several_pieces_warns():
     result, _, _ = analyze(scale_musicxml(), titles=["Song A", "Song B"])
-    assert any("2 pieces" in w for w in result.warnings)
+    assert "Several pieces on one page" in result.warnings and not any("Song A" in w for w in result.warnings)
 
 
 @pytest.mark.parametrize(

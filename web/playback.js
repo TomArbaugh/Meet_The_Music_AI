@@ -120,7 +120,7 @@ class Player {
    * Play measures [first, last] (inclusive, by measure number).
    * data: { measures: [{n, start, dur}], events: [[start, dur, midi, voice]] }, voice 1 = chord symbol.
    */
-  play(data, first, last, { bpm = 90, chords = true, swing = 0.5 } = {}) {
+  play(data, first, last, { bpm = 90, chords = true, swing = 0.5, startFraction = 0 } = {}) {
     this.stop();
     const span = data.measures.filter((m) => m.n >= first && m.n <= last);
     if (!span.length) return false;
@@ -135,7 +135,9 @@ class Player {
     this.chordBus = this.ctx.createGain();
     this.chordBus.gain.value = chords ? 1 : 0;
     this.chordBus.connect(this.bus);
-    this._schedule(this._from, this.ctx.currentTime + 0.12);
+    // startFraction: begin part of the way through the range (0 to 1), as when the track bar was moved before pressing play
+    const begin = this._from + Math.min(Math.max(startFraction, 0), 0.999) * (this._to - this._from);
+    this._schedule(begin, this.ctx.currentTime + 0.12);
 
     this.playing = true;
     const tick = () => {
@@ -144,7 +146,8 @@ class Player {
       const elapsedQ = (now - this._t0) / this._secPerQ + this._from;
       if (now - this._t0 >= (this._to - this._from) * this._secPerQ + 0.3) { this.stop(true); return; }
       const current = span.find((m) => elapsedQ >= m.start && elapsedQ < m.start + m.dur);
-      if (current && this.onProgress) this.onProgress(current.n);
+      const fraction = Math.min(Math.max((elapsedQ - this._from) / Math.max(this._to - this._from, 1e-6), 0), 1);
+      if (current && this.onProgress) this.onProgress(current.n, fraction);
       this._raf = requestAnimationFrame(tick);
     };
     this._raf = requestAnimationFrame(tick);
@@ -165,6 +168,15 @@ class Player {
     const reached = Math.max((now - this._t0) / this._secPerQ + this._from, this._from);
     this._cancelUpcoming(now);
     this._schedule(Player.unswung(reached, was.swing), now + 0.04);
+  }
+
+  /** Jump to a place in the range being played (0 = its first bar, 1 = its end). Does nothing when nothing is playing. */
+  seek(fraction) {
+    if (!this.playing) return;
+    const now = this.ctx.currentTime;
+    const q = this._from + Math.min(Math.max(fraction, 0), 0.999) * (this._to - this._from);
+    this._cancelUpcoming(now);
+    this._schedule(q, now + 0.04);
   }
 
   stop(finished = false) {

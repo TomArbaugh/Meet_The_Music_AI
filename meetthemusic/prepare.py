@@ -12,9 +12,13 @@ is painted over with the page's background colour, in any language, except:
     it mistakes for text are left alone.
 
 The page is never cropped or resized.
+
+The words that are erased are not thrown away: printed_text() returns them (title, composer, dates, notes in the margin) so the chat can
+answer questions about the history of the piece from what the page says.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import threading
 from functools import lru_cache
@@ -61,17 +65,46 @@ def should_erase(text: str, confidence: float) -> bool:
     return not any(t in music_terms() for t in _tokens(text))
 
 
+_seen: dict[str, list] = {}  # the text found on the last few pages, so a page is read for text once even if it is prepared again
+
+
 def _find_text(img: Image.Image):
     global _engine  # noqa: PLW0603
+    pixels = np.asarray(img.convert("RGB"))
+    digest = hashlib.blake2b(pixels.tobytes(), digest_size=16).hexdigest()
+    if digest in _seen:
+        return _seen[digest]
     with _lock:  # one engine, used by one thread at a time
         if _engine is None:
             from rapidocr import RapidOCR  # noqa: PLC0415 - heavy import, only when needed
 
             _engine = RapidOCR()
-        result = _engine(np.asarray(img.convert("RGB")))
-    if result.txts is None:
+        result = _engine(pixels)
+    found = [] if result.txts is None else list(zip(result.boxes, result.txts, result.scores))
+    if len(_seen) >= 4:
+        _seen.pop(next(iter(_seen)))
+    _seen[digest] = found
+    return found
+
+
+MAX_TEXT_LINES = 60
+MAX_TEXT_CHARS = 120
+
+
+def printed_text(img: Image.Image) -> list[str]:
+    """The words that prepare() erases, top to bottom: the title, composer, dates, notes in the margin. Kept so the chat can look
+    things up in them. Returns [] if the text finder fails."""
+    try:
+        found = _find_text(img)
+    except Exception:  # noqa: BLE001
         return []
-    return list(zip(result.boxes, result.txts, result.scores))
+    words = [(float(box.min(axis=0)[1]), float(box.min(axis=0)[0]), text) for box, text, score in found if should_erase(text, float(score))]
+    lines: list[str] = []
+    for _, _, text in sorted(words):
+        text = re.sub(r"\s+", " ", re.sub(r"[\x00-\x1f\x7f]", " ", text)).strip()[:MAX_TEXT_CHARS]
+        if text and text not in lines:
+            lines.append(text)
+    return lines[:MAX_TEXT_LINES]
 
 
 def erase_words(img: Image.Image) -> Image.Image:

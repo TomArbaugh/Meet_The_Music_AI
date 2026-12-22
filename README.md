@@ -34,6 +34,14 @@ Restart the server after you change `.env`.
 
 The playback voice is a small electric-piano synth. It plays what the app *read*, so hearing it is also a quick way to catch misread notes.
 
+## Reading details
+
+- **Solo and piano pages.** Claude flags a page with a solo staff above the piano. homr often misses that staff, so each solo band is cut out, read alone, and put back in order as its own part (kept only if its bar count matches the piano's). The page's clef is imposed on the opening clef only; later clef changes stay as read.
+- **Bars that don't add up.** A band whose bars don't fit the time signature is cut again a little differently and read again; a new reading is kept only if it has the same number of bars and fewer bad ones. Any short bar still left gets a hidden rest at its end so the next bar starts in place; bars that are too long are counted and reported.
+- **Printed words are kept.** The words erased from the page for the note reader (title, composer, dates, margin notes) are stored in the analysis as `printed_text` so the chat can answer history questions from them.
+- **Warnings and errors** show only a short type; the detail goes to the log.
+- **Track bar.** The playback bar shows how far through the song you are; drag it to move, or set the start before pressing play.
+
 ## Theory library
 
 Chat can look up explanations in a built-in library of [Open Music Theory, 2nd edition](https://human.libretexts.org/Bookshelves/Music/Music_Theory/Open_Music_Theory_2e_(Gotham_et_al.)) (CC BY-SA 4.0): 1,145 passages from 125 pages in `kb/omt2.jsonl`, covering parts 1-11 including the Jazz part (chord symbols, ii–V–I, substitutions, chord-scale theory, voicings, swing, blues). The Anthology, Workbook and Ear Training appendix are left out. Credits, license terms and the exact version are in [kb/SOURCES.md](kb/SOURCES.md).

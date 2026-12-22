@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from .notices import warn
 from music21 import clef, converter, harmony, key, meter, note, pitch, stream, tempo
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 from pydantic import BaseModel
@@ -25,6 +26,7 @@ class ChordInfo(BaseModel):
 
 class Analysis(BaseModel):
     titles: list[str] = []
+    printed_text: list[str] = []  # words printed on the page outside the music (title, composer, dates, notes), kept for history questions
     key_signature: str | None = None
     estimated_key: str | None = None
     key_confidence: float | None = None
@@ -249,14 +251,38 @@ def _key_from_signature(sharps: int, notes: list, guess: key.Key, chord_symbols:
         if root == major.tonic.pitchClass and not is_minor:
             return major
     if not notes:
-        return guess
+        return _closer_of(major, minor, guess)
     last = max(notes, key=lambda n: n.offset + n.duration.quarterLength)  # the notes come from the flattened score
     final = min(last.pitches, key=lambda p: p.ps).pitchClass
     if final == minor.tonic.pitchClass:
         return minor
     if final == major.tonic.pitchClass:
         return major
-    return guess
+    return _closer_of(major, minor, guess)
+
+
+def _closer_of(major: key.Key, minor: key.Key, guess: key.Key) -> key.Key:
+    """Neither the chords nor the ending decide. The statistical guess stays if it is one of the two keys the signature allows;
+    if it is some other key (E major under three sharps), the better-scoring of the two is used."""
+    def score(k: key.Key) -> float:
+        for c in [guess, *getattr(guess, "alternateInterpretations", [])]:
+            if c.tonic.pitchClass == k.tonic.pitchClass and c.mode == k.mode:
+                return float(c.correlationCoefficient)
+        return -1.0
+
+    if (guess.tonic.pitchClass, guess.mode) in ((major.tonic.pitchClass, "major"), (minor.tonic.pitchClass, "minor")):
+        return guess
+    return max((major, minor), key=score)
+
+
+def _printed_sharps(sigs: list) -> int | None:
+    """The key signature (sharps, flats as negative) that most of the printed signatures agree on; None if none is printed or two tie."""
+    from collections import Counter
+
+    counts = Counter(s.sharps for s in sigs).most_common(2)
+    if not counts or (len(counts) > 1 and counts[0][1] == counts[1][1]):
+        return None
+    return counts[0][0]
 
 
 def analyze(
@@ -264,6 +290,7 @@ def analyze(
     chord_symbols: list[tuple[int, list[str]]] | None = None,
     titles: list[str] | None = None,
     rotation: int = 0,
+    printed_text: list[str] | None = None,
 ) -> tuple[Analysis, str, Playback]:
     """Analyze homr's MusicXML. Returns the analysis, MusicXML with chord symbols merged in,
     and note timings for playback."""
@@ -276,6 +303,7 @@ def analyze(
 
     result = Analysis(
         titles=[t for t in (titles or []) if t.strip()],
+        printed_text=list(printed_text or []),
         time_signatures=sorted({ts.ratioString for ts in flat.getElementsByClass(meter.TimeSignature)}),
         clefs=sorted({f"{c.sign}{c.line}" for c in flat.getElementsByClass(clef.Clef)}),
         measures=len(measures),
@@ -292,10 +320,13 @@ def analyze(
     )
 
     sigs = list(flat.getElementsByClass(key.KeySignature))
+    # One vote per staff (its first printed signature), so a part that repeats the signature in every bar does not outvote the others.
+    firsts = [next(iter(pt.recurse().getElementsByClass(key.KeySignature)), None) for pt in (score.parts if len(score.parts) else [score])]
+    printed = _printed_sharps([k for k in firsts if k is not None])  # the signature most of the page prints (a solo line may print another one)
     if sigs:
-        result.key_signature = _key_sig_text(sigs[0].sharps)
+        result.key_signature = _key_sig_text(printed if printed is not None else sigs[0].sharps)
         if len({s.sharps for s in sigs}) > 1:
-            result.warnings.append("The key signature changes (or was misread) partway through.")
+            warn(result.warnings, "Key signature differs between staves", "the key signature changes, or was misread, in part of the page")
 
     tonality: key.Key | None = None
     if notes:
@@ -303,14 +334,14 @@ def analyze(
             tonality = score.analyze("key")
             result.estimated_key = f"{tonality.tonic.name} {tonality.mode}"
             result.key_confidence = round(float(tonality.correlationCoefficient), 2)
-            if sigs and len({s.sharps for s in sigs}) == 1:
-                fixed = _key_from_signature(sigs[0].sharps, notes, tonality, chord_symbols)
+            if printed is not None:
+                fixed = _key_from_signature(printed, notes, tonality, chord_symbols)
                 if fixed is not tonality:
                     tonality = fixed
                     result.estimated_key = f"{fixed.tonic.name} {fixed.mode}"
                     result.key_confidence = None  # chosen by the printed signature and the page's first chord or last note, not by a score
         except Exception:  # noqa: BLE001
-            result.warnings.append("The key could not be estimated.")
+            warn(result.warnings, "Key couldn't be estimated")
 
     # Chord symbols from the vision stage: analyze each, and merge into the score when the
     # measure numbers fit the score homr produced.
@@ -328,26 +359,18 @@ def analyze(
                     m.insert(offset, cs)
         result.chords_aligned = aligned
         if not aligned:
-            result.warnings.append(
-                "Chord symbols were read but couldn't be lined up with the measures; they are listed in order."
-            )
+            warn(result.warnings, "Chord symbols not lined up with the bars", "they are listed in order instead")
 
     for m in measures[:MAX_MEASURE_LINES]:
         items = [_note_text(n) for n in m.notesAndRests]
         result.measure_text.append(f"m{m.number}: " + (", ".join(items) if items else "(empty)"))
     if len(measures) > MAX_MEASURE_LINES:
-        result.warnings.append(f"Only the first {MAX_MEASURE_LINES} measures are included in the chat context.")
+        warn(result.warnings, "Chat sees only part of this piece", f"only the first {MAX_MEASURE_LINES} measures are in the chat context")
 
     if len(result.titles) > 1:
-        result.warnings.append(
-            f"This photo holds {len(result.titles)} pieces ({', '.join(result.titles)}). They are analyzed "
-            "together, so the key estimate mixes them. Crop to one piece for a cleaner analysis."
-        )
+        warn(result.warnings, "Several pieces on one page", f"{len(result.titles)} pieces: {', '.join(result.titles)}")
     if q.label == "poor":
-        result.warnings.append(
-            f"{q.wrong} of {q.measures} measures don't add up to the time signature, so parts of this reading "
-            "are likely wrong. A flatter, better-lit photo of one page usually helps."
-        )
+        warn(result.warnings, "Poor reading quality", f"{q.wrong} of {q.measures} measures don't add up to the time signature")
 
     merged_xml = GeneralObjectExporter(score).parse().decode("utf-8")
     return result, merged_xml, build_playback(score)

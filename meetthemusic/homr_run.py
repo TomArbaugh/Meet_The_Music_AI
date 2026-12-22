@@ -27,7 +27,7 @@ from types import SimpleNamespace
 
 LEFT_ZONE_UNITS = 12  # how far from the staff's left end a clef or key shape still counts as "at the start"
 
-STATE = SimpleNamespace(boxes=[], voice_of={}, carry={}, force=None, steps=[])
+STATE = SimpleNamespace(boxes=[], voice_of={}, carry={}, force=None, steps=[], to_input=None, input_shape=None)
 
 _ANCHOR = "lift_token = detokenize(lift_sample, self.inv_lift_vocab)"
 _HOOK = """\
@@ -127,11 +127,26 @@ def install() -> None:
         sidecar = os.environ.get("MT_STAFF_JSON")
         if sidecar:
             # Where homr found each staff (in the pixels of the image it worked on), top to bottom, so the page can be cut into systems.
-            shape = args[0].shape if args and hasattr(args[0], "shape") else kwargs["image"].shape
-            boxes = sorted(
-                ({"min_x": float(st.min_x), "max_x": float(st.max_x), "min_y": float(st.min_y), "max_y": float(st.max_y)} for row in staffs for st in row.staffs),
-                key=lambda b: b["min_y"],
-            )
+            shape = STATE.input_shape if STATE.to_input and STATE.input_shape is not None else (args[0].shape if args and hasattr(args[0], "shape") else kwargs["image"].shape)
+            def _back(x, y):
+                return STATE.to_input((x, y)) if STATE.to_input else (x, y)
+
+            def _box(st):
+                # where the staff's top and bottom lines are at its left and right ends (the page is photographed at a tilt), in the
+                # pixels of the picture we gave homr
+                grid = sorted(st.grid, key=lambda p: p.x)
+                (x0, tl), (x1, tr) = _back(grid[0].x, grid[0].y[0]), _back(grid[-1].x, grid[-1].y[0])
+                (_, bl), (_, br) = _back(grid[0].x, grid[0].y[-1]), _back(grid[-1].x, grid[-1].y[-1])
+                (_, top), (_, bottom) = _back(st.min_x, st.min_y), _back(st.max_x, st.max_y)
+                unit = _back(0, float(st.average_unit_size))[1] - _back(0, 0)[1]
+                return {"min_x": float(x0), "max_x": float(x1), "min_y": float(top), "max_y": float(bottom),
+                        "tl": float(tl), "bl": float(bl), "tr": float(tr), "br": float(br), "unit": float(unit)}
+
+            def _singles(st):
+                halves = st.split() if getattr(st, "is_grandstaff", False) else None
+                return list(halves) if halves else [st]
+
+            boxes = sorted((_box(one) for row in staffs for st in row.staffs for one in _singles(st)), key=lambda b: b["min_y"])
             with open(sidecar, "w", encoding="utf-8") as f:
                 json.dump({"image_h": int(shape[0]), "image_w": int(shape[1]), "staffs": boxes}, f)
             eprint(f"Staves: wrote the positions of {len(boxes)} staves to {sidecar}")
@@ -178,6 +193,21 @@ def install() -> None:
     decoder_inference.ScoreDecoder.generate = generate
     main_module.predict_symbols = predict_symbols_and_keep_clefs
     main_module.parse_staffs = parse_staffs_with_voices
+    detect = main_module.detect_staffs_in_image
+
+    def detect_and_keep_mapping(image_path, *args, **kwargs):
+        # homr crops the picture to the paper and resizes it before it finds the staves; its own mapping takes a point back to the
+        # picture it was given. Keep it so the positions written to the sidecar are in the pixels of the picture we sent.
+        result = detect(image_path, *args, **kwargs)
+        try:
+            import cv2  # noqa: PLC0415
+
+            STATE.to_input, STATE.input_shape = result[5], cv2.imread(str(image_path)).shape
+        except Exception as exc:  # noqa: BLE001
+            eprint(f"Staves: could not keep homr's mapping to the input picture ({exc})")
+        return result
+
+    main_module.detect_staffs_in_image = detect_and_keep_mapping
     main_module.repair_systems = repair_unless_single_staves
     parsing.parse_staff_image = parse_staff_image_carrying_clef
 

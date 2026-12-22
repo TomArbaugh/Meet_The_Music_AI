@@ -58,6 +58,7 @@ class VisionReading(BaseModel):
     key_sharps: int | None = None  # sharps as a positive number, flats as a negative one, 0 for none
     time_signature: str | None = None  # "4/4", "3/4", "2/2"; "C" for common time, "cut" for cut time
     staves_per_system: int | None = None  # 1 for a single melody line, 2 for a piano grand staff
+    solo_line: bool = False  # each system has a single-instrument staff above a piano grand staff (a solo part with piano)
     measures: int | None = None  # how many bars (measures) the page has in all, counted between the bar lines
     titles: list[str]
     chord_symbols: list[VisionChords]

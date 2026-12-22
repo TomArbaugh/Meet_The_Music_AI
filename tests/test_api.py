@@ -88,7 +88,7 @@ def test_analyze_happy_path_without_claude(monkeypatch):
     assert "<score-partwise" in body["musicxml"]
     assert len(body["playback"]["measures"]) == 4 and body["playback"]["events"]
     assert base64.b64decode(body["preview_jpeg"])[:3] == b"\xff\xd8\xff"
-    assert any("AI model" in w for w in body["analysis"]["warnings"])
+    assert "Chord symbols and titles unavailable" in body["analysis"]["warnings"]
 
 
 def test_chat_without_claude_configured():

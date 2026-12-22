@@ -52,6 +52,8 @@ h2, h3 { font-family: "Righteous", sans-serif; font-weight: 400; letter-spacing:
 h2 { font-size: 1.25rem; margin: 0 0 .6rem; }
 h3 { font-size: 1.05rem; margin: 0 0 .6rem; color: var(--gold); }
 .header-actions { display: flex; gap: .5rem; align-items: center; }
+.add-photo { display: flex; flex-direction: column; align-items: center; gap: .15rem; }
+.add-photo-hint { font-size: .72rem; color: var(--muted, #6b6b6b); white-space: nowrap; }
 .muted { color: var(--muted); font-family: "DM Sans", sans-serif; font-size: .85rem; letter-spacing: 0; }
 
 /* Layout */
@@ -90,6 +92,14 @@ select option { background: var(--stage-2); }
   -webkit-mask: radial-gradient(circle, transparent 35%, #000 37%); mask: radial-gradient(circle, transparent 35%, #000 37%);
 }
 @keyframes spin { to { transform: rotate(360deg); } }
+.file-input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; pointer-events: none; }
+/* A pinwheel over the page while a song is being opened or read */
+.busy { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1rem;
+  background: rgba(20, 12, 34, .62); backdrop-filter: blur(2px); color: var(--ink); font-weight: 600; text-align: center; padding: 1rem; }
+.busy.hidden { display: none; }
+.pinwheel { width: 4rem; height: 4rem; border-radius: 50%; animation: spin 1s linear infinite;
+  background: conic-gradient(var(--gold), var(--sunset), var(--magenta), var(--teal), var(--gold));
+  -webkit-mask: radial-gradient(circle, transparent 52%, #000 54%); mask: radial-gradient(circle, transparent 52%, #000 54%); }
 
 /* Analysis */
 .photo-row { display: flex; gap: 1.1rem; align-items: flex-start; }
@@ -147,6 +157,8 @@ td:nth-child(3) { color: var(--teal); }
 #now-playing.playing .vinyl { animation-play-state: running; }
 .np-info { min-width: 10rem; flex: 1; }
 .np-title { font-family: "Righteous", sans-serif; font-size: 1.05rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.track { width: 100%; margin-top: .3rem; accent-color: var(--sunset); cursor: pointer; }
+.track:disabled { opacity: .4; cursor: default; }
 .np-sub { color: var(--muted); font-size: .85rem; display: flex; align-items: center; gap: .5rem; }
 #np-bar { color: var(--gold); font-weight: 700; }
 .eq { display: inline-flex; gap: 2px; align-items: flex-end; height: 12px; opacity: 0; }

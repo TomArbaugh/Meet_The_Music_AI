@@ -41,11 +41,14 @@ from .readings import clean_reading
 from .library import Library, format_library, sources_of, tokenize
 from .llm import LLM, ChatTurn, VisionReading
 from .logging_setup import configure_logging, log_event, request_id_var, timed
-from .omr import read_music
+from .omr import OmrResult, read_music
 from .orientation import axis_candidates, rotate
 from . import rewrite, stock
 from .layout import apply_layout, from_reading as layout_from_reading
-from .systems import count_bars, read_by_systems
+from .barfix import pad_short_bars
+from .prepare import printed_text
+from .notices import warn
+from .systems import count_bars, read_by_systems, read_solo_and_piano, read_solo_line, replace_solo_part
 from .prompts import OFF_TOPIC_REPLY
 from .signing import sign, verify
 from .validation import check_declared_type, to_jpeg_bytes, validate_and_normalize
@@ -232,9 +235,9 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
     reading: VisionReading | None = None
     upright_jpeg = b""
     if settings.llm_provider == "none":
-        warnings.append("Chord symbols and titles need an AI model, which isn't configured on this server.")
+        warn(warnings, "Chord symbols and titles unavailable", "no AI model is configured on this server")
     elif not getattr(get_llm(), "supports_vision", True):
-        warnings.append("Chord symbols and titles need a model that can see images; the local model can't, so only the notes were read.")
+        warn(warnings, "Chord symbols and titles unavailable", "the local model can't see images, so only the notes were read")
     else:
         with timed("vision") as log:
             upright = await run_in_threadpool(lambda: rotate(norm.image, axis_candidates(norm.image)[0]))
@@ -243,7 +246,8 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
                 reading = await get_llm().vision(upright_jpeg)
                 log_event("model_output", call="vision", output=_clip(reading.model_dump_json()))
                 reading, vetted = clean_reading(reading)  # only short, plain text goes on to be treated as fact
-                warnings.extend(vetted)
+                if vetted:
+                    warn(warnings, "Some chord names weren't used", " | ".join(vetted))
                 log.update(
                     chords=sum(len(c.symbols) for c in reading.chord_symbols),
                     titles=len(reading.titles),
@@ -252,19 +256,47 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
             except AppError as err:
                 # Degrade gracefully: OMR and music21 still work without the vision stage.
                 log.update(vision_error=err.code.value)
-                warnings.append(f"Chord symbols couldn't be read this time ({err.message}).")
+                warn(warnings, "Chord symbols and titles unavailable", f"the photo reading failed: {err.message}")
         if reading is not None and not reading.is_sheet_music:
             raise AppError(ErrorCode.NOT_SHEET_MUSIC, "This photo doesn't look like sheet music.")
 
+    omr = None
+    split = None
+    if reading is not None and reading.solo_line and reading.upside_down is not None:
+        # A solo line above the piano: the page is cut along clean lines into the solo and the piano of every system, and each is
+        # read on its own. If the pieces don't line up (the same number of bars in both), the whole page is read the usual way.
+        turn = axis_candidates(norm.image)[0] + (180 if reading.upside_down else 0)
+        upright_page = await run_in_threadpool(rotate, norm.image, turn)
+        with timed("omr_split") as log:
+            split = await run_in_threadpool(read_solo_and_piano, upright_page, settings, reading.clef or "bass")
+            log.update(split=split is not None, solo_bars=split[1] if split else None, piano_bars=split[2] if split else None)
+        if split is not None and split[1] == split[2]:
+            omr = OmrResult(musicxml=split[0], rotation=turn % 360, staffs=3 * len(split[3]), upright_image=upright_page, attempts=[])
+            warn(warnings, "Solo line read separately", f"{split[1]} bars")
+        else:
+            split = None  # the full read below tries the solo line again, and reports if it can't
     with timed("omr") as log:
+        if omr is not None:
+            log.update(rotation=omr.rotation, staffs=omr.staffs, attempts=0)
         homr_args = {"staves": reading.staves_per_system} if reading and reading.staves_per_system else {}  # Claude read this from the photo
-        omr = await run_in_threadpool(
-            lambda: read_music(norm.image, settings, reading.upside_down if reading else None, **homr_args)
-        )
-        log.update(rotation=omr.rotation, staffs=omr.staffs, attempts=len(omr.attempts))
+        if omr is None:
+            omr = await run_in_threadpool(
+                lambda: read_music(norm.image, settings, reading.upside_down if reading else None, **homr_args)
+            )
+            log.update(rotation=omr.rotation, staffs=omr.staffs, attempts=len(omr.attempts))
 
     musicxml = omr.musicxml
     page_image = omr.upright_image
+    if reading is not None and reading.solo_line and split is None:
+        # homr misses the solo staff (heavy ledger lines); each solo band is cut out, read alone and put back in order
+        expected = await run_in_threadpool(count_bars, musicxml)  # the piano's bars as read, which the solo line must match
+        solo = await run_in_threadpool(read_solo_line, page_image, settings, reading.clef or "bass", expected)
+        if solo is not None and solo[1] == expected:
+            musicxml = await run_in_threadpool(replace_solo_part, musicxml, solo[0])
+            warn(warnings, "Solo line read separately", f"{solo[1]} bars")
+        else:
+            # A solo line with a different number of bars would drift away from the piano, so the first reading stays.
+            warn(warnings, "Solo line couldn't be read separately", f"separate reading had {solo[1] if solo else 'nothing'}, the page has {expected} bars")
     if reading is not None and reading.measures:
         musicxml = await _check_bar_count(musicxml, reading, page_image, warnings)
     layout = layout_from_reading(reading) if reading is not None else None
@@ -272,17 +304,27 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
         # The layout (clef, key and time signature) is what Claude read from the photo; the note reader only supplies the notes.
         musicxml, layout_notes = await run_in_threadpool(apply_layout, musicxml, layout)
         if layout_notes:
-            warnings.append("Set from the printed page, not from the note reader: " + "; ".join(layout_notes) + ".")
+            warn(warnings, "Layout set from the printed page", "; ".join(layout_notes))
     if reading is not None and reading.hard_style:
         # the photo as the note reader saw it (turned the right way up), not as it was uploaded
         key_line = f"The key signature is {_key_words(layout.sharps)}. " if layout is not None and layout.sharps is not None else ""
         musicxml = await _second_look(await run_in_threadpool(to_jpeg_bytes, omr.upright_image), musicxml, warnings, key_line)
 
+    # A bar that is too short, and could not be re-read to fit, gets a rest so the bars after it start in the right place.
+    musicxml, padded, too_long = await run_in_threadpool(pad_short_bars, musicxml)
+    if padded:
+        warn(warnings, "Short bars filled with rests", f"{padded} bars were short and could not be read to fit")
+    if too_long:
+        warn(warnings, "Some bars are too long", f"{too_long} bars are longer than the time signature")
+
+    # The words erased from the page for the note reader are kept: the chat looks in them for the history of the piece.
+    page_text = await run_in_threadpool(printed_text, page_image)
+
     with timed("analysis") as log:
         chords = [(c.measure, c.symbols) for c in reading.chord_symbols] if reading else None
         try:
             result, merged_xml, playback = await run_in_threadpool(
-                analyze, musicxml, chords, reading.titles if reading else None, omr.rotation
+                analyze, musicxml, chords, reading.titles if reading else None, omr.rotation, page_text
             )
         except AppError:
             raise
@@ -314,8 +356,10 @@ async def _check_bar_count(musicxml: str, reading, image, warnings: list[str]) -
     log_event("bar_count", expected=expected, first_reading=first)
     if first == expected:
         return musicxml
+    if reading.solo_line:
+        return musicxml  # Claude's count is unreliable with a solo line above the piano; the solo read is checked against the piano's bars instead
     if reading.staves_per_system not in (None, 1):
-        warnings.append(f"The page has {expected} bars by Claude's count and the reading found {first}. Check the bars against your page.")
+        warn(warnings, "Bar count differs from the page", f"Claude counted {expected}, the reading found {first}")
         return musicxml
     try:
         result = await run_in_threadpool(read_by_systems, image, settings, bar_beats)
@@ -323,8 +367,7 @@ async def _check_bar_count(musicxml: str, reading, image, warnings: list[str]) -
         log_event("systems_failed", error=err.code.value)
         result = None
     if result is None or abs(result.bars - expected) >= abs(first - expected):
-        warnings.append(f"The page has {expected} bars by Claude's count and the reading found {first}. Reading it system by system did not "
-                        "come closer, so this is the first reading. Check the bars against your page.")
+        warn(warnings, "Bar count differs from the page", f"Claude counted {expected}, the first reading found {first}; reading by systems did not come closer")
         return musicxml
     log_event("bar_count_fixed", expected=expected, first_reading=first, by_systems=result.bars, order_ok=result.order_ok)
     note = (f"The first reading found {first} bars and Claude counted {expected} on the page, so the page was read one system at a time "
@@ -334,7 +377,7 @@ async def _check_bar_count(musicxml: str, reading, image, warnings: list[str]) -
         note += f" Crop(s) {', '.join(map(str, result.dropped))} held no full bar and were left out."
     if result.bars != expected:
         note += f" Check the bars against your page (expected {expected})."
-    warnings.append(note)
+    warn(warnings, "Page read system by system", note)
     return result.musicxml
 
 
@@ -346,7 +389,7 @@ async def _second_look(jpeg: bytes, musicxml: str, warnings: list[str], key_line
     """Hard-to-read style: Claude checks the accidentals the note reader wrote against the photo. Falls back to the reader's own result."""
     llm = get_llm()
     if not hasattr(llm, "correct_notes"):
-        warnings.append("This page is in a style that is hard to read, and this model can't double-check accidentals. Check them against your page.")
+        warn(warnings, "Accidentals not double-checked", "this model can't check accidentals against the photo")
         return musicxml
     lines = await run_in_threadpool(rewrite.to_lines, musicxml)
     with timed("second_look") as log:
@@ -359,10 +402,10 @@ async def _second_look(jpeg: bytes, musicxml: str, warnings: list[str], key_line
             fixed = None
         log.update(accepted=fixed is not None, changed=len(fixed.changed) if fixed else 0)
     if fixed is None:
-        warnings.append("This page is in a style that is hard to read. Claude's check of the accidentals couldn't be used, so these are the first reading; check the sharps, flats and naturals against your page.")
+        warn(warnings, "Accidentals not double-checked", "the check could not be used, so these are the first reading")
         return musicxml
     if fixed.changed:
-        warnings.append(f"This page is in a style that is hard to read, so Claude checked the accidentals against your photo and changed them in bar(s): {', '.join(fixed.changed)}. Check those against your page.")
+        warn(warnings, "Accidentals changed by Claude's check", f"bars: {', '.join(fixed.changed)}")
     return fixed.musicxml
 
 

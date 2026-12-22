@@ -7,10 +7,10 @@
   <title>Meet the Music</title>
   <link rel="preload" href="/fonts/shrikhand-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/fonts/fonts.css">
-  <link rel="stylesheet" href="style.css?v=17">
+  <link rel="stylesheet" href="style.css?v=20">
   <script src="/vendor/opensheetmusicdisplay-3.0.0.min.js" defer></script>
-  <script src="playback.js?v=9" defer></script>
-  <script src="app.js?v=28" defer></script>
+  <script src="playback.js?v=10" defer></script>
+  <script src="app.js?v=36" defer></script>
 </head>
 <body>
   <div class="liquid" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
@@ -24,9 +24,9 @@
       <select id="sessions" aria-label="Saved pieces"></select>
       <button id="delete-session" class="ghost" title="Delete this piece from this browser">Delete</button>
       <button id="stock-open" class="ghost" type="button" title="Open a public-domain song without a photo">Try our stock</button>
-      <label class="button" for="file">New photo</label>
-      <input id="file" type="file" accept="image/*,.heic,.heif" hidden>
-      <input id="camera" type="file" accept="image/*" capture="environment" hidden>
+      <div class="add-photo"><span class="add-photo-hint">Add a picture or a screenshot</span><button class="button" id="new-photo" type="button">New photo</button></div>
+      <input id="file" class="file-input" type="file" accept="image/*,.heic,.heif" tabindex="-1">
+      <input id="camera" class="file-input" type="file" accept="image/*" capture="environment" tabindex="-1">
     </div>
     <a class="home-link" href="https://tomarbaugh.com">Back to TomArbaugh.com</a>
   </header>
@@ -96,6 +96,7 @@
     <div class="np-info">
       <div class="np-title" id="np-title">—</div>
       <div class="np-sub"><span id="np-range"></span> <span class="eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span> <span id="np-bar"></span></div>
+      <input id="track" class="track" type="range" min="0" max="1000" value="0" aria-label="Position in the song" title="How far through the song you are. Drag to move.">
     </div>
     <div class="np-controls">
       <button id="play-all" class="round" title="Play the bars shown (first to last by default)" aria-label="Play">▶</button>
@@ -109,6 +110,7 @@
       </div>
     </div>
   </footer>
+  <div id="busy" class="busy hidden" role="status" aria-live="polite"><div class="pinwheel" aria-hidden="true"></div><div id="busy-text"></div></div>
   <button id="view-switch" class="hidden" type="button" aria-label="Show the chat">
     <img id="switch-photo" alt="">
     <span id="switch-chat"><b>Chat</b><span id="switch-snippet"></span></span>
