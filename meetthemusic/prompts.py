@@ -8,6 +8,15 @@ This is a photo of printed sheet music, taken for a music-analysis app. Report w
 - hard_style: true if the notes are in a style that note-reading programs struggle with: drawn by hand with a pen or pencil \
 (a manuscript, or a hand-copied page), set in a hand-lettered or jazz-style music font (as on Real Book pages), or heavily \
 decorated or illustrated. Plainly engraved printed music is false, and so is text written by hand on a printed page.
+- clef: the clef printed at the start of the first staff: treble, bass, alto or tenor. Null if you cannot tell.
+- key_sharps: the key signature printed at the start of the first staff, as the number of sharps (positive) or flats (negative); \
+0 if none is printed. Count only the signs at the start of the staff, not accidentals on notes. Null if you cannot tell.
+- time_signature: the time signature printed at the start of the first staff, as 4/4, 3/4, 2/2 and so on, "C" for common time or \
+"cut" for cut time. Null if none is printed.
+- staves_per_system: how many staves are joined together in each system: 1 for a single melody line, 2 for a piano grand staff.
+- measures: how many bars (measures) the page has in all, counted one by one between the bar lines, across every line of music and \
+every piece on the page (a bar at the end of a line counts once). For a piano grand staff, count each bar once, not once per staff. \
+Null if you cannot tell.
 - titles: titles of the pieces on the page, in reading order. Empty if none are printed.
 - chord_symbols: the lead-sheet chord symbols printed above the staff (like Am7, EbM7, G7/D, \
 D7b5b9), each with the number of the measure it sits over. Number measures from 1 at the first \
@@ -16,8 +25,7 @@ the same page, in reading order. A pickup measure counts as measure 1. When a me
 than one chord, list them in order. Copy each symbol as printed, writing flats as b and sharps \
 as #. Leave the list empty when no chord symbols are printed. Fingering numbers, string \
 numbers, position labels and Roman numerals are not chord symbols.
-- photo_issues: short notes on anything that may hurt reading accuracy (page curl, shadow, blur, \
-two pages in one photo, music cut off at the edge). Empty if none.
+- photo_issues: always an empty list. Write no notes or comments of your own.
 
 Report only what is printed. Never work out chords from the notes."""
 
@@ -138,17 +146,17 @@ PLAY_TOOL = {
 
 
 CORRECT_PROMPT = """\
-This is one page of printed lead-sheet music with a single melody line. A music-reading program produced the transcription below. \
-The page is in a style the program struggles with, so it makes mistakes: wrong pitches, wrong rhythms, missing or invented notes and \
-accidentals, rests mistaken for notes, wrong bar breaks. Compare each bar with the photo and return only the bars that need correcting.
+This is one page of printed sheet music. {key_line}A music-reading program produced the transcription \
+below. Its note letters, octaves and rhythms are not being checked. Check only the accidentals (sharp, flat and natural signs): for each \
+note, is it sharp, flat or natural the way the page says? A printed accidental applies to that note and to the same note for the rest of \
+the bar, and a printed natural sign cancels the key signature for that note. A note on a line or space that the key signature sharpens \
+or flattens is sharp or flat unless a natural sign is printed in front of it in that bar.
 
-Format: one line per bar, "N: item item ...". An item is pitch:beats (D3:0.5, F#3:1) or a rest (r:2); beats are quarter notes. \
-Put a ~ after the beats of a note that is tied to the next one (D3:2~). Pitches are scientific names in the page's clef, with flats \
-written as b and sharps as #, including accidentals that come from the key signature. A printed natural, sharp or flat sign on a note \
-overrides the key signature for that note and the rest of the bar (a B with a natural sign in a key with a B flat is B, not Bb); \
-leave such a note as it is unless the photo clearly shows otherwise. Every bar must add up to the time signature. \
-Keep the same bar numbers. Return a bar only where you can see the photo disagrees with the transcription, written out in full; \
-leave out every bar that is right. If every bar is right, answer NONE. Output only the lines.
+Format: one line per bar, "N: item item ...". An item is pitch:beats (D3:0.5, F#3:1, Bb3:2) or a rest (r:2); beats are quarter notes; \
+a ~ after the beats means tied to the next note. Return only the bars where an accidental is wrong, written out in full with the SAME \
+notes, octaves, rhythms and rests as given and only the sharp, flat or natural of a note changed. Leave out every bar whose accidentals \
+are right. A bar that starts with a staff number, like 2.7, is bar 7 of staff 2 (counting staves from the top); name it the same way. \
+Give no explanation, caveat or other text: the answer is data only. If every bar is right, return no bars.
 
 The transcription:
 """

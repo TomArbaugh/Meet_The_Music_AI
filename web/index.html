@@ -7,10 +7,10 @@
   <title>Meet the Music</title>
   <link rel="preload" href="/fonts/shrikhand-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/fonts/fonts.css">
-  <link rel="stylesheet" href="style.css?v=15">
+  <link rel="stylesheet" href="style.css?v=17">
   <script src="/vendor/opensheetmusicdisplay-3.0.0.min.js" defer></script>
-  <script src="playback.js?v=8" defer></script>
-  <script src="app.js?v=26" defer></script>
+  <script src="playback.js?v=9" defer></script>
+  <script src="app.js?v=28" defer></script>
 </head>
 <body>
   <div class="liquid" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
@@ -65,11 +65,11 @@
             <img id="photo" alt="Your photo">
             <dl id="facts"></dl>
           </div>
+          <div id="warnings-bar" class="warnings-bar" hidden>
+            <span id="warnings-count"></span>
+            <button type="button" id="warnings-toggle" aria-expanded="false" aria-controls="warnings">Details</button>
+          </div>
           <ul id="warnings"></ul>
-        </div>
-        <div class="card" id="chords-card">
-          <h3>The changes</h3>
-          <table id="chords"><thead><tr><th>Bar</th><th>Chord</th><th>Roman</th><th>Notes</th></tr></thead><tbody></tbody></table>
         </div>
         <div class="card">
           <h3>What the app read <span class="muted">check it against your page, or give it a listen</span></h3>

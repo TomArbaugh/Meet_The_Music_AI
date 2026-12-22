@@ -50,8 +50,17 @@ class Player {
 
   static midiToHz(m) { return 440 * Math.pow(2, (m - 69) / 12); }
 
+  // The inverse of swung(): where in the written music a swung time falls (used to find our place after a tempo or swing change).
+  static unswung(q, ratio) {
+    if (ratio <= 0.5) return q;
+    const beat = Math.floor(q + 1e-9);
+    const f = q - beat;
+    return f < ratio ? beat + (f / ratio) * 0.5 : beat + 0.5 + ((f - ratio) / (1 - ratio)) * 0.5;
+  }
+
   // One electric-piano note: sine carrier, sine modulator at 1:1, bright attack that mellows.
-  _note(midi, when, seconds, velocity) {
+  // Returns what is needed to cancel it if it hasn't started yet.
+  _note(midi, when, seconds, velocity, dest) {
     const ctx = this.ctx;
     const f = Player.midiToHz(midi);
     const carrier = ctx.createOscillator();
@@ -71,8 +80,40 @@ class Player {
     amp.gain.exponentialRampToValueAtTime(peak * 0.45, when + 0.6);
     amp.gain.setValueAtTime(peak * 0.45, end);
     amp.gain.exponentialRampToValueAtTime(0.0001, end + 0.18);
-    carrier.connect(amp).connect(this.bus);
+    carrier.connect(amp).connect(dest);
     for (const osc of [carrier, mod]) { osc.start(when); osc.stop(end + 0.2); }
+    return { when, oscs: [carrier, mod], amp };
+  }
+
+  // Schedule every event that starts at or after `resume` (written quarter-note time), so that `resume` sounds at `startAt`.
+  // Uses the current this._opts, so calling it again after a tempo or swing change carries on from the same place.
+  _schedule(resume, startAt) {
+    const { bpm, chords, swing } = this._opts;
+    const secPerQ = 60 / bpm;
+    const from = this._from;
+    const to = this._to;
+    this._secPerQ = secPerQ;
+    this._t0 = startAt - (Player.swung(resume, swing) - from) * secPerQ; // the moment the first bar would sound
+    for (const [start, dur, midi, voice] of this._data.events) {
+      if (start < resume - 1e-6 || start >= to - 1e-6) continue;
+      const swingable = dur >= 0.5 - 1e-3; // shorter notes (sixteenths, triplets) stay as written
+      const s = swingable ? Player.swung(start, swing) : start;
+      const e = swingable ? Player.swung(Math.min(start + dur, to), swing) : Math.min(start + dur, to);
+      const chord = voice === 1;
+      // Chord notes are always scheduled and go through their own volume, so the chords box can switch them on and off at once.
+      this._notes.push(this._note(midi, this._t0 + (s - from) * secPerQ, Math.max(e - s, 0) * secPerQ, chord ? 0.35 : 0.85, chord ? this.chordBus : this.bus));
+    }
+  }
+
+  // Cancel every note that hasn't started sounding yet. Notes already sounding are left to ring out.
+  _cancelUpcoming(now) {
+    for (const n of this._notes) {
+      if (n.when > now) {
+        for (const o of n.oscs) { try { o.stop(0); } catch { /* already ended */ } }
+        n.amp.disconnect();
+      }
+    }
+    this._notes = this._notes.filter((n) => n.when <= now);
   }
 
   /**
@@ -86,32 +127,44 @@ class Player {
     this._ensureContext();
     if (this.ctx.state === "suspended") this.ctx.resume();
 
-    const from = Math.min(...span.map((m) => m.start));
-    const to = Math.max(...span.map((m) => m.start + m.dur));
-    const secPerQ = 60 / bpm;
-    const t0 = this.ctx.currentTime + 0.12;
-
-    for (const [start, dur, midi, voice] of data.events) {
-      if (start < from - 1e-6 || start >= to - 1e-6) continue;
-      if (voice === 1 && !chords) continue;
-      const swingable = dur >= 0.5 - 1e-3; // shorter notes (sixteenths, triplets) stay as written
-      const s = swingable ? Player.swung(start, swing) : start;
-      const e = swingable ? Player.swung(Math.min(start + dur, to), swing) : Math.min(start + dur, to);
-      this._note(midi, t0 + (s - from) * secPerQ, Math.max(e - s, 0) * secPerQ, voice === 1 ? 0.35 : 0.85);
-    }
+    this._data = data;
+    this._from = Math.min(...span.map((m) => m.start));
+    this._to = Math.max(...span.map((m) => m.start + m.dur));
+    this._opts = { bpm, chords, swing };
+    this._notes = [];
+    this.chordBus = this.ctx.createGain();
+    this.chordBus.gain.value = chords ? 1 : 0;
+    this.chordBus.connect(this.bus);
+    this._schedule(this._from, this.ctx.currentTime + 0.12);
 
     this.playing = true;
-    const total = (to - from) * secPerQ;
     const tick = () => {
       if (!this.playing) return;
-      const elapsedQ = (this.ctx.currentTime - t0) / secPerQ + from;
-      if (this.ctx.currentTime - t0 >= total + 0.3) { this.stop(true); return; }
+      const now = this.ctx.currentTime;
+      const elapsedQ = (now - this._t0) / this._secPerQ + this._from;
+      if (now - this._t0 >= (this._to - this._from) * this._secPerQ + 0.3) { this.stop(true); return; }
       const current = span.find((m) => elapsedQ >= m.start && elapsedQ < m.start + m.dur);
       if (current && this.onProgress) this.onProgress(current.n);
       this._raf = requestAnimationFrame(tick);
     };
     this._raf = requestAnimationFrame(tick);
     return true;
+  }
+
+  /**
+   * Change tempo, chords or swing while a song is playing. The chords box takes effect at once; a new tempo or swing carries on
+   * from the place the music has reached. Does nothing when nothing is playing (the next play reads the controls).
+   */
+  setOptions(next) {
+    if (!this.playing) return;
+    const was = this._opts;
+    this._opts = { ...was, ...next };
+    if (this._opts.chords !== was.chords) this.chordBus.gain.setTargetAtTime(this._opts.chords ? 1 : 0, this.ctx.currentTime, 0.02);
+    if (this._opts.bpm === was.bpm && this._opts.swing === was.swing) return;
+    const now = this.ctx.currentTime;
+    const reached = Math.max((now - this._t0) / this._secPerQ + this._from, this._from);
+    this._cancelUpcoming(now);
+    this._schedule(Player.unswung(reached, was.swing), now + 0.04);
   }
 
   stop(finished = false) {
@@ -122,6 +175,7 @@ class Player {
       setTimeout(() => old.disconnect(), 200);
       this.bus = null;
     }
+    this._notes = [];
     const was = this.playing;
     this.playing = false;
     if (was && this.onEnd) this.onEnd(finished);

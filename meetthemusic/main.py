@@ -44,6 +44,8 @@ from .logging_setup import configure_logging, log_event, request_id_var, timed
 from .omr import read_music
 from .orientation import axis_candidates, rotate
 from . import rewrite, stock
+from .layout import apply_layout, from_reading as layout_from_reading
+from .systems import count_bars, read_by_systems
 from .prompts import OFF_TOPIC_REPLY
 from .signing import sign, verify
 from .validation import check_declared_type, to_jpeg_bytes, validate_and_normalize
@@ -255,14 +257,26 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
             raise AppError(ErrorCode.NOT_SHEET_MUSIC, "This photo doesn't look like sheet music.")
 
     with timed("omr") as log:
+        homr_args = {"staves": reading.staves_per_system} if reading and reading.staves_per_system else {}  # Claude read this from the photo
         omr = await run_in_threadpool(
-            read_music, norm.image, settings, reading.upside_down if reading else None
+            lambda: read_music(norm.image, settings, reading.upside_down if reading else None, **homr_args)
         )
         log.update(rotation=omr.rotation, staffs=omr.staffs, attempts=len(omr.attempts))
 
     musicxml = omr.musicxml
+    page_image = omr.upright_image
+    if reading is not None and reading.measures:
+        musicxml = await _check_bar_count(musicxml, reading, page_image, warnings)
+    layout = layout_from_reading(reading) if reading is not None else None
+    if layout is not None:
+        # The layout (clef, key and time signature) is what Claude read from the photo; the note reader only supplies the notes.
+        musicxml, layout_notes = await run_in_threadpool(apply_layout, musicxml, layout)
+        if layout_notes:
+            warnings.append("Set from the printed page, not from the note reader: " + "; ".join(layout_notes) + ".")
     if reading is not None and reading.hard_style:
-        musicxml = await _second_look(upright_jpeg, omr.musicxml, warnings)
+        # the photo as the note reader saw it (turned the right way up), not as it was uploaded
+        key_line = f"The key signature is {_key_words(layout.sharps)}. " if layout is not None and layout.sharps is not None else ""
+        musicxml = await _second_look(await run_in_threadpool(to_jpeg_bytes, omr.upright_image), musicxml, warnings, key_line)
 
     with timed("analysis") as log:
         chords = [(c.measure, c.symbols) for c in reading.chord_symbols] if reading else None
@@ -274,8 +288,6 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
             raise
         except Exception as exc:  # noqa: BLE001
             raise AppError(ErrorCode.ANALYSIS_FAILED, "The music was read but couldn't be analyzed.") from exc
-        if reading and reading.photo_issues:
-            warnings.append("Photo issues noticed: " + "; ".join(reading.photo_issues) + ".")
         result.warnings = warnings + result.warnings
         log.update(measures=result.measures, quality=result.quality, key=result.estimated_key,
                    chords=len(result.chords), warnings=len(result.warnings))
@@ -292,16 +304,54 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
     )
 
 
-async def _second_look(jpeg: bytes, musicxml: str, warnings: list[str]) -> str:
-    """Hard-to-read style: the vision model corrects the note reader's bars against the photo. Falls back to the reader's own result."""
-    llm = get_llm()
-    lines = await run_in_threadpool(rewrite.to_lines, musicxml)
-    if not hasattr(llm, "correct_notes") or lines is None:
-        warnings.append("This page is in a style that is hard to read, and it has more than one staff, so its notes could not be double-checked. Check them against your page.")
+async def _check_bar_count(musicxml: str, reading, image, warnings: list[str]) -> str:
+    """Claude counted the bars on the page. If the first reading found a different number, read the page system by system and put
+    it back together (more homr runs, so only when the count is wrong). Keeps whichever reading is closer to Claude's count."""
+    expected = reading.measures
+    time = layout_from_reading(reading).time
+    bar_beats = time[0] * 4 / time[1] if time else None
+    first = await run_in_threadpool(count_bars, musicxml)
+    log_event("bar_count", expected=expected, first_reading=first)
+    if first == expected:
         return musicxml
+    if reading.staves_per_system not in (None, 1):
+        warnings.append(f"The page has {expected} bars by Claude's count and the reading found {first}. Check the bars against your page.")
+        return musicxml
+    try:
+        result = await run_in_threadpool(read_by_systems, image, settings, bar_beats)
+    except AppError as err:
+        log_event("systems_failed", error=err.code.value)
+        result = None
+    if result is None or abs(result.bars - expected) >= abs(first - expected):
+        warnings.append(f"The page has {expected} bars by Claude's count and the reading found {first}. Reading it system by system did not "
+                        "come closer, so this is the first reading. Check the bars against your page.")
+        return musicxml
+    log_event("bar_count_fixed", expected=expected, first_reading=first, by_systems=result.bars, order_ok=result.order_ok)
+    note = (f"The first reading found {first} bars and Claude counted {expected} on the page, so the page was read one system at a time "
+            f"({len(result.pieces)} crops, numbered top to bottom, put back in order: {'checked' if result.order_ok else 'ORDER CHECK FAILED'}). "
+            f"That gave {result.bars} bars.")
+    if result.dropped:
+        note += f" Crop(s) {', '.join(map(str, result.dropped))} held no full bar and were left out."
+    if result.bars != expected:
+        note += f" Check the bars against your page (expected {expected})."
+    warnings.append(note)
+    return result.musicxml
+
+
+def _key_words(sharps: int) -> str:
+    return "no sharps or flats" if sharps == 0 else f"{abs(sharps)} {'sharp' if sharps > 0 else 'flat'}{'s' if abs(sharps) != 1 else ''}"
+
+
+async def _second_look(jpeg: bytes, musicxml: str, warnings: list[str], key_line: str = "") -> str:
+    """Hard-to-read style: Claude checks the accidentals the note reader wrote against the photo. Falls back to the reader's own result."""
+    llm = get_llm()
+    if not hasattr(llm, "correct_notes"):
+        warnings.append("This page is in a style that is hard to read, and this model can't double-check accidentals. Check them against your page.")
+        return musicxml
+    lines = await run_in_threadpool(rewrite.to_lines, musicxml)
     with timed("second_look") as log:
         try:
-            answer = await llm.correct_notes(jpeg, lines)
+            answer = await llm.correct_notes(jpeg, lines, key_line)
             log_event("model_output", call="correct_notes", output=_clip(answer))
             fixed = await run_in_threadpool(rewrite.apply, musicxml, answer)
         except AppError as err:
@@ -309,10 +359,10 @@ async def _second_look(jpeg: bytes, musicxml: str, warnings: list[str]) -> str:
             fixed = None
         log.update(accepted=fixed is not None, changed=len(fixed.changed) if fixed else 0)
     if fixed is None:
-        warnings.append("This page is in a style that is hard to read. Claude's double-check of the notes couldn't be used, so these are the first reading; check them against your page.")
+        warnings.append("This page is in a style that is hard to read. Claude's check of the accidentals couldn't be used, so these are the first reading; check the sharps, flats and naturals against your page.")
         return musicxml
-    bars = ", ".join(str(n) for n in fixed.changed) or "none"
-    warnings.append(f"This page is in a style that is hard to read, so Claude double-checked the notes against your photo and changed bar(s): {bars}. Check those against your page.")
+    if fixed.changed:
+        warnings.append(f"This page is in a style that is hard to read, so Claude checked the accidentals against your photo and changed them in bar(s): {', '.join(fixed.changed)}. Check those against your page.")
     return fixed.musicxml
 
 

@@ -17,7 +17,7 @@ MAX_SYMBOL_CHARS, MAX_PER_MEASURE, MAX_CHORDS, MAX_MEASURE = 16, 8, 400, 999
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _ACC = r"(?:#|b|♯|♭)"
 # A root, then only the pieces chord names are made of, then an optional bass note: Am7, EbM7, G7/D, D7b5b9, Cmaj7(#11), C6/9.
-SAFE_CHORD = re.compile(rf"^[A-G]{_ACC}?(?:maj|min|dim|aug|sus|add|alt|no|m|M|b|#|♯|♭|\+|-|°|ø|Δ|\(|\)|/|,|\d)*(?:/[A-G]{_ACC}?)?$")
+SAFE_CHORD = re.compile(rf"^[A-G]{_ACC}?(?:maj|min|dim|aug|sus|add|alt|no|m|M|o|b|#|♯|♭|\+|-|°|ø|Δ|\(|\)|/|,|\d)*(?:/[A-G]{_ACC}?)?$")
 
 ACCEPTED_FORMS = "C, Cm, C7, Cmaj7, Cm7, Cdim, Caug, Csus4, C6, C9, Cm7b5, C7#9, Cadd9, C/E (flats written b, sharps #)"
 

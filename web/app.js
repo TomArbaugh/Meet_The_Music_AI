@@ -512,7 +512,6 @@ async function openSession(session) {
   setView("music");
 
   renderFacts(session.analysis);
-  renderChords(session.analysis);
   renderMessages();
   updateSwitch();
   enableChat(true);
@@ -546,19 +545,19 @@ function renderFacts(a) {
 
   const ul = $("warnings");
   ul.replaceChildren(...a.warnings.map((w) => { const li = document.createElement("li"); li.textContent = w; return li; }));
+  // Two or more warnings take one line, with a Details / Hide switch for the list; a single warning shows as it is.
+  const many = a.warnings.length > 1;
+  $("warnings-bar").hidden = !many;
+  $("warnings-count").textContent = `${a.warnings.length} notes about this reading`;
+  setWarningsOpen(!many);
 }
 
-function renderChords(a) {
-  show("chords-card", a.chords.length > 0);
-  const body = $("chords").querySelector("tbody");
-  body.replaceChildren(...a.chords.map((c) => {
-    const tr = document.createElement("tr");
-    for (const v of [c.measure ?? "—", c.symbol, c.roman || "—", c.pitches.join(" ") || "—"]) {
-      const td = document.createElement("td"); td.textContent = v; tr.append(td);
-    }
-    return tr;
-  }));
+function setWarningsOpen(open) {
+  $("warnings").hidden = !open;
+  $("warnings-toggle").textContent = open ? "Hide" : "Details";
+  $("warnings-toggle").setAttribute("aria-expanded", String(open));
 }
+$("warnings-toggle").addEventListener("click", () => setWarningsOpen($("warnings").hidden));
 
 async function renderScore(xml) {
   const el = $("score");
@@ -644,8 +643,18 @@ for (const id of ["from", "to"]) {
   $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); playSelected(); } });
 }
 $("stop").addEventListener("click", () => player.stop());
-$("tempo").addEventListener("input", (e) => { $("tempo-out").value = e.target.value; });
-$("swing").addEventListener("change", (e) => { $("swing-amount-field").hidden = !e.target.checked; });
+// Tempo, chords and swing can be changed while a song plays: the player picks the change up from the place it has reached.
+const liveOptions = () => ({
+  bpm: +$("tempo").value,
+  chords: $("with-chords").checked,
+  swing: $("swing").checked ? +$("swing-amount").value / 100 : 0.5,
+});
+let liveTimer = 0;
+const applyLive = (wait = 60) => { clearTimeout(liveTimer); liveTimer = setTimeout(() => player.setOptions(liveOptions()), wait); }; // a drag sends many events: use the last
+$("tempo").addEventListener("input", (e) => { $("tempo-out").value = e.target.value; applyLive(); });
+$("with-chords").addEventListener("change", () => applyLive(0));
+$("swing").addEventListener("change", (e) => { $("swing-amount-field").hidden = !e.target.checked; applyLive(0); });
+$("swing-amount").addEventListener("input", () => applyLive());
 
 function cueText(first, last) {
   return first === last ? `▶ playing bar ${first}` : `▶ playing bars ${first}–${last}`;

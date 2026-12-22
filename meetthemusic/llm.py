@@ -39,13 +39,29 @@ class VisionChords(BaseModel):
     symbols: list[str]
 
 
+class BarItems(BaseModel):
+    bar: str  # "7", or "2.7" for bar 7 of staff 2
+    items: list[str]  # "Bb3:2", "F#3:0.5~", "r:1": a note or rest and its length in quarter notes
+
+
+class AccidentalCheck(BaseModel):
+    """The bars whose accidentals are wrong, written out in full. Empty when every bar is right. Nothing else."""
+    bars: list[BarItems]
+
+
 class VisionReading(BaseModel):
     is_sheet_music: bool
     upside_down: bool
     hard_style: bool = False  # a style the note reader struggles with (hand-drawn, hand-lettered, ornate)
+    # The page's layout as printed at the start of the first staff. These are set from the photo, not from the note reader.
+    clef: Literal["treble", "bass", "alto", "tenor"] | None = None
+    key_sharps: int | None = None  # sharps as a positive number, flats as a negative one, 0 for none
+    time_signature: str | None = None  # "4/4", "3/4", "2/2"; "C" for common time, "cut" for cut time
+    staves_per_system: int | None = None  # 1 for a single melody line, 2 for a piano grand staff
+    measures: int | None = None  # how many bars (measures) the page has in all, counted between the bar lines
     titles: list[str]
     chord_symbols: list[VisionChords]
-    photo_issues: list[str]
+    photo_issues: list[str] = []  # not asked for: the model writes no comments of its own
 
 
 class TopicVerdict(BaseModel):
@@ -180,27 +196,31 @@ class LLM:
             raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude's reading of the photo was incomplete.")
         return message.parsed_output
 
-    async def correct_notes(self, jpeg: bytes, transcription: str) -> str:
-        """The note reader's bars, corrected against the photo (text in the same format). `rewrite.apply` decides whether to trust it."""
+    async def correct_notes(self, jpeg: bytes, transcription: str, key_line: str = "") -> str:
+        """The note reader's bars with their accidentals checked against the photo (text in the same format). `rewrite.apply` decides whether to trust it."""
         self.budget.check()
         model = self.s.vision_model
         started = time.perf_counter()
         try:
-            message = await self.client.messages.create(
+            message = await self.client.messages.parse(
                 model=self.model_id(model),
                 max_tokens=12000,
                 output_config={"effort": "low"},  # copy-and-correct: at medium effort it spent all 20,000 tokens thinking and returned nothing
+                output_format=AccidentalCheck,  # data only: there is no place in the answer to write a comment
                 messages=[{"role": "user", "content": [
                     {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
                                                  "data": base64.standard_b64encode(jpeg).decode("ascii")}},
-                    {"type": "text", "text": CORRECT_PROMPT + transcription},
+                    {"type": "text", "text": CORRECT_PROMPT.format(key_line=key_line) + transcription},
                 ]}],
             )
         except Exception as exc:  # noqa: BLE001
             raise map_llm_error(exc) from exc
         self._log_usage("correct_notes", model, message, started)
         self._check_refusal(message)
-        return "".join(b.text for b in message.content if getattr(b, "type", "") == "text")
+        check = message.parsed_output
+        if check is None:
+            return ""  # unusable: the caller keeps the note reader's accidentals
+        return "\n".join(f"{bar.bar}: {' '.join(bar.items)}" for bar in check.bars) or "NONE"
 
     async def guard(self, text: str, history: list | None = None) -> TopicVerdict:
         """On-topic check. Fails closed: if the classifier itself errors, the chat stops with that error and nothing reaches the chat model."""

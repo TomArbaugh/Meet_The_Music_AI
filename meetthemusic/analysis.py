@@ -158,9 +158,12 @@ def _key_sig_text(sharps: int) -> str:
 
 
 def normalize_chord_symbol(symbol: str) -> str:
-    """Printed symbols → music21 figures: ♭/♯ glyphs, and a flat root written 'b' → '-'."""
-    s = symbol.strip().replace("♭", "b").replace("♯", "#").replace("Δ", "maj7").replace("ø", "m7b5")
-    s = s.replace("°", "dim")
+    """Printed symbols → music21 figures: ♭/♯ glyphs, a minus sign after the root means minor (A-7 is Am7), and a flat root written 'b' → '-'."""
+    s = symbol.strip().replace("♭", "b").replace("♯", "#").replace("Δ", "maj7")
+    s = re.sub(r"ø7?", "m7b5", s)  # half-diminished: Fø7 / Fø → Fm7b5
+    s = s.replace("°", "dim")  # diminished: C°7 → Cdim7
+    s = re.sub(r"^([A-G][#b]?)o(?=\d|/|$)", r"\1dim", s)  # diminished written with a small o: F#o7 → F#dim7, Co → Cdim
+    s = re.sub(r"^([A-G][#b]?)-", r"\1m", s)  # lead-sheet minor: A-7 → Am7, Bb-7 → Bbm7, F#-7 → F#m7, F- → Fm. Done before flats become "-".
     s = re.sub(r"\+(?=\d)", "#", s)  # G7+5 → G7#5
     s = s.replace("+", "aug")  # C+ → Caug
     if len(s) >= 2 and s[0] in "ABCDEFG" and s[1] == "b":

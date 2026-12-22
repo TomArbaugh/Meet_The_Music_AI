@@ -19,6 +19,8 @@ and the edit no longer applies, this runs homr unmodified and says so on stderr.
 from __future__ import annotations
 
 import inspect
+import json
+import os
 import sys
 import textwrap
 from types import SimpleNamespace
@@ -92,10 +94,64 @@ def install() -> None:
         STATE.boxes = list(symbols.clefs_keys)
         return symbols
 
+    repair_systems = main_module.repair_systems
+
+    def single_staves(rows):
+        """Every staff on its own, top to bottom. homr fuses two staves it takes for a grand staff into one tall staff
+        (`is_grandstaff`); it has the inverse (`split`), used here."""
+        from homr.model import MultiStaff  # noqa: PLC0415
+
+        out = []
+        for row in rows:
+            for staff in row.staffs:
+                halves = staff.split() if getattr(staff, "is_grandstaff", False) else None
+                out.extend(MultiStaff([half], []) for half in (halves or (staff,)))
+        return sorted(out, key=lambda r: r.staffs[0].min_y)
+
+    def repair_unless_single_staves(debug, staffs):
+        if os.environ.get("MT_STAVES_PER_SYSTEM") != "1":
+            return repair_systems(debug, staffs)
+        # One staff per system (Claude read that from the photo): homr's grouping into grand staffs and its repair of "systems with
+        # different numbers of staves" only invent pairs here and drop whole lines of music, so every staff stands alone.
+        alone = single_staves(staffs)
+        eprint(f"Staves: one staff per system, so homr's {len(staffs)} grouped rows became {len(alone)} single staves (no layout repair)")
+        return alone
+
+    def _describe(rows):
+        return [f"row {n}: {len(row.staffs)} staff(s) at y=" + ",".join(str(int(st.min_y)) for st in row.staffs) for n, row in enumerate(rows)]
+
     def parse_staffs_with_voices(debug, staffs, *args, **kwargs):
+        eprint(f"Staves: MT_STAVES_PER_SYSTEM={os.environ.get('MT_STAVES_PER_SYSTEM')!r}; homr found {len(staffs)} rows")
+        for line in _describe(staffs):
+            eprint("Staves: found", line)
+        sidecar = os.environ.get("MT_STAFF_JSON")
+        if sidecar:
+            # Where homr found each staff (in the pixels of the image it worked on), top to bottom, so the page can be cut into systems.
+            shape = args[0].shape if args and hasattr(args[0], "shape") else kwargs["image"].shape
+            boxes = sorted(
+                ({"min_x": float(st.min_x), "max_x": float(st.max_x), "min_y": float(st.min_y), "max_y": float(st.max_y)} for row in staffs for st in row.staffs),
+                key=lambda b: b["min_y"],
+            )
+            with open(sidecar, "w", encoding="utf-8") as f:
+                json.dump({"image_h": int(shape[0]), "image_w": int(shape[1]), "staffs": boxes}, f)
+            eprint(f"Staves: wrote the positions of {len(boxes)} staves to {sidecar}")
+            if os.environ.get("MT_DETECT_ONLY") == "1":
+                raise SystemExit(0)  # the caller only wanted to know where the staves are
+        if os.environ.get("MT_STAVES_PER_SYSTEM") == "1":
+            # The page is single-line (Claude read that from the photo): homr must not pair staves into grand staves.
+            apart = single_staves(staffs)
+            eprint(f"Staves: the page has one staff per system, so {len(staffs)} rows became {len(apart)}")
+            for line in _describe(apart):
+                eprint("Staves: now", line)
+            staffs = apart
         STATE.voice_of = {id(s): v for row in staffs for v, s in enumerate(row.staffs)}
         STATE.carry = {}
-        return parse_staffs(debug, staffs, *args, **kwargs)
+        eprint("Staves: voices", sorted(set(STATE.voice_of.values())), "rows per voice", {v: list(STATE.voice_of.values()).count(v) for v in set(STATE.voice_of.values())})
+        voices = parse_staffs(debug, staffs, *args, **kwargs)
+        eprint("Staves: homr returned", len(voices), "voice(s); systems (newlines) per voice:",
+               [sum(1 for sym in voice if getattr(sym, "rhythm", "") == "newline") for voice in voices],
+               "; symbols per voice:", [len(voice) for voice in voices])
+        return voices
 
     def parse_staff_image_carrying_clef(*args, **kwargs):
         staff = args[2] if len(args) > 2 else kwargs["staff"]  # noqa: PLR2004
@@ -122,6 +178,7 @@ def install() -> None:
     decoder_inference.ScoreDecoder.generate = generate
     main_module.predict_symbols = predict_symbols_and_keep_clefs
     main_module.parse_staffs = parse_staffs_with_voices
+    main_module.repair_systems = repair_unless_single_staves
     parsing.parse_staff_image = parse_staff_image_carrying_clef
 
 
