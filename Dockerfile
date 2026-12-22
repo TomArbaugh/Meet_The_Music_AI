@@ -2,7 +2,8 @@
 # The AWS Lambda Web Adapter lets the normal FastAPI/uvicorn app run unchanged on Lambda, and streams chat replies.
 FROM python:3.12-slim
 
-COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1 /lambda-adapter /opt/extensions/lambda-adapter
+# Pinned by digest, so the adapter can't change under us. To update it: pull the new tag, read its digest, replace it here.
+COPY --from=public.ecr.aws/awsguru/aws-lambda-adapter:0.9.1@sha256:46d6625e68cbbdd2efab4a20245977664513f13ffef47915b000d431adcea0b4 /lambda-adapter /opt/extensions/lambda-adapter
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends libglib2.0-0 libgomp1 libgl1 \
@@ -14,8 +15,10 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 \
     MT_ENV=production
 
 WORKDIR /app
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+# requirements.txt is the list we edit; requirements.lock is every package at the exact version that was tested
+# (made with `pip freeze` inside the image). Update the lock when you change requirements.txt.
+COPY requirements.txt requirements.lock ./
+RUN pip install --no-cache-dir -r requirements.lock
 
 COPY meetthemusic ./meetthemusic
 COPY web ./web

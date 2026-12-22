@@ -112,6 +112,18 @@ def tonic_of(estimated_key: str | None) -> str | None:
     return clean_key(estimated_key.split()[0].replace("-", "b")) if estimated_key else None
 
 
+def home_major_of(estimated_key: str | None) -> tuple[str, str] | None:
+    """The major key whose notes the modes are counted against, and a plain phrase for the reply. A minor key counts in its
+    relative major (D minor -> F), because D Aeolian is mode 6 of F. ("D minor" is not "D major".)"""
+    tonic = tonic_of(estimated_key)
+    if not tonic:
+        return None
+    if estimated_key.split()[1:2] == ["minor"]:
+        major = CHROMATIC[(CHROMATIC.index(tonic) + 3) % 12]
+        return major, f"{major} major, which has the same notes as {estimated_key.split()[0].replace('-', 'b')} minor, the key I estimated"
+    return tonic, f"{tonic} major, the key I estimated"
+
+
 def bar_modes(measure_text: list[str], bars: list[int | str], key: str) -> list[tuple[int, int]]:
     """(bar, mode) for each chosen bar that rests on a note of `key`. A bar's mode is the degree of the key it rests on (its
     longest-sounding note): a bar resting on D in F is mode 6, on A is mode 3. A bar resting on a note outside the key is
@@ -154,7 +166,7 @@ def describe_bar_modes(pairs: list[tuple[int, int]], key: str) -> str:
     return ". ".join(parts) + "."
 
 
-def summarize_bar_modes(pairs: list[tuple[int, int]], key: str, whole_page: bool, said_key: bool) -> str:
+def summarize_bar_modes(pairs: list[tuple[int, int]], key: str, whole_page: bool, said_key: bool, basis: str = "") -> str:
     """The reply itself for "what modes are in ...": worked out from the notes, so nothing is left for a model to invent."""
     if whole_page:
         counts: dict[int, int] = {}
@@ -165,7 +177,7 @@ def summarize_bar_modes(pairs: list[tuple[int, int]], key: str, whole_page: bool
         body = f"Counting by the note each bar rests on (its longest-sounding note), the {len(pairs)} bars I could place fall into:\n" + "\n".join(lines)
     else:
         body = describe_bar_modes(pairs, key)
-    hint = "" if said_key else f" I counted from {key} major because that is the key I estimated; if the song is in another key, tell me (\"in F\") and ask again."
+    hint = "" if said_key else f" I counted in {basis or f'{key} major, the key I estimated'}; if the song is in another key, tell me (\"in F\") and ask again."
     return f"{body}\n\nThe player is sounding the arpeggios of those modes together.{hint} Want me to explain why a bar fits its mode?"
 
 

@@ -218,6 +218,23 @@ def chord_info(symbol: str, measure: int | None, tonality: key.Key | None) -> tu
         return info, None
 
 
+def _key_from_signature(sharps: int, notes: list, guess: key.Key) -> key.Key:
+    """The printed key signature allows two keys: its major and the relative minor (1 flat: F major or D minor). The statistics
+    often pick the wrong one of the pair (a melody that leans on D in an F major tune), so the note the piece ends on decides:
+    it rests on the minor tonic -> minor, on the major tonic -> major. Any other ending keeps the statistical guess."""
+    major = key.Key(key.KeySignature(sharps).asKey("major").tonic)
+    minor = key.Key(key.KeySignature(sharps).asKey("minor").tonic, "minor")
+    if not notes:
+        return guess
+    last = max(notes, key=lambda n: n.offset + n.duration.quarterLength)  # the notes come from the flattened score
+    final = min(last.pitches, key=lambda p: p.ps).pitchClass
+    if final == minor.tonic.pitchClass:
+        return minor
+    if final == major.tonic.pitchClass:
+        return major
+    return guess
+
+
 def analyze(
     xml: str,
     chord_symbols: list[tuple[int, list[str]]] | None = None,
@@ -262,6 +279,12 @@ def analyze(
             tonality = score.analyze("key")
             result.estimated_key = f"{tonality.tonic.name} {tonality.mode}"
             result.key_confidence = round(float(tonality.correlationCoefficient), 2)
+            if sigs and len({s.sharps for s in sigs}) == 1:
+                fixed = _key_from_signature(sigs[0].sharps, notes, tonality)
+                if fixed is not tonality:
+                    tonality = fixed
+                    result.estimated_key = f"{fixed.tonic.name} {fixed.mode}"
+                    result.key_confidence = None  # chosen by the printed signature and the last note, not by a score
         except Exception:  # noqa: BLE001
             result.warnings.append("The key could not be estimated.")
 

@@ -21,6 +21,7 @@ from botocore.exceptions import BotoCoreError, ClientError, NoCredentialsError
 from pydantic import BaseModel, ValidationError
 
 from .analysis import Analysis
+from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
@@ -76,6 +77,7 @@ def _first_json_object(text: str) -> Any:
 class ConverseLLM:
     def __init__(self, settings: Settings, client: Any = None):
         self.s = settings
+        self.budget = shared_budget(settings)
         # Credentials: the standard AWS chain (`aws login`, env vars, ~/.aws profile, or the Lambda role).
         self.client = client or boto3.client(
             "bedrock-runtime",
@@ -86,6 +88,8 @@ class ConverseLLM:
 
     def _log_usage(self, call: str, model: str, response: dict[str, Any], started: float) -> None:
         usage = response.get("usage") or {}
+        self.budget.record_counts(int(usage.get("inputTokens") or 0), int(usage.get("outputTokens") or 0),
+                                  int(usage.get("cacheReadInputTokens") or 0), int(usage.get("cacheWriteInputTokens") or 0))
         log_event(
             "llm_call",
             call=call,
@@ -137,6 +141,7 @@ class ConverseLLM:
             return None
 
     async def vision(self, jpeg: bytes) -> VisionReading:
+        self.budget.check()
         model = self.s.converse_vision_model
         content = [{"image": {"format": "jpeg", "source": {"bytes": jpeg}}}, {"text": VISION_PROMPT}]
         try:
@@ -148,14 +153,16 @@ class ConverseLLM:
         return result  # type: ignore[return-value]
 
     async def guard(self, text: str, history: list | None = None) -> TopicVerdict:
-        """On-topic check. Fails open (on topic) if the classifier itself errors."""
+        """On-topic check. Fails closed: if the classifier itself errors, the chat stops with that error and nothing reaches the chat model."""
+        self.budget.check()
         model = self.s.converse_guard_model
         try:
             result = await self._structured("guard", model, GUARD_SYSTEM, [{"text": guard_input(text, history)}],
                                             TopicVerdict, "record_verdict", 1024)
         except Exception as exc:  # noqa: BLE001
-            log_event("guard_unavailable", logging.WARNING, code=map_converse_error(exc).code.value)
-            return TopicVerdict(on_topic=True, reason="guard unavailable")
+            err = map_converse_error(exc)
+            log_event("guard_unavailable", logging.WARNING, code=err.code.value)
+            raise err from exc  # never let a message through unchecked
         if result is None:
             # The classifier failing to judge is treated like a decline: off topic.
             return TopicVerdict(on_topic=False, reason="classifier gave no verdict")
@@ -177,6 +184,7 @@ class ConverseLLM:
 
     async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "") -> AsyncIterator[ChatEvent]:
         """Stream a reply with the same play_measures tool loop as llm.LLM.chat."""
+        self.budget.check()
         model = self.s.converse_chat_model
         context = json.dumps(analysis.model_dump(mode="json", exclude_none=True), indent=1)
         messages: list[dict[str, Any]] = [{"role": t.role, "content": [{"text": t.content}]} for t in history]

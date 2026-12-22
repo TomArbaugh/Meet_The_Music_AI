@@ -102,16 +102,17 @@ class OllamaLLM:
         return result  # type: ignore[return-value]
 
     async def guard(self, text: str, history: list | None = None) -> TopicVerdict:
-        """On-topic check. Fails open (on topic) if the classifier itself errors."""
+        """On-topic check. Fails closed: if the classifier itself errors, the chat stops with that error and nothing reaches the chat model."""
         model = self.s.ollama_guard_model or self.s.ollama_chat_model
         user = {"role": "user", "content": guard_input(text, history)}
         try:
             result = await self._structured("guard", model, GUARD_SYSTEM, user, TopicVerdict, 300)
         except Exception as exc:  # noqa: BLE001
-            log_event("guard_unavailable", logging.WARNING, code=map_ollama_error(exc, self.s, model).code.value)
-            return TopicVerdict(on_topic=True, reason="guard unavailable")
+            err = map_ollama_error(exc, self.s, model)
+            log_event("guard_unavailable", logging.WARNING, code=err.code.value)
+            raise err from exc  # never let a message through unchecked
         if result is None:
-            return TopicVerdict(on_topic=True, reason="classifier gave no verdict")  # small models stumble; don't block users
+            return TopicVerdict(on_topic=False, reason="classifier gave no verdict")
         return result  # type: ignore[return-value]
 
     async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "") -> AsyncIterator[ChatEvent]:

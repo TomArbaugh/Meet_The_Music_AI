@@ -5,6 +5,9 @@ This is a photo of printed sheet music, taken for a music-analysis app. Report w
 
 - is_sheet_music: false if the photo does not show music notation.
 - upside_down: true only if the notation is upside down in the image.
+- handwritten: true only if the music itself was drawn by hand with a pen or pencil (a manuscript, or a hand-copied page). \
+Printed music is false, including printed music set in a hand-lettered or jazz-style music font, and text written by hand \
+on a printed page.
 - titles: titles of the pieces on the page, in reading order. Empty if none are printed.
 - chord_symbols: the lead-sheet chord symbols printed above the staff (like Am7, EbM7, G7/D, \
 D7b5b9), each with the number of the measure it sits over. Number measures from 1 at the first \

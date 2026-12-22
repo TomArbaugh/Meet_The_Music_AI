@@ -14,6 +14,7 @@ class ErrorCode(str, Enum):
     IMAGE_TOO_LARGE = "IMAGE_TOO_LARGE"
     IMAGE_TOO_SMALL = "IMAGE_TOO_SMALL"
     NOT_SHEET_MUSIC = "NOT_SHEET_MUSIC"
+    HANDWRITTEN_MUSIC = "HANDWRITTEN_MUSIC"
     OMR_FAILED = "OMR_FAILED"
     OMR_TIMEOUT = "OMR_TIMEOUT"
     ANALYSIS_FAILED = "ANALYSIS_FAILED"
@@ -22,6 +23,8 @@ class ErrorCode(str, Enum):
     RATE_LIMITED = "RATE_LIMITED"
     FORBIDDEN = "FORBIDDEN"
     BUDGET_REACHED = "BUDGET_REACHED"
+    VISITOR_LIMIT = "VISITOR_LIMIT"
+    REQUEST_TOO_LARGE = "REQUEST_TOO_LARGE"
     LLM_NOT_CONFIGURED = "LLM_NOT_CONFIGURED"
     LLM_AUTH = "LLM_AUTH"
     MODEL_THROTTLED = "MODEL_THROTTLED"
@@ -36,6 +39,7 @@ _STATUS = {
     ErrorCode.IMAGE_TOO_LARGE: 413,
     ErrorCode.IMAGE_TOO_SMALL: 400,
     ErrorCode.NOT_SHEET_MUSIC: 422,
+    ErrorCode.HANDWRITTEN_MUSIC: 422,
     ErrorCode.OMR_FAILED: 422,
     ErrorCode.OMR_TIMEOUT: 504,
     ErrorCode.ANALYSIS_FAILED: 422,
@@ -44,6 +48,8 @@ _STATUS = {
     ErrorCode.RATE_LIMITED: 429,
     ErrorCode.FORBIDDEN: 403,
     ErrorCode.BUDGET_REACHED: 503,
+    ErrorCode.VISITOR_LIMIT: 429,
+    ErrorCode.REQUEST_TOO_LARGE: 413,
     ErrorCode.LLM_NOT_CONFIGURED: 503,
     ErrorCode.LLM_AUTH: 503,
     ErrorCode.MODEL_THROTTLED: 429,
@@ -51,6 +57,9 @@ _STATUS = {
     ErrorCode.MODEL_UNAVAILABLE: 502,
     ErrorCode.INTERNAL: 500,
 }
+
+
+INTERNAL_DETAILS = {"detail", "aws_code", "error_type", "category"}
 
 
 class AppError(Exception):
@@ -64,8 +73,11 @@ class AppError(Exception):
     def status(self) -> int:
         return _STATUS[self.code]
 
-    def to_dict(self, request_id: str | None) -> dict[str, Any]:
+    def to_dict(self, request_id: str | None, public: bool = False) -> dict[str, Any]:
+        """`public`: for people outside this machine. Internal detail (provider error text, AWS codes) is left out;
+        it stays in the logs."""
         body: dict[str, Any] = {"code": self.code.value, "message": self.message, "request_id": request_id}
-        if self.details:
-            body["details"] = self.details
+        details = {k: v for k, v in self.details.items() if k not in INTERNAL_DETAILS} if public else self.details
+        if details:
+            body["details"] = details
         return {"error": body}

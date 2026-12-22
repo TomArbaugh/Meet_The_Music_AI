@@ -227,6 +227,53 @@ Prices checked 2026-12-19, US East (N. Virginia). ✅ = read on AWS's own pricin
 4. **AWS region:** pick one where Claude 5.5 models are on Bedrock (us-east-1 or us-west-2 are safe bets) and use the global inference profile.
 5. **Accounts in v1?** Recommended: no. Ship anonymous with rate limits, and add Cognito later.
 
+## 6. Checklist for the first deploy
+
+Before:
+- [ ] `ant auth login` (own terminal), then switch the dev app to Haiku and test it.
+- [ ] Put a $9 spend limit on the workspace in the Anthropic Console (the hard stop; the app's own $9 cap is a guard).
+- [ ] Make a Claude API key for this app in its own workspace; `deploy/deploy.sh` asks for it with hidden typing.
+- [ ] Add the production address to Soggy Notes' `VITE_ALLOWED_PARENT_ORIGINS`.
+
+After:
+- [ ] **Audit finding 8: check that a visitor can't fake their address.** The per-visitor limits and the rate limit use the
+      `CloudFront-Viewer-Address` header. Send a request to the site with your own `CloudFront-Viewer-Address: 1.2.3.4:1`
+      header and look in the logs (`http_request`, field `client`) to see that it is the real address, not the fake one.
+      If it is the fake one, switch the app to the standard `X-Forwarded-For` header (last entry) instead.
+- [ ] Confirm photos over about 5 MB are shrunk by the browser or refused cleanly (Lambda refuses bodies over 6 MB).
+- [ ] Try the limits with a throwaway browser: 30 songs, then the message; $0.50 of chat, then the message.
+- [ ] Check the Anthropic Console shows the same spend the app's own count says.
+
+## 7. Later: replace the shared origin secret with CloudFront signing (OAC)
+
+Why: today CloudFront sends a shared secret (`x-origin-secret`) that must sit in plain text in the distribution settings. Anyone
+with CloudFront read access can see it, and with it could call the function directly and fake visitor addresses. With Origin
+Access Control (OAC) CloudFront signs each request with AWS IAM instead, so there is no shared value to leak.
+
+Do this once the app has real traffic or after the first deploy is stable. Checked in AWS's docs on 2026-12-22.
+
+- [ ] Template: set the function URL `AuthType` to `AWS_IAM` (not `NONE`); remove `UrlInvoke` (the public-principal permission).
+- [ ] Template: add `AWS::CloudFront::OriginAccessControl` (`OriginAccessControlOriginType: lambda`, `SigningBehavior: always`, `SigningProtocol: sigv4`) and attach it to the origin.
+- [ ] Template: add two `AWS::Lambda::Permission` resources for principal `cloudfront.amazonaws.com`, scoped by `SourceArn` to this distribution: `lambda:InvokeFunctionUrl` and `lambda:InvokeFunction`. (Circular reference to sort out: the distribution needs the function URL, the permission needs the distribution's ARN. Permissions go in after the distribution.)
+- [ ] **Big catch:** for POST and PUT, CloudFront requires the browser to send `x-amz-content-sha256` (the SHA-256 of the request body). Lambda doesn't accept unsigned payloads. So `web/app.js` must hash every upload and chat body (`crypto.subtle`; the hash for photos is already computed for dedupe, but the shrunk file must be hashed, not the original) and send the header. Streaming responses should still work; test it.
+- [ ] Remove `MT_ORIGIN_SECRET`, the `OriginSecret` stack parameter, the `origin-secret` parameter in `deploy.sh` and the secret check in `main.py` (or keep it as a second layer).
+- [ ] Verify: a direct request to the function URL (no signing) is refused with 403; the site works through CloudFront for GET, upload and streamed chat; the audit-8 address check (section 6) still passes.
+- [ ] Keep the origin-secret setup as the fallback if hashing request bodies turns out to be a problem.
+
+## 8. Score viewer served by us (done 2026-12-22)
+
+OpenSheetMusicDisplay 3.0.0 (BSD-3-Clause) is in `web/vendor/`, from npm's tarball (hash checked against the registry). The page
+loads it from our own address; the security policy no longer allows scripts from any other site. CloudFront has a `/vendor/*`
+rule that caches and compresses it. To update: download the new version, check its hash, change the file name (it carries the
+version), update `index.html` and the pinned hash in `tests/test_hardening.py`.
+- [ ] After the first deploy, check in the logs that `/vendor/` requests reach the function about once per edge location, not once per visit.
+
+## 9. Notes from 2026-12-22
+
+- **Soggy Notes pop-up in development:** its dev server (Vite) sends `/api` calls to a Java backend on port 8080 (`ScaleServer`). When that isn't running, Vite answers 500 and the scales and harmonies don't load. Start the backend from the Soggy Notes project (see its Readme) before testing the pop-up locally. In production it needs its own deployment (`VITE_API_URL`).
+- **The photos in `music for app/` are not public domain** (modern editions: *Here's That Rainy Day* 1953 and *High Society* in a fake-book edition, a bass-tab page, a double-bass method with Japanese text, *Red Sails in the Sunset* 1935). Even where the tune is old (Verdi, Simandl), the printed edition adds fingerings, bowings and translations. Don't ship them.
+- [ ] Idea, needs the owner's OK to download: add real page *photos or scans* as stock from clearly public-domain scans (Wikimedia Commons, IMSLP), so the photo reader can be demoed too.
+
 ## Sources
 
 - [AWS Fargate pricing](https://aws.amazon.com/fargate/pricing/) · [Fargate hidden costs (cloudburn)](https://cloudburn.io/blog/aws-fargate-pricing)

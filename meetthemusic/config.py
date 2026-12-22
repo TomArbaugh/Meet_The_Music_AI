@@ -1,11 +1,12 @@
 """Settings, read from environment variables prefixed MT_ (or a .env file)."""
 from __future__ import annotations
 
+import os
 import secrets
 import sys
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -51,6 +52,10 @@ class Settings(BaseSettings):
     budget_file: str = ".data/spend.json"  # development: where the month's total is kept
     budget_table: str = ""  # production: DynamoDB table (key "pk") that holds it
     budget_region: str = "us-east-2"
+    # Each visitor's share per UTC day: this many photos read, and this much model use in dollars, whichever runs out
+    # first (0 = no limit). Keyed by the visitor's hashed address.
+    visitor_max_songs: int = 0
+    visitor_max_usd: float = 0.0
     price_input_per_mtok: float = 0.10
     price_output_per_mtok: float = 0.50
     price_cache_read_per_mtok: float = 0.10
@@ -74,7 +79,8 @@ class Settings(BaseSettings):
     guard_enabled: bool = True
 
     # --- Uploads ------------------------------------------------------------
-    max_upload_mb: float = 15.0
+    max_upload_mb: float = 15.0  # also the most a request to /api/analyze may carry, before it is read at all
+    max_request_kb: int = 1024  # the most any other request may carry
     min_short_side_px: int = 800
     max_pixels: int = 60_000_000  # decompression-bomb guard
     work_long_side_px: int = 2400  # images are downscaled to this before OMR
@@ -129,6 +135,10 @@ class Settings(BaseSettings):
             problems.append("MT_EMBEDDINGS=local needs PyTorch and is development only (use bedrock or off)")
         if self.llm_provider == "anthropic" and self.monthly_budget_usd <= 0:
             problems.append("MT_MONTHLY_BUDGET_USD must be set above 0 in production when the paid Anthropic API is used")
+        if self.visitor_max_songs <= 0 or self.visitor_max_usd <= 0:
+            problems.append("MT_VISITOR_MAX_SONGS and MT_VISITOR_MAX_USD must be set above 0 in production")
+        if self.visitor_max_songs > 0 and not self.budget_table:
+            problems.append("MT_BUDGET_TABLE must name a DynamoDB table in production, so every Lambda copy shares one set of visitor counts")
         if self.monthly_budget_usd > 0 and not self.budget_table:
             problems.append("MT_BUDGET_TABLE must name a DynamoDB table in production, so every Lambda copy shares one spend total")
         if len(self.origin_secret) < 24:
@@ -144,6 +154,34 @@ class Settings(BaseSettings):
         return self
 
 
+# Parameter name (under the prefix) -> the environment variable the app reads it from.
+ENCRYPTED_SECRETS = {"anthropic-api-key": "ANTHROPIC_API_KEY", "signing-secret": "MT_SIGNING_SECRET", "origin-secret": "MT_ORIGIN_SECRET"}
+
+
+def load_encrypted_secrets(prefix: str, client: Any = None, environ: Any = None) -> list[str]:
+    """Fetch the secrets from AWS Systems Manager Parameter Store, where they are kept encrypted (SecureString), and put
+    them in the environment for this process only. Returns the names loaded, never the values. A variable that is already
+    set wins, so a developer can override one. Run once, when the server starts."""
+    environ = os.environ if environ is None else environ
+    wanted = {f"{prefix.rstrip('/')}/{name}": var for name, var in ENCRYPTED_SECRETS.items() if var not in environ}
+    if not wanted:
+        return []
+    if client is None:
+        import boto3
+
+        client = boto3.client("ssm")
+    out = client.get_parameters(Names=list(wanted), WithDecryption=True)
+    missing = list(out.get("InvalidParameters", []))
+    if missing:
+        raise RuntimeError("Encrypted secrets missing from Parameter Store: " + ", ".join(missing))
+    for item in out["Parameters"]:
+        environ[wanted[item["Name"]]] = item["Value"]
+    return [item["Name"] for item in out["Parameters"]]
+
+
 @lru_cache
 def get_settings() -> Settings:
+    prefix = os.environ.get("MT_SECRETS_PREFIX", "")
+    if prefix:  # production: the signing key, origin key and API key come from encrypted storage, not from settings files
+        load_encrypted_secrets(prefix)
     return Settings()

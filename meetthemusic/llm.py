@@ -20,7 +20,7 @@ import anthropic
 from pydantic import BaseModel, Field
 
 from .analysis import Analysis
-from .budget import Budget
+from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
@@ -42,6 +42,7 @@ class VisionChords(BaseModel):
 class VisionReading(BaseModel):
     is_sheet_music: bool
     upside_down: bool
+    handwritten: bool = False  # drawn by hand, not printed
     titles: list[str]
     chord_symbols: list[VisionChords]
     photo_issues: list[str]
@@ -91,7 +92,7 @@ def map_llm_error(exc: Exception) -> AppError:
 class LLM:
     def __init__(self, settings: Settings):
         self.s = settings
-        self.budget = Budget(settings)
+        self.budget = shared_budget(settings)
         if settings.llm_provider == "anthropic":
             # Credentials: ANTHROPIC_API_KEY, or a profile from `ant auth login`.
             self.client: Any = anthropic.AsyncAnthropic(timeout=settings.llm_timeout_s)
@@ -180,7 +181,7 @@ class LLM:
         return message.parsed_output
 
     async def guard(self, text: str, history: list | None = None) -> TopicVerdict:
-        """On-topic check. Fails open (on topic) if the classifier itself errors."""
+        """On-topic check. Fails closed: if the classifier itself errors, the chat stops with that error and nothing reaches the chat model."""
         self.budget.check()
         model = self.s.guard_model
         started = time.perf_counter()
@@ -196,7 +197,7 @@ class LLM:
         except Exception as exc:  # noqa: BLE001
             err = map_llm_error(exc)
             log_event("guard_unavailable", logging.WARNING, code=err.code.value)
-            return TopicVerdict(on_topic=True, reason="guard unavailable")
+            raise err from exc  # never let a message through unchecked
         self._log_usage("guard", model, message, started)
         if message.stop_reason == "refusal" or message.parsed_output is None:
             # The classifier declining to judge is itself a strong off-topic signal.

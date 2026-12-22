@@ -7,7 +7,7 @@ import pytest
 
 from meetthemusic.analysis import analyze
 from meetthemusic.config import Settings
-from meetthemusic.errors import ErrorCode
+from meetthemusic.errors import AppError, ErrorCode
 from meetthemusic.local import OllamaLLM
 from tests.helpers import scale_musicxml
 
@@ -39,11 +39,13 @@ def test_guard_sends_schema_and_reads_verdict():
     assert seen["options"]["num_ctx"] == S.ollama_num_ctx
 
 
-def test_guard_fails_open_when_ollama_is_down_or_garbled():
+def test_guard_fails_closed_when_ollama_is_down_or_garbled():
     def down(request):
         raise httpx.ConnectError("refused")
-    assert run(make(down).guard("hi")).on_topic is True
-    assert run(make(lambda r: httpx.Response(200, json={"message": {"content": "not json"}})).guard("hi")).on_topic is True
+    with pytest.raises(AppError):
+        run(make(down).guard("hi"))
+    # an answer that isn't a verdict is treated as off topic, not waved through
+    assert run(make(lambda r: httpx.Response(200, json={"message": {"content": "not json"}})).guard("hi")).on_topic is False
 
 
 def test_vision_sends_image_and_parses_reading():

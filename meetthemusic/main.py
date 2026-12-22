@@ -31,16 +31,19 @@ from starlette.concurrency import run_in_threadpool
 
 from .analysis import Analysis, Playback, analyze
 from .config import Settings, get_settings
-from .soggynotes import asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, key_in_message, summarize_bar_modes, tonic_of
+from .soggynotes import asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_in_message, summarize_bar_modes
 from .errors import AppError, ErrorCode
 from .converse import ConverseLLM
 from .local import OllamaLLM
 from .bars import bars_block, cited_bars
+from .budget import shared_budget, visitor_var
+from .readings import clean_reading
 from .library import Library, format_library, sources_of, tokenize
 from .llm import LLM, ChatTurn, VisionReading
 from .logging_setup import configure_logging, log_event, request_id_var, timed
 from .omr import read_music
 from .orientation import axis_candidates, rotate
+from . import stock
 from .prompts import OFF_TOPIC_REPLY
 from .signing import sign, verify
 from .validation import check_declared_type, to_jpeg_bytes, validate_and_normalize
@@ -54,6 +57,8 @@ app = FastAPI(title="Meet the Music", version="0.1.0",
               openapi_url=None if PRODUCTION else "/openapi.json")
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
+budget = shared_budget(settings)
+MULTIPART_OVERHEAD = 256 * 1024  # form boundaries and headers around an uploaded file
 library = Library.load(embeddings=settings.embeddings, aws_region=settings.aws_region, titan_model=settings.titan_embed_model)  # Open Music Theory passages; empty (and harmless) if kb/omt2.jsonl is missing
 log_event("library_loaded", passages=len(library.passages))
 _llm: LLM | ConverseLLM | OllamaLLM | None = None
@@ -91,6 +96,10 @@ def _rate_limited(client: str, limit: int) -> bool:
     window = _hits[client]
     while window and now - window[0] > 60:
         window.popleft()
+    if len(_hits) > 2000:  # forget visitors with nothing recent, so the table can't grow without end
+        for stale in [k for k, w in _hits.items() if not w or now - w[-1] > 60]:
+            del _hits[stale]
+    window = _hits[client]
     if len(window) >= limit:
         return True
     window.append(now)
@@ -101,11 +110,11 @@ def _security_headers() -> dict[str, str]:
     soggy_origin = settings.soggy_notes_url.rstrip("/")
     return {
         "Content-Security-Policy": (
-            "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-            "font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
             f"frame-src {soggy_origin}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         ),
-        "Strict-Transport-Security": "max-age=63072000; includeSubDomains",
+        "Strict-Transport-Security": "max-age=63072000",
         "X-Content-Type-Options": "nosniff",
         "Referrer-Policy": "strict-origin-when-cross-origin",
         "Permissions-Policy": "camera=(self), microphone=(), geolocation=(), autoplay=(self \"" + soggy_origin + "\")",
@@ -118,6 +127,7 @@ async def request_context(request: Request, call_next):
     request_id = incoming if re.fullmatch(r"[A-Za-z0-9-]{8,64}", incoming) else uuid.uuid4().hex
     token = request_id_var.set(request_id)
     client = _client_key(request)
+    visitor_token = visitor_var.set(client)
     started = time.perf_counter()
     try:
         if PRODUCTION and request.url.path != "/api/health" and not hmac.compare_digest(
@@ -125,14 +135,14 @@ async def request_context(request: Request, call_next):
         ):
             err = AppError(ErrorCode.FORBIDDEN, "Not available at this address.")
             log_event("origin_rejected", logging.WARNING, path=request.url.path[:80])
-            response = JSONResponse(err.to_dict(request_id), status_code=err.status)
+            response = JSONResponse(err.to_dict(request_id, PRODUCTION), status_code=err.status)
         elif (
             request.method == "POST"
             and request.url.path.startswith("/api/")
             and _rate_limited(client, settings.rate_limit_per_minute)
         ):
             err = AppError(ErrorCode.RATE_LIMITED, "Too many requests. Please wait a minute.")
-            response = JSONResponse(err.to_dict(request_id), status_code=err.status)
+            response = JSONResponse(err.to_dict(request_id, PRODUCTION), status_code=err.status)
         else:
             response = await call_next(request)
         response.headers["x-request-id"] = request_id
@@ -150,6 +160,7 @@ async def request_context(request: Request, call_next):
             )
         return response
     finally:
+        visitor_var.reset(visitor_token)
         request_id_var.reset(token)
 
 
@@ -159,7 +170,7 @@ async def request_context(request: Request, call_next):
 @app.exception_handler(AppError)
 async def app_error_handler(request: Request, exc: AppError):
     log_event("app_error", logging.WARNING, code=exc.code.value, error_message=exc.message, details=exc.details)
-    return JSONResponse(exc.to_dict(request_id_var.get()), status_code=exc.status)
+    return JSONResponse(exc.to_dict(request_id_var.get(), PRODUCTION), status_code=exc.status)
 
 
 @app.exception_handler(RequestValidationError)
@@ -169,14 +180,14 @@ async def validation_error_handler(request: Request, exc: RequestValidationError
     ]
     err = AppError(ErrorCode.INVALID_REQUEST, "The request is invalid.", {"problems": problems})
     log_event("invalid_request", logging.WARNING, problems=problems)
-    return JSONResponse(err.to_dict(request_id_var.get()), status_code=err.status)
+    return JSONResponse(err.to_dict(request_id_var.get(), PRODUCTION), status_code=err.status)
 
 
 @app.exception_handler(Exception)
 async def unhandled_error_handler(request: Request, exc: Exception):
     logging.getLogger("meetthemusic").exception("unhandled_error", extra={"event": "unhandled_error"})
     err = AppError(ErrorCode.INTERNAL, "Something went wrong on our side.")
-    return JSONResponse(err.to_dict(request_id_var.get()), status_code=err.status)
+    return JSONResponse(err.to_dict(request_id_var.get(), PRODUCTION), status_code=err.status)
 
 
 # --- Endpoints ----------------------------------------------------------------------------
@@ -206,12 +217,14 @@ async def _read_upload(file: UploadFile, s: Settings) -> bytes:
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)
 async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of sheet music")]):
+    budget.check_song()  # this visitor's songs for the day (and a pause if the totals can't be read)
     check_declared_type(image.content_type, image.filename)
     data = await _read_upload(image, settings)
 
     with timed("validate_image") as log:
         norm = await run_in_threadpool(validate_and_normalize, data, settings)
         log.update(sha256=norm.sha256, format=norm.original_format, size=list(norm.original_size))
+    budget.count_song()  # a real image: it counts, whether or not it turns out to be sheet music
 
     warnings: list[str] = []
     reading: VisionReading | None = None
@@ -224,6 +237,9 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
             upright = await run_in_threadpool(lambda: rotate(norm.image, axis_candidates(norm.image)[0]))
             try:
                 reading = await get_llm().vision(await run_in_threadpool(to_jpeg_bytes, upright))
+                log_event("model_output", call="vision", output=_clip(reading.model_dump_json()))
+                reading, vetted = clean_reading(reading)  # only short, plain text goes on to be treated as fact
+                warnings.extend(vetted)
                 log.update(
                     chords=sum(len(c.symbols) for c in reading.chord_symbols),
                     titles=len(reading.titles),
@@ -235,6 +251,12 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
                 warnings.append(f"Chord symbols couldn't be read this time ({err.message}).")
         if reading is not None and not reading.is_sheet_music:
             raise AppError(ErrorCode.NOT_SHEET_MUSIC, "This photo doesn't look like sheet music.")
+        if reading is not None and reading.handwritten:
+            raise AppError(
+                ErrorCode.HANDWRITTEN_MUSIC,
+                "This looks like handwritten music. Meet the Music reads photos and screenshots of printed sheet music, and handwriting usually comes out wrong, "
+                "so I'd rather not guess. Try a printed page, or open one of our stock songs.",
+            )
 
     with timed("omr") as log:
         omr = await run_in_threadpool(
@@ -267,6 +289,28 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
         preview_jpeg=base64.b64encode(
             await run_in_threadpool(to_jpeg_bytes, omr.upright_image, 900, 80)
         ).decode("ascii"),
+    )
+
+
+@app.get("/api/stock")
+async def stock_list() -> dict[str, Any]:
+    """The public-domain songs a visitor can open without a photo."""
+    return {"songs": stock.listing()}
+
+
+@app.get("/api/stock/{song_id}", response_model=AnalyzeResponse)
+async def stock_song(song_id: str):
+    """A stock song, read and signed like a photographed page. No model call, and it doesn't count as one of the visitor's songs."""
+    if song_id not in stock.BY_ID:
+        raise AppError(ErrorCode.INVALID_REQUEST, "That isn't one of the stock songs.")
+    analysis, musicxml, playback, picture = await run_in_threadpool(stock.open_song, song_id)
+    return AnalyzeResponse(
+        request_id=request_id_var.get(),
+        analysis=analysis,
+        signature=sign(analysis, settings.signing_secret),
+        musicxml=musicxml,
+        playback=playback,
+        preview_jpeg=picture,
     )
 
 
@@ -308,6 +352,10 @@ class ChatRequest(BaseModel):
         return v
 
 
+def _clip(text: str, limit: int = 20000) -> str:
+    return text if len(text) <= limit else text[:limit] + f"…[{len(text) - limit} more characters]"
+
+
 def _sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload)}\n\n"
 
@@ -327,7 +375,9 @@ async def chat(req: ChatRequest):
         with timed("guard") as log:
             verdict = await llm.guard(req.message, history)
             log.update(on_topic=verdict.on_topic, reason=verdict.reason, lookup=verdict.lookup, search_query=verdict.search_query[:200])
+        log_event("model_output", call="guard", output=_clip(verdict.model_dump_json()))
         if not verdict.on_topic:
+            log_event("model_output", call="off_topic_reply", text=OFF_TOPIC_REPLY)
             async def redirect() -> AsyncIterator[str]:
                 yield _sse({"type": "text", "text": OFF_TOPIC_REPLY})
                 yield _sse({"type": "done", "guarded": True})
@@ -349,13 +399,14 @@ async def chat(req: ChatRequest):
         if verdict.soggy_pattern != "interval" and (verdict.soggy_from_piece or asked_bars):
             # "What modes are in bars 1-3": work them out from the notes, and sound them together.
             said = next((k for k in (key_in_message(x) for x in [req.message] + [h.content for h in reversed(req.history) if h.role == "user"]) if k), None)
-            home = said or tonic_of(req.analysis.estimated_key) or "C"
+            guess = home_major_of(req.analysis.estimated_key)
+            home = said or (guess[0] if guess else "C")
             pairs = bar_modes(req.analysis.measure_text, asked_bars, home)
             if pairs:
                 found = list(dict.fromkeys(mode for _, mode in pairs))
                 key, modes, together, message = home, [str(n) for n in found], True, ""
                 worked_out = describe_bar_modes(pairs, home)
-                direct_reply = summarize_bar_modes(pairs, home, not asked_bars, bool(said))
+                direct_reply = summarize_bar_modes(pairs, home, not asked_bars, bool(said), guess[1] if guess else "")
         soggy = soggy_request(verdict.soggy_pattern, key, verdict.soggy_intervals, modes, together, settings.soggy_notes_url, message)
         log_event("soggy_notes", pattern=verdict.soggy_pattern, opened=bool(soggy), label=(soggy or {}).get("label"))
     soggy_note = f"<app_note>The app is opening the Soggy Notes pop-up now, playing exactly: {soggy['label']}. Talk about those modes and no others, by those names, in that key.{' The app worked this out from the notes, so state it as fact and explain it plainly: ' + worked_out if worked_out else ''} When you name notes, use letter names only (C, E, G or B♭), never octave numbers like C4.</app_note>" if soggy else ""
@@ -381,38 +432,112 @@ async def chat(req: ChatRequest):
         passages, trace = await asyncio.to_thread(library.search_with_trace, query)  # embedding the question takes a moment
     log_event("library_search", query=query, passages=[p.id for p in passages], **trace)
 
+    visitor = visitor_var.get()
+
     async def events() -> AsyncIterator[str]:
         token = request_id_var.set(request_id)  # streaming runs after the middleware returns
+        visitor_token = visitor_var.set(visitor)
         chars = 0
+        said: list[str] = []
+        plays: list[list[int]] = []
         try:
             if soggy:
                 yield _sse({"type": "soggy", "url": soggy["url"], "origin": soggy["origin"], "config": soggy["config"], "label": soggy["label"]})
             if passages:
                 yield _sse({"type": "sources", "sources": sources_of(passages)})
             if direct_reply:  # worked out from the notes, so no model is asked to guess it
+                said.append(direct_reply)
                 yield _sse({"type": "text", "text": direct_reply})
                 yield _sse({"type": "done"})
                 log_event("chat_complete", reply_chars=len(direct_reply), direct=True)
                 return
             async for event in llm.chat(req.analysis, history, req.message, "\n\n".join(b for b in (soggy_note, bars, format_library(passages)) if b)):  # bars + theory passages
                 if event[0] == "play":
+                    plays.append([event[1], event[2]])
                     yield _sse({"type": "play", "first": event[1], "last": event[2]})
                 else:
                     chars += len(event[1])
+                    said.append(event[1])
                     yield _sse({"type": "text", "text": event[1]})
             yield _sse({"type": "done"})
             log_event("chat_complete", reply_chars=chars)
         except AppError as err:
             log_event("chat_error", logging.WARNING, code=err.code.value, reply_chars=chars)
-            yield _sse({"type": "error", **err.to_dict(request_id)["error"]})
+            yield _sse({"type": "error", **err.to_dict(request_id, PRODUCTION)["error"]})
         except Exception:  # noqa: BLE001
             logging.getLogger("meetthemusic").exception("chat_stream_failed", extra={"event": "chat_stream_failed"})
             yield _sse({"type": "error", "code": "INTERNAL", "message": "The reply stopped unexpectedly.",
                         "request_id": request_id})
         finally:
+            # Every reply is logged as it was sent, whether it finished, was stopped by the visitor or failed part-way.
+            log_event("model_output", call="chat", text=_clip("".join(said)), plays=plays, soggy=(soggy or {}).get("label"))
+            visitor_var.reset(visitor_token)
             request_id_var.reset(token)
 
     return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+
+class BodyLimit:
+    """Refuses a request that is bigger than it should be before any of it is read into memory: the upload cap for
+    photos, `max_request_kb` for everything else under /api. Checks the declared size first and counts as it reads for
+    requests that don't declare one."""
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    def limit_for(scope) -> int | None:
+        path = scope.get("path", "")
+        if scope["method"] not in ("POST", "PUT", "PATCH") or not path.startswith("/api/"):
+            return None
+        if path == "/api/analyze":
+            return int(settings.max_upload_mb * 1024 * 1024) + MULTIPART_OVERHEAD
+        return settings.max_request_kb * 1024
+
+    async def __call__(self, scope, receive, send):
+        limit = self.limit_for(scope) if scope["type"] == "http" else None
+        if limit is None:
+            return await self.app(scope, receive, send)
+        headers = dict(scope["headers"])
+        declared = headers.get(b"content-length", b"").decode()
+        too_big = declared.isdigit() and int(declared) > limit
+        seen, exceeded, answered = 0, False, False
+
+        async def counted_receive():
+            nonlocal seen, exceeded
+            if exceeded:
+                return {"type": "http.request", "body": b"", "more_body": False}
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body", b""))
+                if seen > limit:  # stop feeding the app; whatever it answers is replaced with the 413 below
+                    exceeded = True
+                    return {"type": "http.request", "body": b"", "more_body": False}
+            return message
+
+        async def refuse():
+            if scope["path"] == "/api/analyze":
+                err = AppError(ErrorCode.IMAGE_TOO_LARGE, f"The image is larger than {settings.max_upload_mb:g} MB.")
+            else:
+                err = AppError(ErrorCode.REQUEST_TOO_LARGE, f"That request is larger than {settings.max_request_kb} KB.")
+            log_event("request_too_large", logging.WARNING, path=scope["path"], declared=declared or None)
+            await JSONResponse(err.to_dict(uuid.uuid4().hex, PRODUCTION), status_code=err.status)(scope, receive, send)
+
+        async def guarded_send(message):
+            nonlocal answered
+            if exceeded:
+                if not answered:
+                    answered = True
+                    await refuse()
+                return
+            await send(message)
+
+        if too_big:
+            return await refuse()
+        await self.app(scope, counted_receive, guarded_send)
+
+
+app.add_middleware(BodyLimit)  # added last, so it runs first
 
 
 if WEB_DIR.exists():
@@ -421,7 +546,9 @@ if WEB_DIR.exists():
 
         async def get_response(self, path, scope):
             response = await super().get_response(path, scope)
-            response.headers["Cache-Control"] = "no-cache"
+            # Libraries and fonts we host never change under the same name (a new version gets a new name): keep them for a year.
+            versioned = path.startswith(("vendor/", "fonts/")) and response.status_code == 200
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable" if versioned else "no-cache"
             return response
 
     app.mount("/", RevalidatingStaticFiles(directory=WEB_DIR, html=True), name="web")

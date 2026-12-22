@@ -76,10 +76,101 @@ def test_dynamo_store_adds_atomically_and_reads_back():
 
 
 def test_production_with_the_paid_api_needs_a_cap_and_a_shared_table():
-    good = dict(_env_file=None, env="production", signing_secret="s" * 40, origin_secret="o" * 32, llm_provider="anthropic", embeddings="off")
+    good = dict(_env_file=None, env="production", signing_secret="s" * 40, origin_secret="o" * 32, llm_provider="anthropic", embeddings="off", visitor_max_songs=30, visitor_max_usd=0.5)
     ok = Settings(**good, monthly_budget_usd=9.0, budget_table="t")
     assert ok.llm_provider == "anthropic"
     with pytest.raises(Exception):
         Settings(**good, budget_table="t")  # no cap
     with pytest.raises(Exception):
         Settings(**good, monthly_budget_usd=9.0)  # no shared table
+
+
+# ---- per-visitor limits ----
+
+from meetthemusic.budget import visitor_var
+
+
+def visitor_budget(tmp_path, today=lambda: "2026-12-21", **kw):
+    return Budget(Settings(_env_file=None, visitor_max_songs=30, visitor_max_usd=0.5, budget_file=str(tmp_path / "s.json"), **kw),
+                  today=today, month=lambda: "2026-12")
+
+
+def test_a_visitor_gets_30_songs_a_day(tmp_path):
+    b = visitor_budget(tmp_path)
+    token = visitor_var.set("alice")
+    try:
+        for _ in range(30):
+            b.check_song()
+            b.count_song()
+        with pytest.raises(AppError) as err:
+            b.check_song()
+        assert err.value.code == ErrorCode.VISITOR_LIMIT and "30 songs" in err.value.message
+        visitor_var.set("bob")  # someone else is unaffected
+        b.check_song()
+    finally:
+        visitor_var.reset(token)
+
+
+def test_a_visitor_gets_fifty_cents_of_model_use_a_day(tmp_path):
+    b = visitor_budget(tmp_path)
+    token = visitor_var.set("alice")
+    try:
+        b.check()
+        b.record(usage(output_tokens=900_000))  # $0.45
+        b.check()
+        b.record(usage(output_tokens=200_000))  # +$0.10 -> $0.55
+        with pytest.raises(AppError) as err:
+            b.check()
+        assert err.value.code == ErrorCode.VISITOR_LIMIT and "$0.50" in err.value.message
+        visitor_var.set("bob")
+        b.check()
+    finally:
+        visitor_var.reset(token)
+
+
+def test_a_visitors_day_starts_over_at_midnight_utc(tmp_path):
+    day = {"d": "2026-12-21"}
+    b = visitor_budget(tmp_path, today=lambda: day["d"])
+    token = visitor_var.set("alice")
+    try:
+        for _ in range(30):
+            b.count_song()
+        with pytest.raises(AppError):
+            b.check_song()
+        day["d"] = "2026-12-22"
+        b.check_song()
+    finally:
+        visitor_var.reset(token)
+
+
+def test_old_visitor_counters_are_dropped_from_the_file(tmp_path):
+    b = visitor_budget(tmp_path)
+    b.store.add("v:2020-01-01:old:songs", 5)
+    token = visitor_var.set("alice")
+    try:
+        b.count_song()
+    finally:
+        visitor_var.reset(token)
+    assert b.store.get("v:2020-01-01:old:songs") == 0
+
+
+def test_dynamo_counters_expire_on_their_own():
+    seen = {}
+
+    class Fake:
+        def update_item(self, **kw):
+            seen.update(kw)
+            return {"Attributes": {"micro": {"N": "1"}}}
+    DynamoStore("t", "r", client=Fake()).add("v:2026-12-21:a:songs", 1, 3600)
+    assert "SET expires = :e" in seen["UpdateExpression"] and ":e" in seen["ExpressionAttributeValues"]
+
+
+def test_the_visitor_limits_count_the_bedrock_path_too(tmp_path):
+    b = visitor_budget(tmp_path)
+    token = visitor_var.set("alice")
+    try:
+        b.record_counts(0, 1_100_000)  # $0.55 at the output price
+        with pytest.raises(AppError):
+            b.check()
+    finally:
+        visitor_var.reset(token)

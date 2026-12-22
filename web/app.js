@@ -350,6 +350,31 @@ async function pasteFromClipboard() {
   analyzeFile(pastedName(file));
 }
 
+// A fingerprint of the file's bytes: the same page photographed once and uploaded twice is the same song.
+async function fileHash(file) {
+  try {
+    const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  } catch { return null; }
+}
+
+// Big phone photos are shrunk before they go up (the hosted server accepts about 5 MB). If the browser can't draw the
+// file (some HEIC), the original goes up and the server decides.
+const SHRINK_ABOVE = 4.5 * 1024 * 1024;
+async function shrink(file) {
+  if (file.size <= SHRINK_ABOVE) return file;
+  try {
+    const bitmap = await createImageBitmap(file);
+    const scale = Math.min(1, 2400 / Math.max(bitmap.width, bitmap.height));
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.round(bitmap.width * scale);
+    canvas.height = Math.round(bitmap.height * scale);
+    canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.88));
+    return blob && blob.size < file.size ? new File([blob], file.name.replace(/\.[^.]+$/, "") + ".jpg", { type: "image/jpeg" }) : file;
+  } catch { return file; }
+}
+
 async function analyzeFile(file, keepNotice = false) {
   if (analyzing) return;
   if (!keepNotice) setError(null);
@@ -357,16 +382,35 @@ async function analyzeFile(file, keepNotice = false) {
   if (problem) { setError({ message: problem }); return; }
 
   analyzing = true;
+  try {
+    // Every song stays saved in this browser. Choosing one again doesn't upload it or use up one of today's songs.
+    const hash = await fileHash(file);
+    const known = hash ? (await listSessions()).find((s) => s.hash === hash) : null;
+    if (known) {
+      await openSession(known);
+      setStatus("That page is already saved, so I opened it without uploading it again.");
+      setTimeout(() => { if (!analyzing) setStatus(null); }, 6000);
+      analyzing = false;
+      return;
+    }
+    await readNewSong(file, hash);
+  } finally {
+    analyzing = false;
+  }
+}
+
+async function readNewSong(file, hash) {
   show("empty", false);
   setStatus("Reading the music. This takes 10–60 seconds…");
   const form = new FormData();
-  form.append("image", file);
+  form.append("image", await shrink(file));
   try {
     const res = await fetch("/api/analyze", { method: "POST", body: form });
     const body = await res.json().catch(() => null);
     if (!res.ok) throw body?.error || { message: `Server error (${res.status}).` };
     const session = {
       id: crypto.randomUUID(),
+      hash,
       created: Date.now(),
       title: body.analysis.titles[0] || file.name.replace(/\.[^.]+$/, ""),
       // Keep the server's upright JPEG preview, not the original (HEIC doesn't display everywhere).
@@ -383,10 +427,74 @@ async function analyzeFile(file, keepNotice = false) {
     setError(err instanceof Error ? { message: "Couldn't reach the server. Is it running?" } : err);
     if (!current) show("empty", true);
   } finally {
+    setStatus(null);
+  }
+}
+
+// ---------- Stock songs (public domain, no photo needed) ---------------------------------------------
+async function openStock() {
+  setError(null);
+  show("stock-modal", true);
+  const list = $("stock-list");
+  if (!list.children.length) {
+    list.textContent = "Loading…";
+    try {
+      const res = await fetch("/api/stock");
+      const body = await res.json();
+      list.textContent = "";
+      for (const song of body.songs) {
+        const item = document.createElement("li");
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ghost";
+        const title = document.createElement("b"); title.textContent = song.title;
+        const by = document.createElement("small"); by.textContent = song.by;
+        button.append(title, by);
+        button.addEventListener("click", () => useStock(song.id));
+        item.append(button);
+        list.append(item);
+      }
+    } catch { list.textContent = "Couldn't load the list. Is the server running?"; }
+  }
+  $("stock-close").focus();
+}
+const closeStock = () => show("stock-modal", false);
+
+// A stock song is saved in this browser like any other, so choosing it again opens the saved copy.
+async function useStock(id) {
+  closeStock();
+  if (analyzing) return;
+  analyzing = true;
+  try {
+    const hash = `stock:${id}`;
+    const known = (await listSessions()).find((s) => s.hash === hash);
+    if (known) { await openSession(known); return; }
+    setStatus("Opening the song…");
+    const res = await fetch(`/api/stock/${encodeURIComponent(id)}`);
+    const body = await res.json().catch(() => null);
+    if (!res.ok) throw body?.error || { message: `Server error (${res.status}).` };
+    const picture = body.preview_jpeg ? `data:image/jpeg;base64,${body.preview_jpeg}` : "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
+    const session = {
+      id: crypto.randomUUID(), hash, created: Date.now(),
+      title: body.analysis.titles[0] || id,
+      image: await (await fetch(picture)).blob(),
+      musicxml: body.musicxml, analysis: body.analysis, signature: body.signature, playback: body.playback, history: [],
+    };
+    await saveSession(session);
+    await openSession(session);
+  } catch (err) {
+    setError(err instanceof Error ? { message: "Couldn't reach the server. Is it running?" } : err);
+  } finally {
     analyzing = false;
     setStatus(null);
   }
 }
+
+$("stock-open").addEventListener("click", openStock);
+$("stock-open-hero").addEventListener("click", openStock);
+$("stock-close").addEventListener("click", closeStock);
+$("stock-modal").addEventListener("pointerdown", (e) => { if (e.target === $("stock-modal")) closeStock(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("stock-modal").classList.contains("hidden")) closeStock(); });
 
 // ---------- Rendering --------------------------------------------------------------------
 async function openSession(session) {
@@ -417,7 +525,7 @@ function renderFacts(a) {
   const rows = [
     ["Title", a.titles.length ? a.titles.join(", ") : "—"],
     ["Key signature", a.key_signature || "—"],
-    ["Estimated key", a.estimated_key ? `${a.estimated_key} (confidence ${a.key_confidence})` : "—"],
+    ["Estimated key", a.estimated_key ? (a.key_confidence == null ? `${a.estimated_key} (from the key signature)` : `${a.estimated_key} (confidence ${a.key_confidence})`) : "—"],
     ["Time", a.time_signatures.join(", ") || "—"],
     ["Measures", `${a.measures} · ${a.notes} notes · range ${a.pitch_range || "—"}`],
   ];

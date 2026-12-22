@@ -8,12 +8,14 @@ Description: Meet the Music (production). A container Lambda behind CloudFront. 
 
 Parameters:
   ImageUri: {Type: String, Description: "ECR image to run."}
-  SigningSecret: {Type: String, NoEcho: true, MinLength: 32, Description: "Signs analysis results. Keep it the same across deploys."}
-  OriginSecret: {Type: String, NoEcho: true, MinLength: 24, Description: "CloudFront sends this to the app; the app refuses requests without it."}
+  OriginSecret: {Type: String, NoEcho: true, MinLength: 24, Description: "CloudFront sends this to the app; the app refuses requests without it. (CloudFront needs the plain value for its header; the app reads its own copy from encrypted storage.)"}
+  SecretsPrefix: {Type: String, Default: /meetthemusic, Description: "Encrypted Parameter Store names that hold anthropic-api-key, signing-secret and origin-secret. deploy.sh creates them."}
+  VisitorMaxSongs: {Type: Number, Default: 30, Description: "Photos each visitor may add per UTC day."}
+  VisitorMaxUsd: {Type: Number, Default: 0.5, Description: "Model use each visitor may spend per UTC day, in dollars."}
+  MaxUploadMb: {Type: Number, Default: 5, Description: "Largest photo accepted. Lambda itself refuses request bodies over 6 MB."}
   AlertEmail: {Type: String, Description: "Gets the budget warning."}
   MonthlyBudgetUsd: {Type: Number, Default: 10}
   LlmProvider: {Type: String, Default: anthropic, AllowedValues: [anthropic, converse], Description: "anthropic = the Claude API (Haiku). converse = Amazon Bedrock Nova Lite, once this account's Bedrock limits are raised."}
-  AnthropicApiKey: {Type: String, NoEcho: true, Default: "", Description: "Claude API key. Needed when LlmProvider is anthropic. Use a key from a workspace with its own spend limit."}
   MonthlyModelBudgetUsd: {Type: Number, Default: 9, Description: "The app refuses new questions once this month's model spend reaches this (minus a small reserve)."}
   Embeddings: {Type: String, Default: "off", AllowedValues: ["off", bedrock], Description: "off = keyword search only. bedrock = Titan meaning search (needs Bedrock access)."}
   BedrockRegion: {Type: String, Default: us-east-1, Description: "Where Nova Lite and Titan are called (when used)."}
@@ -27,7 +29,6 @@ Parameters:
     Description: "Cap on simultaneous requests (a cost guard). -1 = none. New accounts often can't reserve any."
 
 Conditions:
-  UseAnthropic: !Equals [!Ref LlmProvider, anthropic]
   CapConcurrency: !Not [!Equals [!Ref ReservedConcurrency, -1]]
   HasDomain: !And [!Not [!Equals [!Ref DomainName, ""]], !Not [!Equals [!Ref CertificateArn, ""]]]
 
@@ -40,6 +41,7 @@ Resources:
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions: [{AttributeName: pk, AttributeType: S}]
       KeySchema: [{AttributeName: pk, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: expires, Enabled: true}   # per-visitor counters delete themselves
 
   Logs:
     Type: AWS::Logs::LogGroup
@@ -62,11 +64,12 @@ Resources:
       Environment:
         Variables:
           MT_ENV: production
-          MT_SIGNING_SECRET: !Ref SigningSecret
-          MT_ORIGIN_SECRET: !Ref OriginSecret
+          MT_SECRETS_PREFIX: !Ref SecretsPrefix   # the API key, signing secret and origin secret are read from here, encrypted
+          MT_VISITOR_MAX_SONGS: !Ref VisitorMaxSongs
+          MT_VISITOR_MAX_USD: !Ref VisitorMaxUsd
+          MT_MAX_UPLOAD_MB: !Ref MaxUploadMb
           MT_AWS_REGION: !Ref BedrockRegion
           MT_LLM_PROVIDER: !Ref LlmProvider
-          ANTHROPIC_API_KEY: !If [UseAnthropic, !Ref AnthropicApiKey, !Ref "AWS::NoValue"]
           MT_MONTHLY_BUDGET_USD: !Ref MonthlyModelBudgetUsd
           MT_BUDGET_TABLE: !Ref SpendTable
           MT_BUDGET_REGION: !Ref "AWS::Region"
@@ -82,6 +85,14 @@ Resources:
             - Effect: Allow
               Action: [dynamodb:GetItem, dynamodb:UpdateItem]
               Resource: !GetAtt SpendTable.Arn
+        - Statement:   # read the encrypted secrets (SecureString parameters, encrypted with the AWS-managed Systems Manager key)
+            - Effect: Allow
+              Action: ssm:GetParameters
+              Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SecretsPrefix}/*"
+            - Effect: Allow
+              Action: kms:Decrypt
+              Resource: "*"
+              Condition: {StringEquals: {"kms:ViaService": !Sub "ssm.${AWS::Region}.amazonaws.com"}}
         - Statement:
             - Effect: Allow
               Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
@@ -141,6 +152,25 @@ Resources:
           CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # AWS managed "CachingDisabled": replies are never stored
           OriginRequestPolicyId: !Ref OriginRequest
           Compress: false     # streamed chat replies must not be buffered for compression
+        CacheBehaviors:
+          # Libraries we host ourselves (the score viewer). Their file names carry the version, so CloudFront may keep them:
+          # the function runs about once per edge location a day instead of once per visit, and the file is sent compressed.
+          - PathPattern: /vendor/*
+            TargetOriginId: app
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6   # AWS managed "CachingOptimized"
+            OriginRequestPolicyId: !Ref OriginRequest
+            Compress: true
+          - PathPattern: /fonts/*      # the three fonts: same treatment
+            TargetOriginId: app
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods: [GET, HEAD, OPTIONS]
+            CachedMethods: [GET, HEAD]
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+            OriginRequestPolicyId: !Ref OriginRequest
+            Compress: true
 
   Budget:
     Type: AWS::Budgets::Budget

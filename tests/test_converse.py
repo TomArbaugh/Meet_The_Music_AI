@@ -7,7 +7,7 @@ from botocore.exceptions import ClientError
 from meetthemusic.analysis import analyze
 from meetthemusic.config import Settings
 from meetthemusic.converse import ConverseLLM, map_converse_error
-from meetthemusic.errors import ErrorCode
+from meetthemusic.errors import AppError, ErrorCode
 from tests.helpers import scale_musicxml
 
 S = Settings(llm_provider="converse")
@@ -61,11 +61,12 @@ def test_vision_bad_output_is_an_error():
     assert exc.value.code == ErrorCode.MODEL_UNAVAILABLE
 
 
-def test_guard_verdict_and_fail_open():
+def test_guard_verdict_and_fail_closed():
     fake = FakeClient(converse=tool_reply("record_verdict", {"on_topic": False, "reason": "coding"}))
     assert run(ConverseLLM(S, fake).guard("write python")).on_topic is False
     denied = ClientError({"Error": {"Code": "AccessDeniedException", "Message": "no"}}, "Converse")
-    assert run(ConverseLLM(S, FakeClient(error=denied)).guard("hi")).on_topic is True
+    with pytest.raises(AppError):  # a broken checker stops the chat; it never waves a message through
+        run(ConverseLLM(S, FakeClient(error=denied)).guard("hi"))
 
 
 def test_error_mapping():

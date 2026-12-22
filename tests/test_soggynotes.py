@@ -7,7 +7,7 @@ from meetthemusic import main
 from meetthemusic.analysis import analyze
 from meetthemusic.signing import sign
 from meetthemusic.config import Settings
-from meetthemusic.soggynotes import asks_about_modes, asked_together, build_request, key_in_message, bar_modes, describe_bar_modes, mode_names_in, modes_in_bars, modes_named, tonic_modes, tonic_of, clean_interval, clean_key, clean_mode
+from meetthemusic.soggynotes import asks_about_modes, asked_together, build_request, key_in_message, bar_modes, describe_bar_modes, mode_names_in, modes_in_bars, modes_named, tonic_modes, tonic_of, home_major_of, summarize_bar_modes, clean_interval, clean_key, clean_mode
 from meetthemusic.llm import TopicVerdict
 
 from .helpers import scale_musicxml
@@ -91,7 +91,7 @@ def test_no_soggy_event_for_ordinary_questions(monkeypatch):
 
 # ---- production switch ----
 
-GOOD = dict(_env_file=None, env="production", signing_secret="s" * 40, origin_secret="o" * 32)
+GOOD = dict(_env_file=None, env="production", signing_secret="s" * 40, origin_secret="o" * 32, visitor_max_songs=30, visitor_max_usd=0.5, budget_table="t")
 
 
 def test_production_defaults_to_bedrock_nova_and_titan(monkeypatch):
@@ -245,3 +245,11 @@ def test_mode_questions_about_the_music_are_answered_from_the_notes_not_the_mode
     text = "".join(e.get("text", "") for e in events if e["type"] == "text")
     assert "Bars 1-3 rest on D (mode 6 of F major, D Aeolian)" in text and "Bar 4 rests on C" in text
     assert events[-1]["type"] == "done"
+
+
+def test_a_minor_estimate_is_counted_in_its_relative_major():
+    assert home_major_of("D minor")[0] == "F" and home_major_of("C major")[0] == "C" and home_major_of(None) is None
+    assert home_major_of("A minor")[0] == "C" and home_major_of("E- major")[0] == "D#"
+    _, basis = home_major_of("D minor")
+    text = summarize_bar_modes([(1, 6), (2, 6), (3, 5)], "F", True, False, basis)
+    assert "D Aeolian (mode 6 of F major)" in text and "D major" not in text and "same notes as D minor" in text
