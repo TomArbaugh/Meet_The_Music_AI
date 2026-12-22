@@ -25,8 +25,8 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .llm import MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, TopicVerdict, VisionReading, check_play_range
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, PLAY_TOOL, VISION_PROMPT, guard_input
+from .llm import MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, Orientation, TopicVerdict, VisionReading, check_play_range
+from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, ORIENTATION_PROMPT, PLAY_TOOL, VISION_PROMPT, guard_input
 
 NAME = "The AI model"
 
@@ -139,6 +139,18 @@ class ConverseLLM:
         except ValidationError as exc:
             log_event("llm_output_invalid", logging.WARNING, call=call, errors=exc.error_count())
             return None
+
+    async def upside_down(self, jpeg: bytes) -> bool:
+        """A quick look at a small copy of the page, before the full reading: is it upside down?"""
+        self.budget.check()
+        content = [{"image": {"format": "jpeg", "source": {"bytes": jpeg}}}, {"text": ORIENTATION_PROMPT}]
+        try:
+            result = await self._structured("orientation", self.s.converse_vision_model, None, content, Orientation, "record_orientation", 1000)
+        except Exception as exc:  # noqa: BLE001
+            raise map_converse_error(exc) from exc
+        if result is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't tell which way up the photo is.")
+        return result.upside_down  # type: ignore[attr-defined]
 
     async def vision(self, jpeg: bytes) -> VisionReading:
         self.budget.check()

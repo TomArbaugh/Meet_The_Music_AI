@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextvars
 import re
 import os
+import json
 import subprocess
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -36,6 +37,7 @@ class OmrAttempt:
     notes: int = 0
     wrong_ratio: float = 1.0
     error: str | None = None
+    printed: dict | None = None  # the clef and key homr saw printed at the start of a single-line page
 
     @property
     def usable(self) -> bool:
@@ -49,6 +51,7 @@ class OmrResult:
     staffs: int
     upright_image: Image.Image
     attempts: list[OmrAttempt] = field(default_factory=list)
+    printed: dict | None = None
 
 
 def _homr_command(settings: Settings, path: Path) -> list[str]:
@@ -59,12 +62,14 @@ def _homr_command(settings: Settings, path: Path) -> list[str]:
     return [str(python), str(Path(__file__).with_name("homr_run.py")), str(path)]
 
 
-def run_homr(img: Image.Image, settings: Settings, staves: int | None = None) -> tuple[str | None, int, str]:
-    """Run homr on one image. Returns (musicxml or None, staffs found, log tail). `staves` is the number of staves per system
-    the page has (read from the photo); 1 tells homr not to pair staves into grand staves."""
+def run_homr(img: Image.Image, settings: Settings, staves: int | None = None, page_layout: dict | None = None) -> tuple[str | None, int, str, dict | None]:
+    """Run homr on one image. Returns (musicxml or None, staffs found, log tail, printed layout). `staves` is the number of staves per system
+    the page has (read from the photo); 1 tells homr not to pair staves into grand staves. `page_layout` (single-line pages only) is the
+    clef and key Claude read; homr then puts back the sharps and flats it forgot, and what it saw printed is returned last."""
     with tempfile.TemporaryDirectory(prefix="mt-omr-") as tmp:
         path = Path(tmp) / "page.png"
         path.write_bytes(to_png_bytes(img))
+        report = Path(tmp) / "layout.json"
         try:
             proc = subprocess.run(
                 _homr_command(settings, path),
@@ -72,7 +77,8 @@ def run_homr(img: Image.Image, settings: Settings, staves: int | None = None) ->
                 text=True,
                 timeout=settings.homr_timeout_s,
                 cwd=tmp,
-                env={**os.environ, **({"MT_STAVES_PER_SYSTEM": str(staves)} if staves else {})},
+                env={**os.environ, **({"MT_STAVES_PER_SYSTEM": str(staves)} if staves else {}),
+                     **({"MT_PAGE_LAYOUT": json.dumps(page_layout), "MT_LAYOUT_JSON": str(report)} if page_layout else {})},
             )
         except subprocess.TimeoutExpired as exc:
             raise AppError(ErrorCode.OMR_TIMEOUT, "Reading the music took too long.") from exc
@@ -82,13 +88,14 @@ def run_homr(img: Image.Image, settings: Settings, staves: int | None = None) ->
         staffs = max((int(n) for n in _STAFFS_RE.findall(output)), default=0)
         xml_path = path.with_suffix(".musicxml")
         xml = xml_path.read_text(encoding="utf-8") if proc.returncode == 0 and xml_path.exists() else None
-        return xml, staffs, output[-2000:]
+        printed = json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
+        return xml, staffs, output[-2000:], printed
 
 
-def _attempt(img: Image.Image, rotation: int, settings: Settings, staves: int | None = None) -> OmrAttempt:
+def _attempt(img: Image.Image, rotation: int, settings: Settings, staves: int | None = None, page_layout: dict | None = None) -> OmrAttempt:
     with timed("omr_attempt", rotation=rotation) as log:
-        xml, staffs, tail = run_homr(prepare(img) if settings.prepare_pages else img, settings, staves)
-        attempt = OmrAttempt(rotation=rotation, musicxml=xml, staffs=staffs)
+        xml, staffs, tail, printed = run_homr(prepare(img) if settings.prepare_pages else img, settings, staves, page_layout)
+        attempt = OmrAttempt(rotation=rotation, musicxml=xml, staffs=staffs, printed=printed)
         if xml is None:
             attempt.error = "no staffs found" if "No staffs found" in tail else "homr failed"
         else:
@@ -116,15 +123,15 @@ def _better(a: OmrAttempt, b: OmrAttempt) -> OmrAttempt:
     return a if a.staffs >= b.staffs else b
 
 
-def _run_all(img: Image.Image, rotations: list[int], settings: Settings, staves: int | None = None) -> list[OmrAttempt]:
+def _run_all(img: Image.Image, rotations: list[int], settings: Settings, staves: int | None = None, page_layout: dict | None = None) -> list[OmrAttempt]:
     rotations = list(dict.fromkeys(r % 360 for r in rotations))
     # Each worker runs in a copy of this context, so its log lines keep the request_id.
     contexts = [contextvars.copy_context() for _ in rotations]
     with ThreadPoolExecutor(max_workers=min(len(rotations), 4)) as pool:
-        return list(pool.map(lambda c, r: c.run(_attempt, rotate(img, r), r, settings, staves), contexts, rotations))
+        return list(pool.map(lambda c, r: c.run(_attempt, rotate(img, r), r, settings, staves, page_layout), contexts, rotations))
 
 
-def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | None = None, staves: int | None = None) -> OmrResult:
+def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | None = None, staves: int | None = None, page_layout: dict | None = None) -> OmrResult:
     """Fix orientation, run homr, and keep the best reading.
 
     `upside_down_hint` comes from Claude vision; None means unknown. A flipped page can still
@@ -134,15 +141,15 @@ def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | No
     """
     axes = axis_candidates(img)
     if upside_down_hint is None:
-        attempts = _run_all(img, [a + flip for a in axes for flip in (0, 180)], settings, staves)
+        attempts = _run_all(img, [a + flip for a in axes for flip in (0, 180)], settings, staves, page_layout)
     else:
-        attempts = _run_all(img, [a + (180 if upside_down_hint else 0) for a in axes], settings, staves)
+        attempts = _run_all(img, [a + (180 if upside_down_hint else 0) for a in axes], settings, staves, page_layout)
     best = attempts[0]
     for other in attempts[1:]:
         best = _better(best, other)
     if upside_down_hint is not None and (not best.usable or best.wrong_ratio > settings.flip_retry_threshold):
         # The hint may be wrong: try the flipped reading too.
-        flipped = _run_all(img, [a.rotation + 180 for a in attempts], settings, staves)
+        flipped = _run_all(img, [a.rotation + 180 for a in attempts], settings, staves, page_layout)
         attempts += flipped
         for other in flipped:
             best = _better(best, other)
@@ -159,4 +166,5 @@ def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | No
         staffs=best.staffs,
         upright_image=rotate(img, best.rotation),
         attempts=attempts,
+        printed=best.printed,
     )

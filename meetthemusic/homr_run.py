@@ -13,6 +13,9 @@ What this does, per staff (read top to bottom, separately for each voice of a gr
   - Nothing was found there -> the decoder's opening symbols are set to the previous staff's clef and key
     signature, so the notes are decoded under them.
 
+On a page of single lines (MT_PAGE_LAYOUT is set) it also puts back the sharps and flats of the key that homr forgot (key_signs.py),
+and reports the clef and key it saw printed at the start of the page (MT_LAYOUT_JSON).
+
 The patch only touches homr's decoder loop through a source edit that must match exactly. If homr changes
 and the edit no longer applies, this runs homr unmodified and says so on stderr.
 """
@@ -25,9 +28,16 @@ import sys
 import textwrap
 from types import SimpleNamespace
 
+try:
+    from .key_signs import restore_key, scan_signs
+except ImportError:  # run as a script
+    from key_signs import restore_key, scan_signs
+
 LEFT_ZONE_UNITS = 12  # how far from the staff's left end a clef or key shape still counts as "at the start"
 
-STATE = SimpleNamespace(boxes=[], voice_of={}, carry={}, force=None, steps=[], to_input=None, input_shape=None)
+CLEF_NAMES = {"clef_F4": "bass", "clef_G2": "treble", "clef_C3": "alto", "clef_C4": "tenor"}
+
+STATE = SimpleNamespace(page=None, printed=None, music_seen=False, held=None, sharps=None, heads=[], ink=None, boxes=[], voice_of={}, carry={}, force=None, steps=[], to_input=None, input_shape=None)
 
 _ANCHOR = "lift_token = detokenize(lift_sample, self.inv_lift_vocab)"
 _HOOK = """\
@@ -77,6 +87,49 @@ def _has_clef_shape(staff) -> bool:
     return False
 
 
+def _clef_at_start(staff) -> bool:
+    """A clef, and not just a sharp or flat before the first note: a clef is wider. homr misses many clefs, so False only means that
+    none was seen."""
+    unit = staff.average_unit_size
+    return any(
+        min(box.size) >= 1.7 * unit
+        and staff.min_y - 2 * unit <= box.center[1] <= staff.max_y + 2 * unit
+        and staff.min_x - unit <= box.center[0] <= staff.min_x + 6 * unit
+        for box in STATE.boxes
+    )
+
+
+def _put_back_key(index: int, staff, symbols: list, opening: list, printed: bool) -> list:
+    """One line of a single-line page: notes the clef and key printed at the start of the music, then restores the key's sharps and
+    flats (see key_signs.py)."""
+    from homr.simple_logging import eprint
+
+    names = [r for _, r in opening]
+    clef = next((r for r in names if r.startswith("clef")), None)
+    read = next((int(r.split("_")[1]) for r in names if r.startswith("keySignature_")), None)
+    if not any(s.rhythm.startswith("note") for s in symbols):
+        return symbols  # a ruled line under the title, an empty staff
+    first, STATE.music_seen = not STATE.music_seen, True
+    cut_out = bool(STATE.page.get("opening"))
+    if first and printed and clef in CLEF_NAMES and read is not None and not cut_out:
+        STATE.printed = {"clef": CLEF_NAMES[clef], "sharps": read, "one_key": True, "opening": opening}
+    if first:
+        if STATE.printed:
+            STATE.sharps = read
+        elif cut_out or CLEF_NAMES.get(clef) == STATE.page.get("clef"):
+            STATE.sharps = STATE.page.get("sharps")  # homr saw nothing printed (or this line is cut out): the page's key
+    if printed and _clef_at_start(staff) and read is not None and read != STATE.sharps:
+        STATE.sharps = read  # the line prints a new key
+        if STATE.printed and not first:
+            STATE.printed["one_key"] = False
+    if clef is None or STATE.sharps is None:
+        return symbols
+    signs = scan_signs(symbols, clef, staff, STATE.heads, STATE.ink)
+    out, STATE.held, put_back, restored = restore_key(symbols, signs, STATE.sharps, STATE.held)
+    eprint(f"Staff {index}: key {STATE.sharps}: {len(signs)} signs seen, key put back on {put_back} notes, {restored} naturals kept")
+    return out
+
+
 def install() -> None:
     import homr.main as main_module
     import homr.staff_parsing as parsing
@@ -92,6 +145,8 @@ def install() -> None:
     def predict_symbols_and_keep_clefs(debug, predictions):
         symbols = predict_symbols(debug, predictions)
         STATE.boxes = list(symbols.clefs_keys)
+        STATE.heads = [(n.center, n.size) for n in symbols.noteheads]
+        STATE.ink = predictions.clefs_keys
         return symbols
 
     repair_systems = main_module.repair_systems
@@ -140,7 +195,8 @@ def install() -> None:
                 (_, top), (_, bottom) = _back(st.min_x, st.min_y), _back(st.max_x, st.max_y)
                 unit = _back(0, float(st.average_unit_size))[1] - _back(0, 0)[1]
                 return {"min_x": float(x0), "max_x": float(x1), "min_y": float(top), "max_y": float(bottom),
-                        "tl": float(tl), "bl": float(bl), "tr": float(tr), "br": float(br), "unit": float(unit)}
+                        "tl": float(tl), "bl": float(bl), "tr": float(tr), "br": float(br), "unit": float(unit),
+                        "clef": _clef_at_start(st)}
 
             def _singles(st):
                 halves = st.split() if getattr(st, "is_grandstaff", False) else None
@@ -161,8 +217,17 @@ def install() -> None:
             staffs = apart
         STATE.voice_of = {id(s): v for row in staffs for v, s in enumerate(row.staffs)}
         STATE.carry = {}
+        STATE.page = json.loads(os.environ.get("MT_PAGE_LAYOUT") or "null")
+        STATE.printed, STATE.music_seen, STATE.held, STATE.sharps = None, False, None, None
+        if STATE.page and STATE.page.get("opening"):
+            # A line cut out of its page: it opens with the clef and key the page's first line printed, unless it prints its own.
+            STATE.carry = {0: [(tuple(ids), rhythm) for ids, rhythm in STATE.page["opening"]]}
         eprint("Staves: voices", sorted(set(STATE.voice_of.values())), "rows per voice", {v: list(STATE.voice_of.values()).count(v) for v in set(STATE.voice_of.values())})
         voices = parse_staffs(debug, staffs, *args, **kwargs)
+        report = os.environ.get("MT_LAYOUT_JSON")
+        if report and STATE.printed:
+            with open(report, "w", encoding="utf-8") as f:
+                json.dump(STATE.printed, f)
         eprint("Staves: homr returned", len(voices), "voice(s); systems (newlines) per voice:",
                [sum(1 for sym in voice if getattr(sym, "rhythm", "") == "newline") for voice in voices],
                "; symbols per voice:", [len(voice) for voice in voices])
@@ -188,7 +253,7 @@ def install() -> None:
         elif names and names[0].startswith("clef"):
             STATE.carry[voice] = opening
             eprint(f"Staff {index}: reads {', '.join(names)}" + (" (printed)" if printed else " (first staff)"))
-        return result
+        return _put_back_key(index, staff, result, opening, printed) if STATE.page else result
 
     decoder_inference.ScoreDecoder.generate = generate
     main_module.predict_symbols = predict_symbols_and_keep_clefs

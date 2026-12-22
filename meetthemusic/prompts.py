@@ -5,9 +5,6 @@ This is a photo of printed sheet music, taken for a music-analysis app. Report w
 
 - is_sheet_music: false if the photo does not show music notation.
 - upside_down: true only if the notation is upside down in the image.
-- hard_style: true if the notes are in a style that note-reading programs struggle with: drawn by hand with a pen or pencil \
-(a manuscript, or a hand-copied page), set in a hand-lettered or jazz-style music font (as on Real Book pages), or heavily \
-decorated or illustrated. Plainly engraved printed music is false, and so is text written by hand on a printed page.
 - clef: the clef printed at the start of the first staff: treble, bass, alto or tenor. Null if you cannot tell.
 - key_sharps: the key signature printed at the start of the first staff, as the number of sharps (positive) or flats (negative); \
 0 if none is printed. Count only the signs at the start of the staff, not accidentals on notes. Null if you cannot tell.
@@ -16,6 +13,8 @@ decorated or illustrated. Plainly engraved printed music is false, and so is tex
 - staves_per_system: how many staves are joined together in each system: 1 for a single melody line, 2 for a piano grand staff.
 - solo_line: true if each system has one extra staff printed above a piano grand staff, holding a solo instrument or voice \
 (three staves per system: the solo line, then the piano's two). False otherwise.
+- clef_first_line_only: true if a clef is printed at the start of the first line of music and the lines below it start with no clef, \
+as in many jazz fake books. False if the lines each start with a clef, or if you cannot tell.
 - measures: how many bars (measures) the page has in all, counted one by one between the bar lines, across every line of music and \
 every piece on the page (a bar at the end of a line counts once). For a piano grand staff, count each bar once, not once per staff. \
 Null if you cannot tell.
@@ -30,6 +29,10 @@ numbers, position labels and Roman numerals are not chord symbols.
 - photo_issues: always an empty list. Write no notes or comments of your own.
 
 Report only what is printed. Never work out chords from the notes."""
+
+ORIENTATION_PROMPT = """\
+This is a photo of printed sheet music. Is it upside down? Look at the words and numbers on the page (title, chord names, page \
+number) and at the clefs. upside_down: true only if they are upside down in the image."""
 
 GUARD_SYSTEM = """\
 You screen messages sent to a sheet-music tutoring chat. The user has uploaded a page of sheet \
@@ -149,20 +152,3 @@ PLAY_TOOL = {
     # Stream tool input as it's generated; the app validates the parsed input itself.
     "eager_input_streaming": True,
 }
-
-
-CORRECT_PROMPT = """\
-This is one page of printed sheet music. {key_line}A music-reading program produced the transcription \
-below. Its note letters, octaves and rhythms are not being checked. Check only the accidentals (sharp, flat and natural signs): for each \
-note, is it sharp, flat or natural the way the page says? A printed accidental applies to that note and to the same note for the rest of \
-the bar, and a printed natural sign cancels the key signature for that note. A note on a line or space that the key signature sharpens \
-or flattens is sharp or flat unless a natural sign is printed in front of it in that bar.
-
-Format: one line per bar, "N: item item ...". An item is pitch:beats (D3:0.5, F#3:1, Bb3:2) or a rest (r:2); beats are quarter notes; \
-a ~ after the beats means tied to the next note. Return only the bars where an accidental is wrong, written out in full with the SAME \
-notes, octaves, rhythms and rests as given and only the sharp, flat or natural of a note changed. Leave out every bar whose accidentals \
-are right. A bar that starts with a staff number, like 2.7, is bar 7 of staff 2 (counting staves from the top); name it the same way. \
-Give no explanation, caveat or other text: the answer is data only. If every bar is right, return no bars.
-
-The transcription:
-"""

@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from typing import Literal
 
 from .notices import warn
-from music21 import clef, converter, harmony, key, meter, note, pitch, stream, tempo
+from .logging_setup import log_event
+from music21 import clef, converter, harmony, interval, key, meter, note, pitch, stream, tempo
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 from pydantic import BaseModel
 
@@ -32,6 +33,7 @@ class Analysis(BaseModel):
     key_confidence: float | None = None
     time_signatures: list[str] = []
     clefs: list[str] = []
+    solo_sounds: str | None = None  # set when the solo part is printed at another pitch than it sounds
     measures: int = 0
     first_measure: int = 0
     last_measure: int = 0
@@ -59,22 +61,65 @@ class Playback(BaseModel):
     tempo_bpm: int
     measures: list[PlaybackMeasure]
     events: list[tuple[float, float, int, int]]  # (start, duration, MIDI pitch, voice: 0 notes, 1 chord symbol)
+    solo_shift: int = 0  # semitones the solo part (the first one) sounds above where it is printed; already in the events
 
 
 DEFAULT_TEMPO = 96
 
 
-def build_playback(score: stream.Score) -> Playback:
+def _bars_together(parts: list) -> tuple[list[PlaybackMeasure], list]:
+    """The bars for playback, each starting at the same moment in every part: a bar lasts as long as its longest part, so one that was
+    read too long in one part does not push the rest of that part late. Also returns, for each part, the function that turns a time in
+    that part into the time it is played (`end=True` for the end of a note, which on a bar line belongs to the bar before)."""
+    bars = [[(float(m.getOffsetInHierarchy(p)), float(m.duration.quarterLength), m.number) for m in p.getElementsByClass(stream.Measure)] for p in parts]
+    starts = [0.0]
+    for i in range(max(map(len, bars), default=0)):
+        starts.append(starts[-1] + max(b[i][1] for b in bars if i < len(b)))
+    measures = [PlaybackMeasure(n=n, start=starts[i], dur=starts[i + 1] - starts[i]) for i, (_, _, n) in enumerate(bars[0])]
+
+    def placer(own: list[tuple[float, float, int]]):
+        def at(t: float, end: bool = False) -> float:
+            i = max((k for k, (start, _, _) in enumerate(own) if (start < t - 1e-6 if end else start <= t + 1e-6)), default=None)
+            return t if i is None else starts[i] + t - own[i][0]
+        return at
+
+    return measures, [placer(b) for b in bars]
+
+
+def _solo_shift(parts: list, played: list[list[tuple[float, float, int]]]) -> int:
+    """How many semitones above its printed notes a solo part sounds (a bass in solo tuning, a clarinet), from two clues that must
+    agree: its key signature against the piano's, and which of the 12 shifts makes most of its notes match what the piano plays at
+    the same moment. 0 if the key signatures are the same or the clues disagree."""
+    signs = [_printed_sharps(list(p.recurse().getElementsByClass(key.KeySignature))) for p in parts]
+    piano_signs = {s for s in signs[1:] if s is not None}
+    if signs[0] is None or len(piano_signs) != 1:
+        return 0
+    shift = 7 * (piano_signs.pop() - signs[0]) % 12  # each sharp more is a fifth up
+    shift -= 12 if shift > 6 else 0
+    if shift == 0:
+        return 0
+    piano = [n for notes in played[1:] for n in notes]
+    match = dict.fromkeys(range(-5, 7), 0.0)
+    for start, dur, midi in played[0]:
+        under = {p % 12 for s, d, p in piano if s < start + dur - 0.01 and s + d > start + 0.01}
+        for by in match:
+            match[by] += dur * ((midi + by) % 12 in under)
+    best = max(match, key=match.get)
+    log_event("solo_shift", from_keys=shift, from_notes=best, used=best == shift)
+    return shift if best == shift else 0
+
+
+def build_playback(score: stream.Score, solo: bool = False) -> Playback:
+    """`solo`: the first part is a solo line above a piano; it is played at the pitch it sounds."""
     parts = list(score.parts) or [score]
-    measures = [
-        PlaybackMeasure(n=m.number, start=float(m.getOffsetInHierarchy(parts[0])), dur=float(m.duration.quarterLength))
-        for m in parts[0].getElementsByClass(stream.Measure)
-    ]
+    measures, place = _bars_together(parts)
     marks = list(score.flatten().getElementsByClass(tempo.MetronomeMark))
     bpm = int(marks[0].getQuarterBPM() or DEFAULT_TEMPO) if marks else DEFAULT_TEMPO
 
     events: list[tuple[float, float, int, int]] = []
-    for part in parts:
+    played: list[list[tuple[float, float, int]]] = []
+    for at, part in zip(place, parts):
+        played.append([])
         merged = part.stripTies()  # tied notes become one long note
         chord_marks: list[tuple[float, harmony.ChordSymbol, float]] = []
         for el in merged.recurse().notes:
@@ -87,8 +132,9 @@ def build_playback(score: stream.Score) -> Playback:
             dur = float(el.duration.quarterLength)
             if dur <= 0:  # grace notes
                 continue
+            begin = at(start)
             for p in el.pitches:
-                events.append((start, dur, int(p.midi), 0))
+                played[-1].append((begin, at(start + dur, end=True) - begin, int(p.midi)))
         # A chord symbol sounds until the next one, or the end of its bar.
         chord_marks.sort(key=lambda c: c[0])
         for i, (start, cs, bar_end) in enumerate(chord_marks):
@@ -97,9 +143,13 @@ def build_playback(score: stream.Score) -> Playback:
             if not midis or end <= start:
                 continue
             shift = 12 * max(0, (48 - midis[0] + 11) // 12) - 12 * max(0, (midis[-1] - 76 + 11) // 12)
-            events.extend((start, end - start, m + shift, 1) for m in midis)
+            begin = at(start)
+            events.extend((begin, at(end, end=True) - begin, m + shift, 1) for m in midis)
+    shift = _solo_shift(parts, played) if solo and len(parts) > 1 else 0
+    for i, notes in enumerate(played):
+        events.extend((start, dur, midi + (shift if i == 0 else 0), 0) for start, dur, midi in notes)
     events.sort(key=lambda e: (e[0], e[3], e[2]))
-    return Playback(tempo_bpm=bpm, measures=measures, events=events)
+    return Playback(tempo_bpm=bpm, measures=measures, events=events, solo_shift=shift)
 
 
 @dataclass
@@ -130,15 +180,20 @@ def _measures(score: stream.Score) -> list[stream.Measure]:
     return list(score.parts[0].getElementsByClass(stream.Measure)) if score.parts else []
 
 
-def reading_quality(score: stream.Score) -> Quality:
-    """Count measures whose contents don't add up to the time signature: a cheap misread signal."""
+def reading_quality(score: stream.Score, every_part: bool = False) -> Quality:
+    """Count measures whose contents don't add up to the time signature: a cheap misread signal. With `every_part` a measure is wrong
+    if it is wrong in any part (what the person is shown); without it only the top part is looked at (comparing two readings)."""
     measures = _measures(score)
-    wrong = 0
-    for m in measures:
-        ts = m.getContextByClass(meter.TimeSignature)
-        if ts is not None and abs(m.duration.quarterLength - ts.barDuration.quarterLength) > 0.01:
-            wrong += 1
-    return Quality(measures=len(measures), wrong=wrong)
+    wrong: set[int] = set()
+    for part in (score.parts if every_part else list(score.parts)[:1]):
+        for i, m in enumerate(part.getElementsByClass(stream.Measure)):
+            ts = m.timeSignature or m.getContextByClass(meter.TimeSignature)
+            if ts is None:
+                continue
+            over = m.duration.quarterLength - ts.barDuration.quarterLength
+            if over > 0.01 or (over < -0.01 and i > 0):  # a short first bar may be a pickup
+                wrong.add(min(i, len(measures) - 1))
+    return Quality(measures=len(measures), wrong=len(wrong))
 
 
 _DUR = {"whole": "w", "half": "h", "quarter": "q", "eighth": "8th", "16th": "16th", "32nd": "32nd"}
@@ -291,6 +346,7 @@ def analyze(
     titles: list[str] | None = None,
     rotation: int = 0,
     printed_text: list[str] | None = None,
+    solo: bool = False,
 ) -> tuple[Analysis, str, Playback]:
     """Analyze homr's MusicXML. Returns the analysis, MusicXML with chord symbols merged in,
     and note timings for playback."""
@@ -299,7 +355,7 @@ def analyze(
     notes = list(flat.getElementsByClass(note.Note)) + list(flat.getElementsByClass("Chord"))
     pitches = [p for n in notes for p in n.pitches]
     measures = _measures(score)
-    q = reading_quality(score)
+    q = reading_quality(score, every_part=True)
 
     result = Analysis(
         titles=[t for t in (titles or []) if t.strip()],
@@ -373,4 +429,9 @@ def analyze(
         warn(result.warnings, "Poor reading quality", f"{q.wrong} of {q.measures} measures don't add up to the time signature")
 
     merged_xml = GeneralObjectExporter(score).parse().decode("utf-8")
-    return result, merged_xml, build_playback(score)
+    playback = build_playback(score, solo)
+    if playback.solo_shift:
+        up, name = playback.solo_shift > 0, interval.Interval(abs(playback.solo_shift)).niceName.lower()
+        result.solo_sounds = (f"The solo part sounds a {name} {'higher' if up else 'lower'} than it is printed (a transposing instrument, or a "
+                              "string bass in solo tuning). Its notes here are as printed; playback uses the sounding pitch.")
+    return result, merged_xml, playback

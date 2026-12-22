@@ -292,57 +292,9 @@ def _page(tiny="c4 d e f g a b c' d' c' b a g f e d", extra_part=False):
     return GeneralObjectExporter(part).parse().decode()
 
 
-def test_the_accidentals_check_changes_only_accidentals():
-    from meetthemusic import rewrite
-    xml = _page()
-    lines = rewrite.to_lines(xml).splitlines()
-    assert lines[0] == "1: C4:1 D4:1 E4:1 F4:1" and len(lines) == 4
-    fixed = rewrite.apply(xml, "2: G4:1 A4:1 Bb4:1 C5:1")  # bar 2: the B becomes a B flat; nothing else is sent back
-    assert fixed is not None and fixed.changed == ["2"]
-    after = rewrite.to_lines(fixed.musicxml).splitlines()
-    assert after[1] == "2: G4:1 A4:1 Bb4:1 C5:1" and after[0] == lines[0] and after[2:] == lines[2:]
-
-
-def test_the_accidentals_check_refuses_any_other_change():
-    from meetthemusic import rewrite
-    xml = _page()
-    for answer in (
-        "2: G4:1 A4:1 C5:1 C5:1",    # a different letter
-        "2: G4:1 A4:1 B5:1 C5:1",    # a different octave
-        "2: G4:1 A4:1 B4:2 C5:1",    # a different rhythm
-        "2: G4:1 A4:1 B4:1 r:1",     # a rest where there was a note
-        "2: G4:1 A4:1 B4:1",         # a note missing
-        "2: G4:1 A4:1 B4:1 C5:1 D5:1",  # a note added
-        "9: C4:4",                   # a bar the page doesn't have
-        "Sure! 2: G4:1 A4:1 Bb4:1 C5:1",  # not in the format
-        "2: G4:1 A4:1 Bb4:1 C5:1\n3: D5:1 C5:1 B4:1 G4:1",  # one good bar and one with a different note
-    ):
-        assert rewrite.apply(xml, answer) is None, answer
-    assert rewrite.apply(xml, "NONE").changed == [] and rewrite.apply(xml, "none").changed == []
-    assert rewrite.apply(xml, "2: G4:1 A4:1 B4:1 C5:1").changed == []  # nothing is different
-
-
-def test_the_accidentals_check_takes_ties_on_either_side_of_the_beats():
-    from meetthemusic import rewrite
-    assert rewrite.parse_lines("1: D3~:2 D3:2")[(1, 1)][0][2] is True
-    assert rewrite.parse_lines("1: D3:2~ D3:2")[(1, 1)][0][2] is True
-
-
-def test_the_accidentals_check_covers_every_staff_of_a_page():
-    from meetthemusic import rewrite
-    xml = _page(extra_part=True)
-    lines = rewrite.to_lines(xml).splitlines()
-    assert lines[0].startswith("1.1:") and lines[4].startswith("2.1:") and len(lines) == 8
-    fixed = rewrite.apply(xml, "2.2: G4:1 A4:1 Bb4:1 C5:1")
-    assert fixed is not None and fixed.changed == ["2.2"]
-    after = rewrite.to_lines(fixed.musicxml).splitlines()
-    assert after[5] == "2.2: G4:1 A4:1 Bb4:1 C5:1" and after[1] == lines[1]  # staff 1 is untouched
-
-
 def test_the_layout_from_the_photo_replaces_the_note_readers():
     from music21 import clef, converter, key, meter
     from meetthemusic.layout import Layout, apply_layout, parse_time
-    from meetthemusic import rewrite
     # the note reader decoded under a treble clef, in 2/2 with no key signature; the photo says bass, 4/4, one flat
     xml = _page()
     out, notes = apply_layout(xml, Layout(clef="bass", sharps=-1, time=(4, 4)))
@@ -352,7 +304,7 @@ def test_the_layout_from_the_photo_replaces_the_note_readers():
     assert [t.ratioString for t in score.recurse().getElementsByClass(meter.TimeSignature)] == ["4/4"]
     assert any("key signature" in n for n in notes) and any("clef" in n for n in notes)
     # C4 sat two steps below the bottom line of a treble clef (E4); two steps below a bass clef's bottom line (G2) is E2
-    assert rewrite.to_lines(out).splitlines()[0].startswith("1: E2:1")
+    assert score.recurse().notes[0].nameWithOctave == "E2"
     # nothing printed or nothing read: nothing is changed
     assert apply_layout(xml, Layout()) == (xml, [])
     assert parse_time("C") == (4, 4) and parse_time("cut") == (2, 2) and parse_time("3/4") == (3, 4) and parse_time("7/3") is None
@@ -374,27 +326,18 @@ def test_the_note_reader_is_told_how_many_staves(monkeypatch):
     assert "MT_STAVES_PER_SYSTEM" not in seen["env"] or seen["env"]["MT_STAVES_PER_SYSTEM"] != "1"
 
 
-def _hard_style_route(monkeypatch, correction, reading=None):
-    """Post a page that the vision model flags as hard to read; `correction` is what the model answers (or an exception)."""
+def _vision_route(monkeypatch, reading):
+    """Post a page for which the vision model answers `reading`."""
     import io
     from types import SimpleNamespace
     from PIL import Image
-    from meetthemusic import rewrite
-    xml = _page()
-    lines = rewrite.to_lines(xml)
-    asked = {}
+    xml, asked = _page(), {}
 
     class Seer(_Fake):
         supports_vision = True
 
         async def vision(self, jpeg):
-            return reading or VisionReading(is_sheet_music=True, upside_down=False, hard_style=True, titles=[], chord_symbols=[], photo_issues=[])
-
-        async def correct_notes(self, jpeg, transcription, key_line=""):
-            asked.update(transcription=transcription, key_line=key_line)
-            if isinstance(correction, Exception):
-                raise correction
-            return correction(lines)
+            return reading
 
     img = Image.new("RGB", (1000, 1000), "white")
 
@@ -410,41 +353,13 @@ def _hard_style_route(monkeypatch, correction, reading=None):
     return r, asked
 
 
-def test_a_hard_style_page_gets_its_accidentals_checked_and_says_so(monkeypatch):
-    flat_b = lambda lines: "2: G4:1 A4:1 Bb4:1 C5:1"
-    r, asked = _hard_style_route(monkeypatch, flat_b)
-    assert r.status_code == 200 and asked["transcription"].startswith("1: C4:1")  # Claude was shown the note reader's bars
-    assert "Accidentals changed by Claude's check" in r.json()["analysis"]["warnings"]
-    assert "Bb4" in rewrite_lines(r.json()["musicxml"])
-
-
-def rewrite_lines(xml):
-    from meetthemusic import rewrite
-    return rewrite.to_lines(xml)
-
-
 def test_the_layout_and_staff_count_from_the_photo_are_used(monkeypatch):
-    reading = VisionReading(is_sheet_music=True, upside_down=False, hard_style=True, titles=[], chord_symbols=[], photo_issues=[],
-                            clef="treble", key_sharps=-1, time_signature="3/4", staves_per_system=1)
-    r, asked = _hard_style_route(monkeypatch, lambda lines: "NONE", reading)
-    assert r.status_code == 200 and asked["read_args"] == {"staves": 1}
-    assert asked["key_line"] == "The key signature is 1 flat. "
-    assert r.json()["analysis"]["time_signatures"] == ["3/4"] and r.json()["analysis"]["key_signature"].startswith("1 flat")
+    reading = VisionReading(is_sheet_music=True, upside_down=False, titles=[], chord_symbols=[], photo_issues=[],
+                            clef="treble", key_sharps=-1, time_signature="2/2", staves_per_system=1)
+    r, asked = _vision_route(monkeypatch, reading)
+    assert r.status_code == 200 and asked["read_args"] == {"staves": 1, "page_layout": {"clef": "treble", "sharps": -1}}
+    assert r.json()["analysis"]["time_signatures"] == ["2/2"] and r.json()["analysis"]["key_signature"].startswith("1 flat")
     assert "Layout set from the printed page" in r.json()["analysis"]["warnings"]
-
-
-def test_a_second_look_that_fails_falls_back_to_the_first_reading(monkeypatch):
-    from meetthemusic.errors import AppError, ErrorCode
-    r, _ = _hard_style_route(monkeypatch, AppError(ErrorCode.MODEL_UNAVAILABLE, "down"))
-    assert r.status_code == 200 and "Accidentals not double-checked" in r.json()["analysis"]["warnings"]
-    r, _ = _hard_style_route(monkeypatch, lambda lines: "I could not read this page.")
-    assert r.status_code == 200 and "Accidentals not double-checked" in r.json()["analysis"]["warnings"]
-    r, _ = _hard_style_route(monkeypatch, lambda lines: "2: G4:1 A4:1 C5:1 C5:1")  # it changed a note, not just an accidental
-    assert r.status_code == 200 and "Accidentals not double-checked" in r.json()["analysis"]["warnings"]
-
-
-def test_printed_music_is_not_flagged_as_hard_style():
-    assert VisionReading(is_sheet_music=True, upside_down=False, titles=[], chord_symbols=[], photo_issues=[]).hard_style is False
 
 
 # ---- key from the printed signature ----
@@ -565,7 +480,7 @@ def _bar_count_route(monkeypatch, said, first_bars, by_systems_bars, staves_per_
         async def vision(self, jpeg):
             return reading
 
-    def fake_systems(image, settings, bar_beats=None, staves=None):
+    def fake_systems(image, settings, bar_beats=None, staves=None, clef_name=None, clef_once=False, printed=None):
         called["systems"] += 1
         called["beats"] = bar_beats
         if second is None:
@@ -619,34 +534,9 @@ def test_a_minus_sign_after_a_chord_root_means_minor():
     assert harmony.ChordSymbol(n("A-7")).pitchedCommonName.startswith("A-minor seventh")
 
 
-def test_the_accidentals_answer_is_data_only_so_it_cannot_carry_a_comment():
-    import asyncio
-    from types import SimpleNamespace
-    from meetthemusic import llm
-    seen = {}
-
-    async def fake_parse(**kwargs):
-        seen.update(kwargs)
-        return SimpleNamespace(parsed_output=answer["value"], stop_reason="end_turn", usage=None)
-
-    claude = object.__new__(llm.LLM)
-    claude.s = main.settings
-    claude.budget = type("B", (), {"check": lambda self: None, "record": lambda self, u: None})()
-    claude.model_id = lambda name: name
-    claude.client = type("C", (), {"messages": type("M", (), {"parse": staticmethod(fake_parse)})()})()
-    answer = {"value": llm.AccidentalCheck(bars=[llm.BarItems(bar="2.7", items=["G4:1", "Bb4:2"]), llm.BarItems(bar="9", items=["r:4"])])}
-    text = asyncio.run(claude.correct_notes(b"jpeg", "1: C4:4", "The key signature is 1 flat. "))
-    assert seen["output_format"] is llm.AccidentalCheck  # the model can only answer in this shape
-    assert text == "2.7: G4:1 Bb4:2\n9: r:4"
-    answer["value"] = llm.AccidentalCheck(bars=[])
-    assert asyncio.run(claude.correct_notes(b"jpeg", "1: C4:4")) == "NONE"
-    answer["value"] = None  # the model declined to give data
-    assert asyncio.run(claude.correct_notes(b"jpeg", "1: C4:4")) == ""
-
-
 def test_the_photo_comments_from_the_model_are_no_longer_shown(monkeypatch):
     reading = VisionReading(is_sheet_music=True, upside_down=False, titles=[], chord_symbols=[], photo_issues=["Page photographed at an angle"])
-    r, _ = _hard_style_route(monkeypatch, lambda lines: "NONE", reading)
+    r, _ = _vision_route(monkeypatch, reading)
     assert r.status_code == 200 and not any("Photo issues" in w or "angle" in w for w in r.json()["analysis"]["warnings"])
 
 
@@ -828,3 +718,360 @@ def test_printed_text_reaches_the_analysis_the_chat_reads():
     assert result.printed_text == ["Concerto in D", "Dragonetti"]
     from meetthemusic.prompts import CHAT_SYSTEM
     assert "printed_text" in CHAT_SYSTEM
+
+
+# ---- matching the solo line to the piano, re-reading, clefs from line to line, and the score over every part ----
+
+def _line_xml(*bars, sign="treble"):
+    """A one-staff line: each bar is a list of (pitch, beats)."""
+    from music21 import clef, meter, note, stream
+    from music21.musicxml.m21ToXml import GeneralObjectExporter
+    p = stream.Part()
+    for i, bar in enumerate(bars):
+        m = stream.Measure(number=i + 1)
+        if i == 0:
+            m.append({"treble": clef.TrebleClef, "bass": clef.BassClef}[sign]()); m.append(meter.TimeSignature("4/4"))
+        for name, beats in bar:
+            m.append(note.Note(name, quarterLength=beats))
+        p.append(m)
+    return GeneralObjectExporter(stream.Score([p])).parse().decode()
+
+
+def _read(tag, bars, full=None, **more):
+    from meetthemusic import systems
+    xml = _line_xml(*[[("C5", 4)]] * bars) if bars else None
+    return systems.Piece(tag=tag, top=tag * 100, bars=bars, full_bars=bars if full is None else full, musicxml=xml, from_tag=tag, **more)
+
+
+def _reread(monkeypatch, pieces, answers, **options):
+    """Runs the re-reading with `answers` {tag: {cut: Piece}}; a cut with no answer reads nothing. Returns the cuts tried."""
+    from PIL import Image
+    from meetthemusic import systems
+    page, tried = Image.new("RGB", (400, 1000), "white"), []
+    crops = [systems.make_band_crop(page, p.tag, (100 * p.tag, 100 * p.tag, 100 * p.tag + 90, 100 * p.tag + 90)) for p in pieces]
+    base = {c.tag: c for c in crops}
+    def fake(crop, settings, beats=None, staves=1):
+        b = base[crop.tag]
+        move = (crop.top - b.top, crop.bottom - b.bottom); tried.append((crop.tag, move))
+        return answers.get(crop.tag, {}).get(move) or _read(crop.tag, 0)
+    monkeypatch.setattr(systems, "_read_crop", fake)
+    systems.reread_bad_bars(pieces, crops, page, main.settings, 4, **options)
+    return tried
+
+
+def test_a_band_is_matched_to_its_own_number_of_bars_not_to_the_total(monkeypatch):
+    # Dragonetti page 3: 3, 0, 10, 4, 3 bars against the piano's 3, 4, 5, 4, 3. The totals nearly agree; two of the systems do not.
+    pieces = [_read(1, 3), _read(2, 0), _read(3, 10, full=5), _read(4, 4), _read(5, 3)]
+    tried = _reread(monkeypatch, pieces, {2: {(40, 0): _read(2, 4)}, 3: {(20, 20): _read(3, 5)}},
+                    targets={1: 3, 2: 4, 3: 5, 4: 4, 5: 3}, retry_unread=True)
+    assert [p.bars for p in pieces] == [3, 4, 5, 4, 3]
+    assert {t for t, _ in tried} == {2, 3}  # the bands that already fit are left alone
+
+
+def test_a_reading_that_took_in_the_neighbouring_staff_is_never_used(monkeypatch):
+    pieces = [_read(1, 0)]
+    _reread(monkeypatch, pieces, {1: {(40, 0): _read(1, 4, strayed=True), (0, 40): _read(1, 4, notes=7)}}, targets={1: 4}, retry_unread=True)
+    assert pieces[0].bars == 4 and pieces[0].musicxml is not None
+    pieces = [_read(1, 0)]
+    _reread(monkeypatch, pieces, {1: {(40, 0): _read(1, 4, strayed=True)}}, targets={1: 4}, retry_unread=True)
+    assert pieces[0].musicxml is None  # four perfect bars, but they are the piano's
+
+
+def test_without_targets_a_new_reading_must_keep_the_number_of_bars(monkeypatch):
+    pieces = [_read(1, 4, full=3), _read(2, 0)]
+    tried = _reread(monkeypatch, pieces, {1: {(40, 0): _read(1, 3), (0, 40): _read(1, 4)}})
+    assert pieces[0].bars == 4 and pieces[0].full_bars == 4
+    assert all(t == 1 for t, _ in tried)  # a crop with nothing in it (a title's ruled lines) is not read again
+
+
+def test_the_band_knows_which_rows_of_its_picture_are_its_own():
+    from PIL import Image
+    from meetthemusic import systems
+    page = Image.new("RGB", (400, 1000), "white")
+    edges = (100, 140, 300, 340)
+    assert systems.make_band_crop(page, 1, edges).inside == (systems.PAD_PX, systems.PAD_PX + 200)
+    assert systems.make_band_crop(page, 1, edges, -40, 40).inside == (systems.PAD_PX + 40, systems.PAD_PX + 240)
+
+
+def test_a_line_with_no_clef_carries_on_only_on_a_page_that_prints_the_clef_once():
+    from music21 import converter
+    from meetthemusic import systems
+    def names(once, seen):
+        pieces = [systems.Piece(tag=i, top=i, musicxml=_line_xml([("B4", 4)]), clef_printed=s) for i, s in enumerate(seen)]
+        systems.continue_clefs(pieces, "bass", once)
+        return [converter.parse(p.musicxml).recurse().notes[0].nameWithOctave for p in pieces]
+    assert names(True, [True, False, False]) == ["D3", "D3", "D3"]  # the middle line of the staff, in bass
+    assert names(True, [True, True, False]) == ["D3", "B4", "B4"]  # a real change to treble holds, and the line after keeps it
+    assert names(False, [True, False, False]) == ["D3", "B4", "B4"]  # clefs on every line: homr not seeing one proves nothing
+
+
+def _split(monkeypatch, piano_bars, solo_bars):
+    """The split read of a page with one system per entry, homr replaced: piano crops are read with staves=2, solo with 1."""
+    from PIL import Image
+    from meetthemusic import systems
+    staves = []
+    for i in range(len(piano_bars)):
+        staves += [_staff(200 + 500 * i, 240 + 500 * i), _staff(280 + 500 * i, 320 + 500 * i)]
+    monkeypatch.setattr(systems, "prepare", lambda img: img)
+    monkeypatch.setattr(systems, "find_staves", lambda img, s: staves)
+    monkeypatch.setattr(systems, "_read_crop", lambda crop, s, beats=None, st=1: _read(crop.tag, (piano_bars if st == 2 else solo_bars)[crop.tag - 1]))
+    return systems.read_solo_and_piano(Image.new("RGB", (400, 500 * len(piano_bars) + 100), "white"), main.settings, "bass", 4)
+
+
+def test_the_split_page_is_put_back_together(monkeypatch):
+    from music21 import converter, stream
+    xml, solo, piano, _ = _split(monkeypatch, [2, 3], [2, 3])
+    parts = converter.parse(xml).parts
+    assert (solo, piano) == (5, 5) and parts[0].partName == "Solo" and len(parts) == 2
+    assert [[m.number for m in p.getElementsByClass(stream.Measure)] for p in parts] == [[1, 2, 3, 4, 5]] * 2
+
+
+def test_two_systems_whose_mistakes_cancel_out_do_not_pass(monkeypatch):
+    assert _split(monkeypatch, [2, 3], [3, 2]) is None  # five bars in both, but the second system would start a bar late
+    assert _split(monkeypatch, [2, 0], [2, 2]) is None  # a system of the piano that could not be read
+
+
+def test_the_score_shown_counts_a_bar_that_is_wrong_in_any_part():
+    from music21 import converter, stream
+    from meetthemusic.analysis import reading_quality
+    top = converter.parse(_line_xml([("C5", 4)], [("C5", 4)])).parts[0]
+    left = converter.parse(_line_xml([("C3", 4)], [("C3", 4), ("D3", 2)])).parts[0]
+    score = stream.Score([top, left])
+    assert reading_quality(score).wrong == 0
+    assert reading_quality(score, every_part=True).wrong == 1 and reading_quality(score, every_part=True).measures == 2
+
+
+def test_the_first_bar_is_scored_too_but_a_pickup_is_not_a_mistake():
+    from meetthemusic.analysis import parse_musicxml, reading_quality
+    assert reading_quality(parse_musicxml(_line_xml([("C5", 4), ("D5", 1)], [("C5", 4)]))).wrong == 1
+    assert reading_quality(parse_musicxml(_line_xml([("D5", 1)], [("C5", 4)]))).wrong == 0
+
+
+def test_every_bar_starts_together_in_all_parts():
+    from music21 import converter, note, stream, tie
+    from meetthemusic.analysis import build_playback
+    top = converter.parse(_line_xml([("C5", 4)], [("D5", 4)], [("E5", 4)])).parts[0]
+    low = converter.parse(_line_xml([("C3", 4), ("D3", 2)], [("E3", 4)], [("F3", 4)])).parts[0]  # bar 1 was read two beats too long
+    played = build_playback(stream.Score([top, low]))
+    assert [(m.start, m.dur) for m in played.measures] == [(0, 6), (6, 4), (10, 4)]
+    starts = {midi: (start, dur) for start, dur, midi, _ in played.events}
+    assert starts[74] == starts[52] == (6, 4) and starts[76] == starts[53] == (10, 4)
+    assert starts[72] == (0, 4)  # the part that was read right is not stretched, it waits
+
+
+# ---- which way up, time signature, solo tuning ----
+
+
+def _turned_route(monkeypatch, check, still_upside_down=False):
+    """Post a page whose top left corner is black. `check` is what the quick orientation check answers (an error to raise, or a bool)."""
+    import io
+    from types import SimpleNamespace
+    from PIL import Image
+    from meetthemusic.errors import AppError
+    img = Image.new("RGB", (1000, 1000), "white")
+    img.paste((0, 0, 0), (0, 0, 300, 300))
+    seen = {}
+
+    class Seer(_Fake):
+        supports_vision = True
+
+        async def upside_down(self, jpeg):
+            if isinstance(check, AppError):
+                raise check
+            return check
+
+        async def vision(self, jpeg):
+            seen["black_corner"] = "top left" if Image.open(io.BytesIO(jpeg)).convert("L").getpixel((20, 20)) < 50 else "bottom right"
+            return VisionReading(is_sheet_music=True, upside_down=still_upside_down, titles=[], chord_symbols=[])
+
+    def fake_read(image, settings, hint=None, **kwargs):
+        seen["hint"] = hint
+        return SimpleNamespace(musicxml=_page(), rotation=0, staffs=1, attempts=[], upright_image=img)
+
+    monkeypatch.setattr(main, "get_llm", lambda: Seer())
+    monkeypatch.setattr(main, "read_music", fake_read)
+    monkeypatch.setattr(main, "axis_candidates", lambda image: [0])
+    monkeypatch.setattr(main.settings, "llm_provider", "anthropic")
+    buf = io.BytesIO(); img.save(buf, "JPEG")
+    r = TestClient(main.app).post("/api/analyze", files={"image": ("page.jpg", buf.getvalue(), "image/jpeg")})
+    assert r.status_code == 200
+    return seen
+
+
+def test_an_upside_down_page_is_turned_before_claude_reads_it(monkeypatch):
+    assert _turned_route(monkeypatch, True) == {"black_corner": "bottom right", "hint": True}
+    assert _turned_route(monkeypatch, False) == {"black_corner": "top left", "hint": False}
+
+
+def test_when_the_two_looks_disagree_the_note_reader_tries_both_ways_up(monkeypatch):
+    assert _turned_route(monkeypatch, False, still_upside_down=True)["hint"] is None
+    assert _turned_route(monkeypatch, True, still_upside_down=True)["hint"] is None
+
+
+def test_a_failed_orientation_check_leaves_it_to_the_full_reading(monkeypatch):
+    from meetthemusic.errors import AppError, ErrorCode
+    err = AppError(ErrorCode.MODEL_UNAVAILABLE, "no")
+    assert _turned_route(monkeypatch, err, still_upside_down=True) == {"black_corner": "top left", "hint": True}
+
+
+def test_the_time_signature_more_bars_add_up_to_is_used():
+    from meetthemusic.layout import fitting_time
+    four = _page("c4 d e f | g a b c' | c4 d e f")
+    assert fitting_time(four, (2, 4)) == (4, 4)
+    assert fitting_time(four, (4, 4)) == (4, 4)
+    assert fitting_time(four, (2, 2)) == (2, 2)  # the same length: Claude's stays
+    assert fitting_time(four, None) is None
+
+
+def _solo_and_piano(solo_sharps, up):
+    """A solo in quarter notes over a piano that plays the same tune `up` semitones higher, in E major (4 sharps)."""
+    from music21 import key, meter, note, stream
+    from music21.musicxml.m21ToXml import GeneralObjectExporter
+    tune = [52, 56, 59, 57, 54, 51, 52, 61, 59, 57, 56, 54, 52, 59, 56, 52]
+    parts = []
+    for sharps, by in ((solo_sharps, -up), (4, 0), (4, -12)):
+        part = stream.Part()
+        for b in range(4):
+            m = stream.Measure(number=b + 1)
+            if b == 0:
+                m.insert(0, key.KeySignature(sharps)); m.insert(0, meter.TimeSignature("4/4"))
+            for i in range(4):
+                m.append(note.Note(tune[4 * b + i] + by))
+            part.append(m)
+        parts.append(part)
+    return GeneralObjectExporter(stream.Score(parts)).parse().decode(), tune
+
+
+def test_a_solo_in_another_tuning_is_played_at_the_pitch_it_sounds():
+    from meetthemusic.analysis import analyze
+    xml, tune = _solo_and_piano(2, up=2)
+    result, _, playback = analyze(xml, solo=True)
+    assert playback.solo_shift == 2 and "major second higher" in result.solo_sounds
+    assert {(e[0], e[2]) for e in playback.events} == {(float(i), t + d) for i, t in enumerate(tune) for d in (0, -12)}
+    assert result.measure_text[0].startswith("m1: D3")  # what the page prints is not changed
+
+
+def test_the_solo_is_left_alone_unless_the_keys_and_the_notes_agree():
+    from meetthemusic.analysis import analyze
+    for xml in (_solo_and_piano(2, up=0)[0], _solo_and_piano(4, up=2)[0], _solo_and_piano(4, up=0)[0]):
+        result, _, playback = analyze(xml, solo=True)
+        assert playback.solo_shift == 0 and result.solo_sounds is None
+    assert analyze(_solo_and_piano(2, up=2)[0])[2].solo_shift == 0  # not a solo page
+
+
+# ---- sharps and flats of the key that the note reader forgot ----
+
+
+class _Sym:
+    def __init__(self, text):
+        self.rhythm, self.pitch, self.lift = text, "_", "_"
+        if text[0] in "ABCDEFG":
+            self.rhythm, self.pitch, self.lift = "note_4", text[:2], text[2:] or "_"
+
+    def change_lift(self, lift):
+        return _Sym(self.pitch + ("" if lift == "_" else lift))
+
+
+def _restored(line, signs=(), sharps=-3, held=None):
+    from meetthemusic.key_signs import restore_key
+    symbols = [_Sym(t) for t in line.split()]
+    out, held, put_back, kept = restore_key(symbols, set(signs), sharps, held)
+    return " ".join(s.pitch + s.lift.replace("_", "") if s.pitch != "_" else s.rhythm for s in out), held, put_back, kept
+
+
+def test_the_keys_flats_and_sharps_are_put_back_on_plain_notes():
+    assert _restored("B3 E4 G3 B3b F3#")[0] == "B3b E4b G3 B3b F3#"
+    assert _restored("F3 C4 G3 B3", sharps=2)[0] == "F3# C4# G3 B3"
+    assert _restored("B3 E4", sharps=0)[0] == "B3 E4"
+
+
+def test_a_printed_natural_comes_back_and_lasts_to_the_end_of_its_bar():
+    line, _, put_back, kept = _restored("A3 A3 A4 barline A3", signs=[0])
+    assert line == "A3N A3N A4b barline A3b" and (put_back, kept) == (2, 2)
+    assert _restored("A3 A3b A3", signs=[0])[0] == "A3N A3b A3b"  # a printed flat ends it
+
+
+def test_a_natural_held_over_the_bar_line_or_into_the_next_line_stays():
+    line, held, _, _ = _restored("G3 A3 barline A3", signs=[1])
+    assert line == "G3 A3N barline A3N" and held == "A3"
+    assert _restored("A3 barline A3", held="A3")[0] == "A3N barline A3N"
+    assert _restored("G3 A3 barline G3 A3", signs=[1])[0] == "G3 A3N barline G3 A3b"
+
+
+def test_a_new_key_inside_a_line_is_followed_but_the_opening_one_is_not_read_twice():
+    assert _restored("keySignature_0 B3 barline keySignature_1 B3 F3")[0] == "keySignature_0 B3b barline keySignature_1 B3 F3#"
+
+
+def test_signs_are_looked_for_just_left_of_each_notehead():
+    import numpy as np
+    from types import SimpleNamespace
+    from meetthemusic.key_signs import scan_signs
+    lines = [100, 110, 120, 130, 140]  # a bass staff: G2 is the lowest line
+    staff = SimpleNamespace(average_unit_size=10, min_x=0, max_x=500, grid=[SimpleNamespace(x=x, y=lines) for x in range(0, 501, 50)])
+    heads = [((100, 105), (12, 10)), ((200, 105), (12, 10)), ((300, 120), (12, 10)), ((300, 400), (12, 10))]  # G3 G3 D3, and one on another staff
+    ink = np.zeros((500, 500), np.uint8)
+    ink[95:115, 180:190] = 1
+    symbols = [_Sym(t) for t in "clef_F4 G3 barline G3 D3".split()]
+    assert scan_signs(symbols, "clef_F4", staff, heads, ink) == {3}
+    assert scan_signs(symbols[1:], "clef_F4", staff, [], ink) == set()
+
+
+def _printed_route(monkeypatch, staves, printed):
+    """A page Claude reads as treble with 5 flats, and homr saw `printed` at its start."""
+    import io
+    from types import SimpleNamespace
+    from PIL import Image
+    seen, img = {}, Image.new("RGB", (1000, 1000), "white")
+
+    class Seer(_Fake):
+        supports_vision = True
+
+        async def vision(self, jpeg):
+            return VisionReading(is_sheet_music=True, upside_down=False, titles=[], chord_symbols=[], clef="treble", key_sharps=-5, staves_per_system=staves)
+
+    def fake_read(image, settings, hint=None, **kwargs):
+        seen.update(kwargs)
+        return SimpleNamespace(musicxml=_page(), rotation=0, staffs=1, attempts=[], upright_image=img, printed=printed)
+
+    monkeypatch.setattr(main, "get_llm", lambda: Seer())
+    monkeypatch.setattr(main, "read_music", fake_read)
+    monkeypatch.setattr(main.settings, "llm_provider", "anthropic")
+    buf = io.BytesIO(); img.save(buf, "JPEG")
+    r = TestClient(main.app).post("/api/analyze", files={"image": ("page.jpg", buf.getvalue(), "image/jpeg")})
+    assert r.status_code == 200
+    return r.json()["analysis"], seen
+
+
+def test_the_clef_and_key_homr_saw_printed_are_used_over_claudes(monkeypatch):
+    analysis, seen = _printed_route(monkeypatch, 1, {"clef": "bass", "sharps": -4, "one_key": True, "opening": []})
+    assert analysis["key_signature"].startswith("4 flats") and analysis["clefs"] == ["F4"]
+    assert seen["page_layout"] == {"clef": "treble", "sharps": -5}
+
+
+def test_claudes_clef_and_key_are_used_when_homr_saw_none(monkeypatch):
+    analysis, _ = _printed_route(monkeypatch, 1, None)
+    assert analysis["key_signature"].startswith("5 flats") and analysis["clefs"] == ["G2"]
+
+
+def test_a_piano_page_is_left_out_of_the_key_fix(monkeypatch):
+    assert "page_layout" not in _printed_route(monkeypatch, 2, None)[1]
+
+
+def test_lines_read_one_at_a_time_open_with_the_printed_clef_and_key(monkeypatch):
+    from PIL import Image
+    from meetthemusic import systems
+    page = Image.new("RGB", (400, 400), "white")
+    given = []
+
+    def fake(crop, settings, beats=None, staves=1):
+        given.append(crop.layout)
+        return _read(crop.tag, 4)
+
+    monkeypatch.setattr(systems, "_read_crop", fake)
+    monkeypatch.setattr(systems, "make_crops", lambda p, s: [systems.Crop(1, 0, 100, page), systems.Crop(2, 100, 200, page)])
+    monkeypatch.setattr(main.settings, "prepare_pages", False)
+    printed = {"clef": "bass", "sharps": -4, "one_key": True, "opening": []}
+    for once, layout, want in ((True, printed, printed), (False, printed, None), (True, {**printed, "one_key": False}, None), (True, None, None)):
+        given.clear()
+        systems.read_by_systems(page, main.settings, 4.0, [{}, {}], "bass", once, layout)
+        assert given == [want, want]

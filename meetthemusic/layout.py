@@ -5,7 +5,7 @@ The note reader (homr) reads the notes. Where the two disagree about the layout,
 
 - clef: every note was decoded under the clef homr guessed, so its position on the staff is right and its name is not. Each note is
   moved by the difference between the two clefs, then the clef is replaced.
-- key signature: replaced. The notes are not touched: whether each note is sharp, flat or natural is the accidentals check's job.
+- key signature: replaced. The notes are not touched.
 - time signature: replaced. Note lengths are not touched.
 """
 from __future__ import annotations
@@ -51,8 +51,31 @@ def from_reading(reading) -> Layout:
     return Layout(clef_name, sharps, parse_time(reading.time_signature))
 
 
+def fitting_time(xml: str, said: tuple[int, int] | None) -> tuple[int, int] | None:
+    """Claude's time signature, or the note reader's if more of the bars add up to that one. None (none printed) stays None."""
+    if said is None:
+        return None
+    score = converter.parse(xml)
+    lengths = [float(m.highestTime) for m in score.recurse().getElementsByClass(stream.Measure)]
+    read = [(t.numerator, t.denominator) for t in score.recurse().getElementsByClass(meter.TimeSignature)]
+
+    def fits(t: tuple[int, int]) -> int:
+        return sum(abs(n - t[0] * 4 / t[1]) < 0.01 for n in lengths)
+
+    return max([said, *read], key=fits)  # the first of equals: Claude's
+
+
 def _clef_name(c: clef.Clef) -> str:
     return {"G": "treble", "F": "bass", "C": "alto" if getattr(c, "line", 3) == 3 else "tenor"}.get(c.sign, c.sign)
+
+
+def closing_clef(xml: str) -> str | None:
+    """The clef in force at the end of the music's first part: the one a line with no printed clef carries on with."""
+    score = converter.parse(xml)
+    part = score.parts[0] if hasattr(score, "parts") and len(score.parts) else score
+    clefs = sorted(part.recurse().getElementsByClass(clef.Clef), key=lambda c: c.getOffsetInHierarchy(part))
+    name = _clef_name(clefs[-1]) if clefs else None
+    return name if name in CLEFS else None
 
 
 def _key_text(sharps: int) -> str:
