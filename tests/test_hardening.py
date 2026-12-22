@@ -280,34 +280,108 @@ def test_a_stock_song_can_be_chatted_about(monkeypatch):
     assert r.status_code == 200 and fake.chat_calls == 1
 
 
-# ---- handwritten music ----
+# ---- second look at hard-to-read styles ----
 
-def test_handwritten_music_is_refused_before_the_note_reader_runs(monkeypatch):
+def _page(tiny="c4 d e f g a b c' d' c' b a g f e d", extra_part=False):
+    from music21 import converter, stream
+    from music21.musicxml.m21ToXml import GeneralObjectExporter
+    part = converter.parse("tinyNotation: 4/4 " + tiny)
+    if extra_part:
+        sc = stream.Score(); sc.insert(0, part); sc.insert(0, converter.parse("tinyNotation: 4/4 " + tiny))
+        return GeneralObjectExporter(sc).parse().decode()
+    return GeneralObjectExporter(part).parse().decode()
+
+
+def test_the_second_look_accepts_a_small_valid_correction():
+    from meetthemusic import rewrite
+    xml = _page()
+    lines = rewrite.to_lines(xml).splitlines()
+    assert lines[0] == "1: C4:1 D4:1 E4:1 F4:1" and len(lines) == 4
+    lines[1] = "2: G4:2 A4:2"  # the model changes bar 2
+    fixed = rewrite.apply(xml, "\n".join(lines))
+    assert fixed is not None and fixed.changed == [2]
+    assert rewrite.to_lines(fixed.musicxml).splitlines()[1] == "2: G4:2 A4:2"
+
+
+def test_the_second_look_takes_ties_on_either_side_of_the_beats():
+    from meetthemusic import rewrite
+    assert rewrite.parse_lines("1: D3~:2 D3:2")[1][0][2] is True
+    assert rewrite.parse_lines("1: D3:2~ D3:2")[1][0][2] is True
+    assert rewrite.parse_lines("1: D3:2 D3:2")[1][0][2] is False
+
+
+def test_the_second_look_refuses_what_it_cannot_trust():
+    from meetthemusic import rewrite
+    xml = _page()
+    good = rewrite.to_lines(xml).splitlines()
+    one = lambda i, text: "\n".join(good[:i] + [text] + good[i + 1:])
+    assert rewrite.apply(xml, one(1, "2: G4:2 A4:1")) is None  # a changed bar that doesn't add up to 4 beats
+    assert rewrite.apply(xml, "\n".join(good[:3])).changed == []  # bars it leaves out are unchanged
+    assert rewrite.apply(xml, "none").changed == []
+    assert rewrite.apply(xml, "\n".join(good + ["5: C4:4"])) is None  # a bar added
+    assert rewrite.apply(xml, "Sure! Here you go:\n" + "\n".join(good)) is None  # not in the format
+    assert rewrite.apply(xml, one(1, "2: H4:4")) is None
+    # how many bars changed is not limited, as long as every changed bar adds up
+    assert rewrite.apply(xml, "1: G4:4\n2: G4:4\n3: G4:4\n4: F4:4").changed == [1, 2, 3, 4]
+    assert rewrite.apply(xml, "2: G4:2 A4:2").changed == [2]
+    # no change at all is fine
+    assert rewrite.apply(xml, "\n".join(good)).changed == []
+
+
+def test_the_second_look_skips_pages_with_more_than_one_staff():
+    from meetthemusic import rewrite
+    xml = _page(extra_part=True)
+    assert rewrite.to_lines(xml) is None and rewrite.apply(xml, "1: C4:4") is None
+
+
+def _hard_style_route(monkeypatch, correction):
+    """Post a page that the vision model flags as hard to read; `correction` is what the model answers (or an exception)."""
     import io
+    from types import SimpleNamespace
     from PIL import Image
+    xml = _page()
+    lines = __import__("meetthemusic.rewrite", fromlist=["x"]).to_lines(xml)
 
     class Seer(_Fake):
         supports_vision = True
+        seen = None
 
         async def vision(self, jpeg):
-            return VisionReading(is_sheet_music=True, upside_down=False, handwritten=True, titles=[], chord_symbols=[], photo_issues=[])
+            return VisionReading(is_sheet_music=True, upside_down=False, hard_style=True, titles=[], chord_symbols=[], photo_issues=[])
 
-    def must_not_run(*a, **k):
-        raise AssertionError("the note reader must not run on handwritten music")
+        async def correct_notes(self, jpeg, transcription):
+            Seer.seen = transcription
+            if isinstance(correction, Exception):
+                raise correction
+            return correction(lines)
 
+    img = Image.new("RGB", (1000, 1000), "white")
     monkeypatch.setattr(main, "get_llm", lambda: Seer())
-    monkeypatch.setattr(main, "read_music", must_not_run)
+    monkeypatch.setattr(main, "read_music", lambda *a, **k: SimpleNamespace(musicxml=xml, rotation=0, staffs=1, attempts=[], upright_image=img))
     monkeypatch.setattr(main.settings, "llm_provider", "anthropic")
-    buf = io.BytesIO()
-    Image.new("RGB", (1000, 1000), "white").save(buf, "JPEG")
+    buf = io.BytesIO(); img.save(buf, "JPEG")
     r = TestClient(main.app).post("/api/analyze", files={"image": ("page.jpg", buf.getvalue(), "image/jpeg")})
-    assert r.status_code == 422 and r.json()["error"]["code"] == "HANDWRITTEN_MUSIC"
-    msg = r.json()["error"]["message"]
-    assert "handwritten music" in msg and "photos and screenshots of printed sheet music" in msg and "stock songs" in msg
+    return r, Seer.seen
 
 
-def test_printed_music_is_not_flagged_as_handwritten():
-    assert VisionReading(is_sheet_music=True, upside_down=False, titles=[], chord_symbols=[], photo_issues=[]).handwritten is False
+def test_a_hard_style_page_gets_a_second_look_and_says_so(monkeypatch):
+    change_bar_two = lambda lines: "\n".join("2: G4:2 A4:2" if l.startswith("2:") else l for l in lines.splitlines())
+    r, seen = _hard_style_route(monkeypatch, change_bar_two)
+    assert r.status_code == 200 and seen.startswith("1: C4:1")  # the model was shown the note reader's bars
+    assert "double-checked the notes against your photo and changed bar(s): 2" in " ".join(r.json()["analysis"]["warnings"])
+    assert r.json()["analysis"]["measures"] == 4 and "G4" in r.json()["musicxml"] or "<step>G</step>" in r.json()["musicxml"]
+
+
+def test_a_second_look_that_fails_falls_back_to_the_first_reading(monkeypatch):
+    from meetthemusic.errors import AppError, ErrorCode
+    r, _ = _hard_style_route(monkeypatch, AppError(ErrorCode.MODEL_UNAVAILABLE, "down"))
+    assert r.status_code == 200 and "couldn't be used" in " ".join(r.json()["analysis"]["warnings"])
+    r, _ = _hard_style_route(monkeypatch, lambda lines: "I could not read this page.")
+    assert r.status_code == 200 and "couldn't be used" in " ".join(r.json()["analysis"]["warnings"])
+
+
+def test_printed_music_is_not_flagged_as_hard_style():
+    assert VisionReading(is_sheet_music=True, upside_down=False, titles=[], chord_symbols=[], photo_issues=[]).hard_style is False
 
 
 # ---- key from the printed signature ----
@@ -327,3 +401,25 @@ def test_signature_pair_is_decided_by_the_last_note():
     assert major.estimated_key == "F major"
     minor = _tune(-1, "f4 f f a d'2 a4 f f f e2 f4 a a d2")
     assert minor.estimated_key == "D minor"
+
+
+def test_the_first_chord_decides_between_a_key_and_its_relative_minor():
+    from music21 import converter, key
+    from music21.musicxml.m21ToXml import GeneralObjectExporter
+    from meetthemusic.analysis import analyze
+    # leans on D and ends on G (a turnaround), with one flat: the chords say which of F major / D minor it is
+    part = converter.parse("tinyNotation: 4/4 d4 d d f a2 f4 d d d c2 a4 f f g2")
+    part.measure(1).insert(0, key.KeySignature(-1))
+    xml = GeneralObjectExporter(part).parse().decode()
+    assert analyze(xml, [(1, ["Fmaj7"]), (2, ["G-7", "C7"])], [], 0)[0].estimated_key == "F major"
+    assert analyze(xml, [(1, ["D-7"]), (2, ["G-7", "C7"])], [], 0)[0].estimated_key == "D minor"
+    assert analyze(xml, [(1, ["Dm7"])], [], 0)[0].estimated_key == "D minor"
+
+
+def test_chords_printed_in_brackets_are_kept():
+    from meetthemusic.readings import clean_reading
+    from meetthemusic.llm import VisionChords
+    reading = VisionReading(is_sheet_music=True, upside_down=False, titles=[], photo_issues=[],
+                            chord_symbols=[VisionChords(measure=32, symbols=["(G-7", "C7)"])])
+    cleaned, flagged = clean_reading(reading)
+    assert [c for e in cleaned.chord_symbols for c in e.symbols] == ["G-7", "C7"] and not flagged

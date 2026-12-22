@@ -5,9 +5,9 @@ This is a photo of printed sheet music, taken for a music-analysis app. Report w
 
 - is_sheet_music: false if the photo does not show music notation.
 - upside_down: true only if the notation is upside down in the image.
-- handwritten: true only if the music itself was drawn by hand with a pen or pencil (a manuscript, or a hand-copied page). \
-Printed music is false, including printed music set in a hand-lettered or jazz-style music font, and text written by hand \
-on a printed page.
+- hard_style: true if the notes are in a style that note-reading programs struggle with: drawn by hand with a pen or pencil \
+(a manuscript, or a hand-copied page), set in a hand-lettered or jazz-style music font (as on Real Book pages), or heavily \
+decorated or illustrated. Plainly engraved printed music is false, and so is text written by hand on a printed page.
 - titles: titles of the pieces on the page, in reading order. Empty if none are printed.
 - chord_symbols: the lead-sheet chord symbols printed above the staff (like Am7, EbM7, G7/D, \
 D7b5b9), each with the number of the measure it sits over. Number measures from 1 at the first \
@@ -135,3 +135,20 @@ PLAY_TOOL = {
     # Stream tool input as it's generated; the app validates the parsed input itself.
     "eager_input_streaming": True,
 }
+
+
+CORRECT_PROMPT = """\
+This is one page of printed lead-sheet music with a single melody line. A music-reading program produced the transcription below. \
+The page is in a style the program struggles with, so it makes mistakes: wrong pitches, wrong rhythms, missing or invented notes and \
+accidentals, rests mistaken for notes, wrong bar breaks. Compare each bar with the photo and return only the bars that need correcting.
+
+Format: one line per bar, "N: item item ...". An item is pitch:beats (D3:0.5, F#3:1) or a rest (r:2); beats are quarter notes. \
+Put a ~ after the beats of a note that is tied to the next one (D3:2~). Pitches are scientific names in the page's clef, with flats \
+written as b and sharps as #, including accidentals that come from the key signature. A printed natural, sharp or flat sign on a note \
+overrides the key signature for that note and the rest of the bar (a B with a natural sign in a key with a B flat is B, not Bb); \
+leave such a note as it is unless the photo clearly shows otherwise. Every bar must add up to the time signature. \
+Keep the same bar numbers. Return a bar only where you can see the photo disagrees with the transcription, written out in full; \
+leave out every bar that is right. If every bar is right, answer NONE. Output only the lines.
+
+The transcription:
+"""

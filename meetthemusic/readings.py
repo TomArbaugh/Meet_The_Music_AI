@@ -51,7 +51,7 @@ def clean_reading(reading: VisionReading) -> tuple[VisionReading, list[str]]:
             continue
         keep = []
         for raw in entry.symbols[:MAX_PER_MEASURE]:
-            symbol = _CONTROL.sub("", raw).strip()
+            symbol = _CONTROL.sub("", raw).strip().strip("()").strip()  # a turnaround is printed in brackets: (G-7 C7)
             if is_chord_name(symbol) and total < MAX_CHORDS:
                 keep.append(symbol)
                 total += 1

@@ -43,7 +43,7 @@ from .llm import LLM, ChatTurn, VisionReading
 from .logging_setup import configure_logging, log_event, request_id_var, timed
 from .omr import read_music
 from .orientation import axis_candidates, rotate
-from . import stock
+from . import rewrite, stock
 from .prompts import OFF_TOPIC_REPLY
 from .signing import sign, verify
 from .validation import check_declared_type, to_jpeg_bytes, validate_and_normalize
@@ -228,6 +228,7 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
 
     warnings: list[str] = []
     reading: VisionReading | None = None
+    upright_jpeg = b""
     if settings.llm_provider == "none":
         warnings.append("Chord symbols and titles need an AI model, which isn't configured on this server.")
     elif not getattr(get_llm(), "supports_vision", True):
@@ -236,7 +237,8 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
         with timed("vision") as log:
             upright = await run_in_threadpool(lambda: rotate(norm.image, axis_candidates(norm.image)[0]))
             try:
-                reading = await get_llm().vision(await run_in_threadpool(to_jpeg_bytes, upright))
+                upright_jpeg = await run_in_threadpool(to_jpeg_bytes, upright)
+                reading = await get_llm().vision(upright_jpeg)
                 log_event("model_output", call="vision", output=_clip(reading.model_dump_json()))
                 reading, vetted = clean_reading(reading)  # only short, plain text goes on to be treated as fact
                 warnings.extend(vetted)
@@ -251,12 +253,6 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
                 warnings.append(f"Chord symbols couldn't be read this time ({err.message}).")
         if reading is not None and not reading.is_sheet_music:
             raise AppError(ErrorCode.NOT_SHEET_MUSIC, "This photo doesn't look like sheet music.")
-        if reading is not None and reading.handwritten:
-            raise AppError(
-                ErrorCode.HANDWRITTEN_MUSIC,
-                "This looks like handwritten music. Meet the Music reads photos and screenshots of printed sheet music, and handwriting usually comes out wrong, "
-                "so I'd rather not guess. Try a printed page, or open one of our stock songs.",
-            )
 
     with timed("omr") as log:
         omr = await run_in_threadpool(
@@ -264,11 +260,15 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
         )
         log.update(rotation=omr.rotation, staffs=omr.staffs, attempts=len(omr.attempts))
 
+    musicxml = omr.musicxml
+    if reading is not None and reading.hard_style:
+        musicxml = await _second_look(upright_jpeg, omr.musicxml, warnings)
+
     with timed("analysis") as log:
         chords = [(c.measure, c.symbols) for c in reading.chord_symbols] if reading else None
         try:
             result, merged_xml, playback = await run_in_threadpool(
-                analyze, omr.musicxml, chords, reading.titles if reading else None, omr.rotation
+                analyze, musicxml, chords, reading.titles if reading else None, omr.rotation
             )
         except AppError:
             raise
@@ -290,6 +290,30 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
             await run_in_threadpool(to_jpeg_bytes, omr.upright_image, 900, 80)
         ).decode("ascii"),
     )
+
+
+async def _second_look(jpeg: bytes, musicxml: str, warnings: list[str]) -> str:
+    """Hard-to-read style: the vision model corrects the note reader's bars against the photo. Falls back to the reader's own result."""
+    llm = get_llm()
+    lines = await run_in_threadpool(rewrite.to_lines, musicxml)
+    if not hasattr(llm, "correct_notes") or lines is None:
+        warnings.append("This page is in a style that is hard to read, and it has more than one staff, so its notes could not be double-checked. Check them against your page.")
+        return musicxml
+    with timed("second_look") as log:
+        try:
+            answer = await llm.correct_notes(jpeg, lines)
+            log_event("model_output", call="correct_notes", output=_clip(answer))
+            fixed = await run_in_threadpool(rewrite.apply, musicxml, answer)
+        except AppError as err:
+            log.update(error=err.code.value)
+            fixed = None
+        log.update(accepted=fixed is not None, changed=len(fixed.changed) if fixed else 0)
+    if fixed is None:
+        warnings.append("This page is in a style that is hard to read. Claude's double-check of the notes couldn't be used, so these are the first reading; check them against your page.")
+        return musicxml
+    bars = ", ".join(str(n) for n in fixed.changed) or "none"
+    warnings.append(f"This page is in a style that is hard to read, so Claude double-checked the notes against your photo and changed bar(s): {bars}. Check those against your page.")
+    return fixed.musicxml
 
 
 @app.get("/api/stock")

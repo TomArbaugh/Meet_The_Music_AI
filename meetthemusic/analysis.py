@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-from music21 import clef, converter, harmony, key, meter, note, stream, tempo
+from music21 import clef, converter, harmony, key, meter, note, pitch, stream, tempo
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 from pydantic import BaseModel
 
@@ -218,12 +218,33 @@ def chord_info(symbol: str, measure: int | None, tonality: key.Key | None) -> tu
         return info, None
 
 
-def _key_from_signature(sharps: int, notes: list, guess: key.Key) -> key.Key:
+def _first_chord(chord_symbols: list[tuple[int, list[str]]] | None) -> tuple[int, bool] | None:
+    """(root pitch class, is minor) of the first chord symbol printed on the page, if it can be read."""
+    for _, symbols in sorted(chord_symbols or []):
+        for symbol in symbols:
+            m = re.match(r"^([A-G][#b]?)(.*)$", symbol.strip())
+            if not m:
+                continue
+            quality = m.group(2)
+            minor = (quality.startswith(("m", "-", "min")) and not quality.startswith(("maj", "mM"))) or quality.startswith("dim")
+            return pitch.Pitch(m.group(1).replace("b", "-")).pitchClass, minor
+    return None
+
+
+def _key_from_signature(sharps: int, notes: list, guess: key.Key, chord_symbols: list[tuple[int, list[str]]] | None = None) -> key.Key:
     """The printed key signature allows two keys: its major and the relative minor (1 flat: F major or D minor). The statistics
-    often pick the wrong one of the pair (a melody that leans on D in an F major tune), so the note the piece ends on decides:
-    it rests on the minor tonic -> minor, on the major tonic -> major. Any other ending keeps the statistical guess."""
+    often pick the wrong one of the pair (a melody that leans on D in an F major tune), so the page itself decides, in this order:
+    the first chord symbol (F major 7 -> F major; D minor 7 -> D minor), then the note the piece ends on (it rests on the minor
+    tonic -> minor, on the major tonic -> major). When neither points at one of the two, the statistical guess stays."""
     major = key.Key(key.KeySignature(sharps).asKey("major").tonic)
     minor = key.Key(key.KeySignature(sharps).asKey("minor").tonic, "minor")
+    first = _first_chord(chord_symbols)
+    if first is not None:
+        root, is_minor = first
+        if root == minor.tonic.pitchClass and is_minor:
+            return minor
+        if root == major.tonic.pitchClass and not is_minor:
+            return major
     if not notes:
         return guess
     last = max(notes, key=lambda n: n.offset + n.duration.quarterLength)  # the notes come from the flattened score
@@ -280,11 +301,11 @@ def analyze(
             result.estimated_key = f"{tonality.tonic.name} {tonality.mode}"
             result.key_confidence = round(float(tonality.correlationCoefficient), 2)
             if sigs and len({s.sharps for s in sigs}) == 1:
-                fixed = _key_from_signature(sigs[0].sharps, notes, tonality)
+                fixed = _key_from_signature(sigs[0].sharps, notes, tonality, chord_symbols)
                 if fixed is not tonality:
                     tonality = fixed
                     result.estimated_key = f"{fixed.tonic.name} {fixed.mode}"
-                    result.key_confidence = None  # chosen by the printed signature and the last note, not by a score
+                    result.key_confidence = None  # chosen by the printed signature and the page's first chord or last note, not by a score
         except Exception:  # noqa: BLE001
             result.warnings.append("The key could not be estimated.")
 

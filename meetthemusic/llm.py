@@ -24,7 +24,7 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, PLAY_TOOL, VISION_PROMPT, guard_input
+from .prompts import CORRECT_PROMPT, CHAT_SYSTEM, GUARD_SYSTEM, PLAY_TOOL, VISION_PROMPT, guard_input
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOOL_ROUNDS = 4
@@ -42,7 +42,7 @@ class VisionChords(BaseModel):
 class VisionReading(BaseModel):
     is_sheet_music: bool
     upside_down: bool
-    handwritten: bool = False  # drawn by hand, not printed
+    hard_style: bool = False  # a style the note reader struggles with (hand-drawn, hand-lettered, ornate)
     titles: list[str]
     chord_symbols: list[VisionChords]
     photo_issues: list[str]
@@ -179,6 +179,28 @@ class LLM:
         if message.parsed_output is None:
             raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude's reading of the photo was incomplete.")
         return message.parsed_output
+
+    async def correct_notes(self, jpeg: bytes, transcription: str) -> str:
+        """The note reader's bars, corrected against the photo (text in the same format). `rewrite.apply` decides whether to trust it."""
+        self.budget.check()
+        model = self.s.vision_model
+        started = time.perf_counter()
+        try:
+            message = await self.client.messages.create(
+                model=self.model_id(model),
+                max_tokens=12000,
+                output_config={"effort": "low"},  # copy-and-correct: at medium effort it spent all 20,000 tokens thinking and returned nothing
+                messages=[{"role": "user", "content": [
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg",
+                                                 "data": base64.standard_b64encode(jpeg).decode("ascii")}},
+                    {"type": "text", "text": CORRECT_PROMPT + transcription},
+                ]}],
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise map_llm_error(exc) from exc
+        self._log_usage("correct_notes", model, message, started)
+        self._check_refusal(message)
+        return "".join(b.text for b in message.content if getattr(b, "type", "") == "text")
 
     async def guard(self, text: str, history: list | None = None) -> TopicVerdict:
         """On-topic check. Fails closed: if the classifier itself errors, the chat stops with that error and nothing reaches the chat model."""
