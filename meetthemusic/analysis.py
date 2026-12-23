@@ -199,19 +199,32 @@ def reading_quality(score: stream.Score, every_part: bool = False) -> Quality:
 _DUR = {"whole": "w", "half": "h", "quarter": "q", "eighth": "8th", "16th": "16th", "32nd": "32nd"}
 
 
+def _flat(name: str) -> str:
+    """music21 writes a flat as "-" (E-flat is "E-"), which a musician reads as minor. Everything shown or sent to the chat uses "b"."""
+    return name.replace("-", "b")
+
+
+def _pitch_text(p: pitch.Pitch) -> str:
+    return f"{_flat(p.name)}{p.octave if p.octave is not None else ''}"
+
+
+def _key_text(k: key.Key) -> str:
+    return f"{_flat(k.tonic.name)} {k.mode}"
+
+
 def _note_text(n: note.GeneralNote) -> str:
     d = _DUR.get(n.duration.type, n.duration.type) + "." * n.duration.dots
     if n.isRest:
         return f"rest {d}"
     if n.isChord:
-        return "[" + " ".join(p.nameWithOctave for p in n.pitches) + f"] {d}"
-    return f"{n.pitch.nameWithOctave} {d}"
+        return "[" + " ".join(_pitch_text(p) for p in n.pitches) + f"] {d}"
+    return f"{_pitch_text(n.pitch)} {d}"
 
 
 def _key_sig_text(sharps: int) -> str:
     ks = key.KeySignature(sharps)
     count = "no sharps or flats" if sharps == 0 else f"{abs(sharps)} {'sharp' if sharps > 0 else 'flat'}{'s' if abs(sharps) > 1 else ''}"
-    return f"{count} ({ks.asKey('major').name} / {ks.asKey('minor').name})"
+    return f"{count} ({_key_text(ks.asKey('major'))} / {_key_text(ks.asKey('minor'))})"
 
 
 def normalize_chord_symbol(symbol: str) -> str:
@@ -267,7 +280,7 @@ def chord_info(symbol: str, measure: int | None, tonality: key.Key | None) -> tu
     try:
         figure = normalize_chord_symbol(symbol)
         cs = harmony.ChordSymbol(figure)
-        pitches = [p.name.replace("-", "b") for p in cs.pitches]
+        pitches = [_flat(p.name) for p in cs.pitches]
         if not pitches:
             return info, None
         info.pitches = pitches
@@ -276,6 +289,16 @@ def chord_info(symbol: str, measure: int | None, tonality: key.Key | None) -> tu
         return info, cs
     except Exception:  # noqa: BLE001 - an unreadable symbol is kept as text only
         return info, None
+
+
+def chord_offsets(count: int, bar: stream.Measure) -> list[float]:
+    """Where each of a bar's chords starts, in quarter notes. Three chords in a 4/4 bar last 2, 1 and 1 beats; otherwise the chords
+    share the bar evenly."""
+    length = float(bar.duration.quarterLength)
+    ts = bar.timeSignature or bar.getContextByClass(meter.TimeSignature)
+    if count == 3 and ts is not None and ts.ratioString == "4/4" and length >= 4:
+        return [0.0, 2.0, 3.0]
+    return [i * length / count for i in range(count)]
 
 
 def _first_chord(chord_symbols: list[tuple[int, list[str]]] | None) -> tuple[int, bool] | None:
@@ -368,7 +391,7 @@ def analyze(
         notes=len(notes),
         rests=len(flat.getElementsByClass(note.Rest)),
         pitch_range=(
-            f"{min(pitches).nameWithOctave}–{max(pitches).nameWithOctave}" if pitches else None
+            f"{_pitch_text(min(pitches))}–{_pitch_text(max(pitches))}" if pitches else None
         ),
         quality=q.label,
         wrong_length_measures=q.wrong,
@@ -388,13 +411,13 @@ def analyze(
     if notes:
         try:
             tonality = score.analyze("key")
-            result.estimated_key = f"{tonality.tonic.name} {tonality.mode}"
+            result.estimated_key = _key_text(tonality)
             result.key_confidence = round(float(tonality.correlationCoefficient), 2)
             if printed is not None:
                 fixed = _key_from_signature(printed, notes, tonality, chord_symbols)
                 if fixed is not tonality:
                     tonality = fixed
-                    result.estimated_key = f"{fixed.tonic.name} {fixed.mode}"
+                    result.estimated_key = _key_text(fixed)
                     result.key_confidence = None  # chosen by the printed signature and the page's first chord or last note, not by a score
         except Exception:  # noqa: BLE001
             warn(result.warnings, "Key couldn't be estimated")
@@ -407,12 +430,12 @@ def analyze(
         aligned = 0 < max_measure <= len(measures) + 1
         for number, symbols in chord_symbols:
             m = by_number.get(number) if aligned else None
+            offsets = chord_offsets(len(symbols), m) if m is not None else []
             for i, symbol in enumerate(symbols):
                 info, cs = chord_info(symbol, number, tonality)
                 result.chords.append(info)
                 if m is not None and cs is not None:
-                    offset = i * m.duration.quarterLength / max(len(symbols), 1)
-                    m.insert(offset, cs)
+                    m.insert(offsets[i], cs)
         result.chords_aligned = aligned
         if not aligned:
             warn(result.warnings, "Chord symbols not lined up with the bars", "they are listed in order instead")

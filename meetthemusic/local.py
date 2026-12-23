@@ -155,7 +155,7 @@ class OllamaLLM:
                 raise map_ollama_error(exc, self.s, model) from exc
             self._log_usage("chat", model, final, started)
             if final.get("done_reason") == "length":
-                yield ("text", "\n\n*(Cut off here to keep replies short. Ask me to go on if you want the rest.)*")
+                yield ("cut_off",)
                 return
             if not calls:
                 return

@@ -29,7 +29,7 @@ from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, ORIENTATION_PROMPT, PLAY_TOOL, V
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOOL_ROUNDS = 4
 # ("text", str) or ("play", first_measure, last_measure)
-ChatEvent = Union[tuple[str, str], tuple[str, int, int]]
+ChatEvent = Union[tuple[str, str], tuple[str, int, int], tuple[str]]
 # Models that accept the server-side `fallbacks` parameter.
 _SERVER_FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"}
 
@@ -239,7 +239,8 @@ class LLM:
         return message.parsed_output
 
     async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "") -> AsyncIterator[ChatEvent]:
-        """Stream a reply. Yields ("text", str) and ("play", first, last) events.
+        """Stream a reply. Yields ("text", str) and ("play", first, last) events, and ("cut_off",) if the model hit its
+        own token cap. The length of the reply is kept by reply_limit.ReplyLimiter, not here.
 
         A manual tool loop: when Claude calls play_measures, the range is checked against the
         piece, a play event goes to the browser, and Claude gets a tool_result and continues.
@@ -280,7 +281,7 @@ class LLM:
             self._log_usage("chat", model, final, started)
             self._check_refusal(final)
             if final.stop_reason == "max_tokens":
-                yield ("text", "\n\n*(Cut off here to keep replies short. Ask me to go on if you want the rest.)*")
+                yield ("cut_off",)
                 return
             if final.stop_reason != "tool_use":
                 return

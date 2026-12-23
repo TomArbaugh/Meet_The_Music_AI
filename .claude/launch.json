@@ -8,6 +8,21 @@
       "port": 8001,
       "env": { "MT_LLM_PROVIDER": "anthropic" },
       "autoPort": false
+    },
+    {
+      "name": "soggy-notes-backend",
+      "runtimeExecutable": "/opt/homebrew/opt/openjdk@21/bin/java",
+      "runtimeArgs": ["-cp", "/Users/thomasarbaugh/Desktop/Apps/soggy_notes_JAVA/out", "ScaleServer"],
+      "port": 8080,
+      "autoPort": false
+    },
+    {
+      "name": "soggy-notes-frontend",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["--prefix", "/Users/thomasarbaugh/Desktop/Apps/soggy_notes_JAVA/frontend", "run", "dev", "--", "--port", "5175", "--strictPort", "--host", "127.0.0.1"],
+      "port": 5175,
+      "env": { "VITE_ALLOWED_PARENT_ORIGINS": "http://127.0.0.1:8001,http://localhost:8001" },
+      "autoPort": false
     }
   ]
 }

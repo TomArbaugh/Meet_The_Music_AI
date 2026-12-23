@@ -241,6 +241,12 @@ def format_library(passages: list[Passage]) -> str:
     return f"<library source=\"{ATTRIBUTION}\">\n{body}\n</library>"
 
 
+def nothing_found(looked_for: str) -> str:
+    """Said to the chat model when it has no passage, so it doesn't fill the gap from memory."""
+    why = f'A search of Open Music Theory for "{looked_for}" found nothing.' if looked_for else "Open Music Theory was not searched for this message."
+    return f"<library>{why} So explain no theory in this reply: answer from the analysis, or say the textbook search didn't turn up an answer.</library>"
+
+
 def sources_of(passages: list[Passage]) -> list[dict[str, str]]:
     """One entry per page, for the 'from Open Music Theory' line under a reply."""
     seen: dict[str, dict[str, str]] = {}

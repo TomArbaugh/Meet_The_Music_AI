@@ -10,7 +10,7 @@
   <link rel="stylesheet" href="style.css?v=20">
   <script src="/vendor/opensheetmusicdisplay-3.0.0.min.js" defer></script>
   <script src="playback.js?v=10" defer></script>
-  <script src="app.js?v=36" defer></script>
+  <script src="app.js?v=38" defer></script>
 </head>
 <body>
   <div class="liquid" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
@@ -104,7 +104,7 @@
       <div class="np-options">
       <label class="field">bars <input id="from" type="number" min="1" value="1"> – <input id="to" type="number" min="1" value="1"></label>
       <label class="field">tempo <input id="tempo" type="range" min="40" max="220" value="96"> <output id="tempo-out">96</output></label>
-      <label class="field check"><input id="with-chords" type="checkbox" checked> chords</label>
+      <label class="field check"><input id="with-chords" type="checkbox" checked> <span id="with-chords-label">chords</span></label>
       <label class="field check" title="Play pairs of eighth notes long-short instead of even"><input id="swing" type="checkbox"> swing</label>
       <label class="field" id="swing-amount-field" hidden>feel <input id="swing-amount" type="range" min="55" max="75" value="67" aria-label="Swing amount"></label>
       </div>

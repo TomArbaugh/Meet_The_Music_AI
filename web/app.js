@@ -146,8 +146,8 @@ $("delete-session").addEventListener("click", async () => {
 let soggy = null; // { origin, config } of the request on screen
 const soggyOpener = () => $("soggy-modal");
 
-// Replies name notes by letter only: "C4, E4" becomes "C, E".
-const dropOctaves = (text) => text.replace(/\b([A-G][#b♯♭]?)[0-9]\b/g, "$1");
+// Replies name notes by letter only: "C4, E4" becomes "C, E". A 6, 7 or 9 stays, because Eb7 and Ab6 are chords.
+const dropOctaves = (text) => text.replace(/\b([A-G][#b♯♭]?)[1-5]\b/g, "$1");
 
 function openSoggy(event) {
   let origin;
@@ -561,7 +561,11 @@ async function openSession(session) {
   await renderScore(session.musicxml);
 }
 
+// Songs saved before flats were written "b" have them as "E- major"; show those the way a musician writes them.
+const flats = (s) => s && s.replace(/\b([A-G])(-+)(?=\s|\d)/g, (_, step, signs) => step + "b".repeat(signs.length));
+
 function renderFacts(a) {
+  a = { ...a, key_signature: flats(a.key_signature), estimated_key: flats(a.estimated_key), pitch_range: flats(a.pitch_range) };
   const rows = [
     ["Title", a.titles.length ? a.titles.join(", ") : "—"],
     ["Key signature", a.key_signature || "—"],
@@ -666,6 +670,10 @@ function setupNowPlaying(session) {
   const b = measureBounds();
   const hasAudio = !!b;
   for (const id of ["play-all", "from", "to", "track"]) $(id).disabled = !hasAudio;
+  // With no chord symbols read there is nothing for the chords box to play, so it says so instead of doing nothing.
+  const hasChords = hasAudio && session.playback.events.some((e) => e[3] === 1);
+  $("with-chords").disabled = !hasChords;
+  $("with-chords-label").textContent = hasChords ? "chords" : "no chords read";
   track.value = 0; startFraction = 0;
   if (!hasAudio) {
     $("np-range").textContent = "re-analyze this photo to enable playback";

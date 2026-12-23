@@ -31,25 +31,26 @@ from starlette.concurrency import run_in_threadpool
 
 from .analysis import Analysis, Playback, analyze
 from .config import Settings, get_settings
-from .soggynotes import asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_in_message, summarize_bar_modes
+from .soggynotes import asked_separate, asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_named, same_notes, summarize_bar_modes, asks_for_every_mode, MODE_NAMES
 from .errors import AppError, ErrorCode
 from .converse import ConverseLLM
 from .local import OllamaLLM
 from .bars import bars_block, cited_bars
 from .budget import shared_budget, visitor_var
 from .readings import clean_reading
-from .library import Library, format_library, sources_of, tokenize
+from .library import Library, format_library, nothing_found, sources_of, tokenize
 from .llm import LLM, ChatTurn, VisionReading
 from .logging_setup import configure_logging, log_event, request_id_var, timed
 from .omr import OmrResult, read_music
 from .orientation import axis_candidates, rotate
 from . import stock
-from .layout import apply_layout, fitting_time, from_reading as layout_from_reading
+from .layout import Layout, apply_layout, fitting_time, from_reading as layout_from_reading
 from .barfix import pad_short_bars
 from .prepare import printed_text
 from .notices import warn
 from .systems import count_bars, read_by_systems, read_solo_and_piano, read_solo_line, replace_solo_part
 from .prompts import OFF_TOPIC_REPLY
+from .reply_limit import ReplyLimiter, without_notes
 from .signing import sign, verify
 from .validation import check_declared_type, to_jpeg_bytes, validate_and_normalize
 
@@ -313,13 +314,17 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
         else:
             # A solo line with a different number of bars would drift away from the piano, so the first reading stays.
             warn(warnings, "Solo line couldn't be read separately", f"separate reading had {solo[1] if solo else 'nothing'}, the page has {expected} bars")
-    if reading is not None:
-        # Claude and the note reader can read different time signatures: the one more of the bars add up to is used.
-        said = layout_from_reading(reading).time
-        fits = await run_in_threadpool(fitting_time, musicxml, said)
-        if fits != said:
-            log_event("time_signature", page_reading=reading.time_signature, used=f"{fits[0]}/{fits[1]}")
+    # The time signature is the one the bars add up to, whichever reader (if either) named it. This runs without Claude too.
+    said = layout_from_reading(reading).time if reading is not None else None
+    fits = await run_in_threadpool(fitting_time, musicxml, said)
+    log_event("time_signature", page_reading=reading.time_signature if reading else None, used=f"{fits[0]}/{fits[1]}" if fits else "as the note reader has it")
+    if fits is not None and fits != said:
+        if said is not None:
+            warn(warnings, "Time signature set from the bars", f"the page was read as {said[0]}/{said[1]}, the bars add up to {fits[0]}/{fits[1]}")
+        if reading is not None:
             reading.time_signature = f"{fits[0]}/{fits[1]}"
+        else:
+            musicxml, _ = await run_in_threadpool(apply_layout, musicxml, Layout(time=fits))
     if reading is not None and reading.measures:
         musicxml = await _check_bar_count(musicxml, reading, page_image, warnings, seen)
     layout = layout_from_reading(reading) if reading is not None else None
@@ -495,7 +500,7 @@ async def chat(req: ChatRequest):
         )
     llm = get_llm()
 
-    history = [ChatTurn(role=t.role, content=t.content) for t in req.history]
+    history = [ChatTurn(role=t.role, content=without_notes(t.content) if t.role == "assistant" else t.content) for t in req.history]
     verdict = None
     if settings.guard_enabled:
         with timed("guard") as log:
@@ -522,20 +527,23 @@ async def chat(req: ChatRequest):
         verdict.soggy_pattern, verdict.soggy_from_piece = "arpeggio", True
     if verdict is not None and verdict.soggy_pattern:
         key, modes, together, message = verdict.soggy_key, verdict.soggy_modes, verdict.soggy_together and asked_together(req.message), req.message
-        if verdict.soggy_pattern != "interval" and (verdict.soggy_from_piece or asked_bars):
+        if verdict.soggy_pattern != "interval":
+            together = not asked_separate(req.message)  # modes sound all together
+        if verdict.soggy_pattern != "interval" and (asked_bars or (verdict.soggy_from_piece and not asks_for_every_mode(req.message))):
             # "What modes are in bars 1-3": work them out from the notes, and sound them together.
-            said = next((k for k in (key_in_message(x) for x in [req.message] + [h.content for h in reversed(req.history) if h.role == "user"]) if k), None)
+            said = next((k for k in (key_named(x) for x in [req.message] + [h.content for h in reversed(req.history) if h.role == "user"]) if k), None)
             guess = home_major_of(req.analysis.estimated_key)
-            home = said or (guess[0] if guess else "C")
+            home = said[0] if said else (guess[0] if guess else "C")
+            basis = (same_notes(said[1]) if said[1] else "") if said else (guess[1] if guess else "")
             pairs = bar_modes(req.analysis.measure_text, asked_bars, home)
             if pairs:
                 found = list(dict.fromkeys(mode for _, mode in pairs))
-                key, modes, together, message = home, [str(n) for n in found], True, ""
+                key, modes, together, message = home, [str(n) for n in found], together, ""
                 worked_out = describe_bar_modes(pairs, home)
-                direct_reply = summarize_bar_modes(pairs, home, not asked_bars, bool(said), guess[1] if guess else "")
+                direct_reply = summarize_bar_modes(pairs, home, not asked_bars, bool(said), basis, together)
         soggy = soggy_request(verdict.soggy_pattern, key, verdict.soggy_intervals, modes, together, settings.soggy_notes_url, message)
         log_event("soggy_notes", pattern=verdict.soggy_pattern, opened=bool(soggy), label=(soggy or {}).get("label"))
-    soggy_note = f"<app_note>The app is opening the Soggy Notes pop-up now, playing exactly: {soggy['label']}. Talk about those modes and no others, by those names, in that key.{' The app worked this out from the notes, so state it as fact and explain it plainly: ' + worked_out if worked_out else ''} When you name notes, use letter names only (C, E, G or B♭), never octave numbers like C4.</app_note>" if soggy else ""
+    soggy_note = f"<app_note>The app is opening the Soggy Notes pop-up now, playing exactly: {soggy['label']}. The person hears it now, so never say you can't play it. Talk about {'those intervals from that note' if soggy['config']['pattern'] == 'interval' else 'those modes and no others, by those names, in that key'}.{' (Its keyboard shows sharps only, so it labels some flats as sharps; keep the spelling given here.)' if re.search(r'\b[A-G]b\b', soggy['label']) else ''}{' The app worked this out from the notes, so state it as fact and explain it plainly: ' + worked_out if worked_out else ''}{' The modes are counted in ' + soggy['basis'] + '; say so.' if soggy['basis'] else ''} When you name notes, use letter names only (C, E, G or B♭), never octave numbers like C4.</app_note>" if soggy else ""
 
     # Which bars did the user name? They are counted against the piece, and the phrase is dropped from the search.
     cited, plain = cited_bars(req.message)
@@ -545,7 +553,11 @@ async def chat(req: ChatRequest):
 
     # Theory passages. The model words the search (a clean phrase in textbook terms, or "no lookup");
     # if it gave nothing (guard off or unavailable), search the question itself.
-    if verdict is not None and not verdict.lookup:
+    if soggy and not (verdict.lookup and verdict.search_query.strip()):
+        # Something is being played: look up what it is, so it is explained from the book.
+        names = [MODE_NAMES[n - 1] for n in soggy["config"].get("modes", [])]
+        query = f"{names[0]} mode" if len(names) == 1 else "diatonic modes" if names else "interval size and quality"
+    elif verdict is not None and not verdict.lookup:
         query = ""
     elif verdict is not None and verdict.search_query.strip():
         query = verdict.search_query.strip()[:200]
@@ -566,6 +578,7 @@ async def chat(req: ChatRequest):
         chars = 0
         said: list[str] = []
         plays: list[list[int]] = []
+        limit, cut_off = ReplyLimiter(settings.max_reply_tokens, settings.max_sentence_tokens), False
         try:
             if soggy:
                 yield _sse({"type": "soggy", "url": soggy["url"], "origin": soggy["origin"], "config": soggy["config"], "label": soggy["label"]})
@@ -577,16 +590,24 @@ async def chat(req: ChatRequest):
                 yield _sse({"type": "done"})
                 log_event("chat_complete", reply_chars=len(direct_reply), direct=True)
                 return
-            async for event in llm.chat(req.analysis, history, req.message, "\n\n".join(b for b in (soggy_note, bars, format_library(passages)) if b)):  # bars + theory passages
-                if event[0] == "play":
+            async for event in llm.chat(req.analysis, history, req.message, "\n\n".join(b for b in (soggy_note, bars, format_library(passages) or nothing_found(query)) if b)):  # bars + theory passages
+                if event[0] == "cut_off":
+                    cut_off = True
+                elif event[0] == "play":
+                    if limit.full:
+                        continue
                     plays.append([event[1], event[2]])
                     yield _sse({"type": "play", "first": event[1], "last": event[2]})
-                else:
-                    chars += len(event[1])
-                    said.append(event[1])
-                    yield _sse({"type": "text", "text": event[1]})
+                elif text := limit.feed(event[1]):  # past the limit the rest is read but not shown, so its cost is still counted
+                    chars += len(text)
+                    said.append(text)
+                    yield _sse({"type": "text", "text": text})
+            if text := limit.finish(cut_off):
+                chars += len(text)
+                said.append(text)
+                yield _sse({"type": "text", "text": text})
             yield _sse({"type": "done"})
-            log_event("chat_complete", reply_chars=chars)
+            log_event("chat_complete", reply_chars=chars, limit_reached=limit.full, model_cut_off=cut_off)
         except AppError as err:
             log_event("chat_error", logging.WARNING, code=err.code.value, reply_chars=chars)
             yield _sse({"type": "error", **err.to_dict(request_id, PRODUCTION)["error"]})

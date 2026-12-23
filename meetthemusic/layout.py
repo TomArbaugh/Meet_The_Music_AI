@@ -6,7 +6,7 @@ The note reader (homr) reads the notes. Where the two disagree about the layout,
 - clef: every note was decoded under the clef homr guessed, so its position on the staff is right and its name is not. Each note is
   moved by the difference between the two clefs, then the clef is replaced.
 - key signature: replaced. The notes are not touched.
-- time signature: replaced. Note lengths are not touched.
+- time signature: the one the bars add up to (fitting_time), Claude's when it fits as well as any. Note lengths are not touched.
 """
 from __future__ import annotations
 
@@ -51,18 +51,40 @@ def from_reading(reading) -> Layout:
     return Layout(clef_name, sharps, parse_time(reading.time_signature))
 
 
+# The usual time signature for a bar of this many quarter notes, when neither reader named one that fits.
+_USUAL_TIME = {2: (2, 4), 3: (3, 4), 4: (4, 4), 5: (5, 4)}
+
+
 def fitting_time(xml: str, said: tuple[int, int] | None) -> tuple[int, int] | None:
-    """Claude's time signature, or the note reader's if more of the bars add up to that one. None (none printed) stays None."""
-    if said is None:
-        return None
-    score = converter.parse(xml)
-    lengths = [float(m.highestTime) for m in score.recurse().getElementsByClass(stream.Measure)]
-    read = [(t.numerator, t.denominator) for t in score.recurse().getElementsByClass(meter.TimeSignature)]
+    """The time signature to use. What the bars add up to comes first: the signature the most bars fill, whether Claude read it from
+    the page (`said`), the note reader read it, or most of the bars simply have that length.
+
+    Adding up can't tell 4/4 from 2/2 (both hold four quarter notes), so there the page decides. The note reader often takes a
+    printed 4/4 for 2/2, so its 2/2 only counts when Claude read it too; otherwise the music is taken as 4/4.
+
+    None means "leave the note reader's signatures": Claude read none and they already fit at least as well (the music may change meter)."""
+    measures = list(converter.parse(xml).recurse().getElementsByClass(stream.Measure))
+    bars = [(m, float(m.highestTime)) for m in measures if m.highestTime > 0]
+    read = [(t.numerator, t.denominator) for m in measures for t in m.getElementsByClass(meter.TimeSignature)]
+
+    def length(t: tuple[int, int]) -> float:
+        return t[0] * 4 / t[1]
 
     def fits(t: tuple[int, int]) -> int:
-        return sum(abs(n - t[0] * 4 / t[1]) < 0.01 for n in lengths)
+        return sum(abs(n - length(t)) < 0.01 for _, n in bars)
 
-    return max([said, *read], key=fits)  # the first of equals: Claude's
+    choices = ([said] if said else []) + [(4, 4) if t == (2, 2) else t for t in read]
+    usual = [t for beats, t in _USUAL_TIME.items() if fits(t) * 2 > len(bars)]  # only when more than half the bars agree
+    choices += usual
+    if not choices:
+        return None
+    best = max(choices, key=fits)  # the first of equals: Claude's, then the note reader's
+    if said is None and len({length(t) for t in read}) > 1:
+        as_read = sum(abs(n - m.getContextByClass(meter.TimeSignature).barDuration.quarterLength) < 0.01
+                      for m, n in bars if m.getContextByClass(meter.TimeSignature) is not None)
+        if as_read >= fits(best):
+            return None
+    return best
 
 
 def _clef_name(c: clef.Clef) -> str:

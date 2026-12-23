@@ -920,7 +920,70 @@ def test_the_time_signature_more_bars_add_up_to_is_used():
     assert fitting_time(four, (2, 4)) == (4, 4)
     assert fitting_time(four, (4, 4)) == (4, 4)
     assert fitting_time(four, (2, 2)) == (2, 2)  # the same length: Claude's stays
-    assert fitting_time(four, None) is None
+    assert fitting_time(four, None) == (4, 4)
+
+
+def _bars_of(beats, signatures):
+    """Bars holding this many quarter notes each, with the time signatures printed at the given bar numbers (right or wrong)."""
+    from music21 import meter, note, stream
+    from music21.musicxml.m21ToXml import GeneralObjectExporter
+    part = stream.Part()
+    for number, count in enumerate(beats, start=1):
+        m = stream.Measure(number=number)
+        if number in signatures:
+            m.insert(0, meter.TimeSignature(signatures[number]))
+        for _ in range(count):
+            m.append(note.Note("C4"))
+        part.append(m)
+    return GeneralObjectExporter(stream.Score([part])).parse().decode()
+
+
+def test_the_bars_decide_the_time_signature_over_both_readers():
+    from meetthemusic.layout import fitting_time
+    three = _bars_of((3, 3, 3), {1: "2/4"})
+    assert fitting_time(three, (2, 4)) == (3, 4)  # neither reader said 3/4, every bar adds up to it
+    assert fitting_time(three, (6, 8)) == (6, 8)  # the same length as 3/4: what the page says stays
+
+
+def test_a_two_two_only_the_note_reader_saw_is_four_four():
+    from meetthemusic.layout import fitting_time
+    cut = _page("c4 d e f | g a b c' | c4 d e f").replace("<beats>4</beats>", "<beats>2</beats>").replace("<beat-type>4</beat-type>", "<beat-type>2</beat-type>")
+    assert "<beat-type>2</beat-type>" in cut
+    assert fitting_time(cut, None) == (4, 4) and fitting_time(cut, (4, 4)) == (4, 4)
+    assert fitting_time(cut, (2, 2)) == (2, 2)  # Claude read cut time from the page
+
+
+def test_a_real_change_of_meter_is_left_alone_when_no_time_signature_was_read():
+    from meetthemusic.layout import fitting_time
+    assert fitting_time(_bars_of((4, 4, 4, 3, 3), {1: "4/4", 4: "3/4"}), None) is None
+
+
+@pytest.mark.parametrize("beats, time, symbols, expected", [
+    (4, "4/4", ["Ebmaj7", "Bb7", "Eb7"], [(0, 2), (2, 1), (3, 1)]),
+    (4, "4/4", ["Ebmaj7", "Bb7"], [(0, 2), (2, 2)]),
+    (4, "4/4", ["Ebmaj7", "C-7", "F-7", "Bb7"], [(0, 1), (1, 1), (2, 1), (3, 1)]),
+    (3, "3/4", ["Ebmaj7", "Bb7", "Eb7"], [(0, 1), (1, 1), (2, 1)]),
+])
+def test_three_chords_in_a_four_four_bar_last_two_one_and_one(beats, time, symbols, expected):
+    from meetthemusic.analysis import analyze
+    _, _, playback = analyze(_bars_of((beats, beats), {1: time}), [(2, symbols)])
+    assert sorted({(e[0] - beats, e[1]) for e in playback.events if e[3] == 1}) == expected
+
+
+def test_flats_are_written_b_everywhere_a_person_or_the_chat_sees_them():
+    from music21 import key, meter, note, stream
+    from music21.musicxml.m21ToXml import GeneralObjectExporter
+    from meetthemusic.analysis import analyze
+    from meetthemusic.soggynotes import home_major_of
+    m = stream.Measure(number=1)
+    m.insert(0, key.KeySignature(-3)); m.insert(0, meter.TimeSignature("4/4"))
+    for p in ("B-3", "E-4", "G4", "E-4"):
+        m.append(note.Note(p))
+    result, _, _ = analyze(GeneralObjectExporter(stream.Score([stream.Part([m])])).parse().decode(), [(1, ["Ebmaj7", "E-7"])])
+    assert result.estimated_key == "Eb major" and result.key_signature == "3 flats (Eb major / C minor)"
+    assert result.pitch_range == "Bb3–G4" and "Bb3 q, Eb4 q" in result.measure_text[0] and "-" not in result.measure_text[0]
+    assert result.chords[1].pitches == ["E", "G", "B", "D"]  # E-7 on a lead sheet is E minor 7
+    assert home_major_of(result.estimated_key)[0] == "Eb"
 
 
 def _solo_and_piano(solo_sharps, up):

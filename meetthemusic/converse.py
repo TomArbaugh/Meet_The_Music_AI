@@ -250,7 +250,7 @@ class ConverseLLM:
 
             self._log_usage("chat", model, {"stopReason": stop_reason, "usage": usage}, started)
             if stop_reason == "max_tokens":
-                yield ("text", "\n\n*(Cut off here to keep replies short. Ask me to go on if you want the rest.)*")
+                yield ("cut_off",)
                 return
             if stop_reason == "content_filtered" or stop_reason == "guardrail_intervened":
                 raise AppError(ErrorCode.MODEL_REFUSAL, f"{NAME} declined this request.")

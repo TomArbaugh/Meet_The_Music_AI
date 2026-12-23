@@ -194,7 +194,7 @@ def test_chat_without_a_theory_question_has_no_sources(monkeypatch):
     fake = FakeLLM(lookup=False)  # the model says "play bars 2-3 please" needs no lookup
     monkeypatch.setattr(main, "get_llm", lambda: fake)
     r = client.post("/api/chat", json={**signed_analysis(), "message": "play bars 2-3 please"})
-    assert not [e for e in sse_events(r) if e["type"] == "sources"] and "<library" not in fake.last_library
+    assert not [e for e in sse_events(r) if e["type"] == "sources"] and "<passage" not in fake.last_library
 
 
 def test_a_cited_bar_is_looked_up_and_handed_to_the_model(monkeypatch):
@@ -225,7 +225,7 @@ def test_when_the_model_says_no_lookup_nothing_is_searched(monkeypatch):
     fake = FakeLLM(lookup=False, search_query="modal mixture")  # query is ignored when lookup is false
     monkeypatch.setattr(main, "get_llm", lambda: fake)
     r = client.post("/api/chat", json={**signed_analysis(), "message": "What is modal mixture?"})
-    assert not [e for e in sse_events(r) if e["type"] == "sources"] and "<library" not in fake.last_library
+    assert not [e for e in sse_events(r) if e["type"] == "sources"] and "<passage" not in fake.last_library
 
 
 def test_the_guard_sees_recent_turns_for_follow_ups(monkeypatch):
@@ -235,3 +235,36 @@ def test_the_guard_sees_recent_turns_for_follow_ups(monkeypatch):
     client.post("/api/chat", json={**signed_analysis(), "history": history, "message": "why?"})
     text, seen = fake.guard_saw
     assert text == "why?" and [t.content for t in seen] == ["What is modal mixture?", "It is borrowing."]
+
+
+def test_a_long_chat_reply_ends_with_a_whole_sentence_and_its_note_is_not_sent_back(monkeypatch):
+    from meetthemusic.reply_limit import GO_ON
+
+    class Long(FakeLLM):
+        async def chat(self, analysis, history, message, library=""):
+            self.history, self.finished = history, False
+            for _ in range(400):
+                yield ("text", "The Db in bar 4 is borrowed ")
+                yield ("text", "from Eb minor. ")
+            self.finished = True
+
+    llm = Long()
+    monkeypatch.setattr(main, "get_llm", lambda: llm)
+    body = {**signed_analysis(), "message": "go on", "history": [{"role": "user", "content": "modal?"}, {"role": "assistant", "content": "Mostly no." + GO_ON}]}
+    reply = "".join(e.get("text", "") for e in sse_events(client.post("/api/chat", json=body)))
+    assert reply.endswith("from Eb minor." + GO_ON) and 8000 <= len(reply) - len(GO_ON) < 8100
+    assert llm.history[1].content == "Mostly no."
+    assert llm.finished  # read to its end, so what it cost is counted
+
+
+def test_a_chat_reply_the_model_cut_short_still_ends_with_a_whole_sentence(monkeypatch):
+    from meetthemusic.reply_limit import GO_ON
+
+    class Cut(FakeLLM):
+        async def chat(self, analysis, history, message, library=""):
+            yield ("text", "Mostly no. The clearest example is Db in bars 4 and")
+            yield ("cut_off",)
+
+    monkeypatch.setattr(main, "get_llm", lambda: Cut())
+    events = sse_events(client.post("/api/chat", json={**signed_analysis(), "message": "is that modal?"}))
+    assert "".join(e.get("text", "") for e in events) == "Mostly no." + GO_ON and events[-1]["type"] == "done"

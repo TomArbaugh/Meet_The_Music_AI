@@ -42,7 +42,11 @@ class Settings(BaseSettings):
     bedrock_fallback_model: str = "claude-opus-4-8"
     chat_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
     vision_effort: Literal["low", "medium", "high", "xhigh", "max"] = "high"
-    chat_max_tokens: int = 1000  # a reply is at most this long on every provider
+    # A chat reply runs to this many tokens (about 4 characters each), then finishes its sentence; no sentence may be longer than
+    # max_sentence_tokens. The same on every provider, and only the visible words count (meetthemusic/reply_limit.py).
+    max_reply_tokens: int = 2000
+    max_sentence_tokens: int = 1000
+    chat_max_tokens: int = 8000  # safety net per call: hidden thinking counts here too, so it must be well above the two together
     llm_timeout_s: float = 120.0
     # Monthly spending cap on the paid model, in dollars (0 = no cap). Counted from each call's tokens at the prices below
     # (Claude Haiku 5.5, per million tokens; check them against the pricing page). Cached reads are priced at the full
@@ -64,7 +68,7 @@ class Settings(BaseSettings):
     converse_chat_model: str = "us.amazon.nova-lite-v1:0"
     converse_vision_model: str = "us.amazon.nova-lite-v1:0"
     converse_guard_model: str = "us.amazon.nova-lite-v1:0"
-    converse_max_tokens: int = 1000
+    converse_max_tokens: int = 4000
     # Ollama provider (runs on this computer).
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_chat_model: str = "qwen2.5:7b"
@@ -75,7 +79,7 @@ class Settings(BaseSettings):
     embeddings: Literal["off", "local", "bedrock"] = "off"
     titan_embed_model: str = "amazon.titan-embed-text-v2:0"
     ollama_num_ctx: int = 12288  # Ollama's default (4096) would cut off the analysis
-    ollama_max_tokens: int = 1000
+    ollama_max_tokens: int = 4000
     guard_enabled: bool = True
 
     # --- Uploads ------------------------------------------------------------

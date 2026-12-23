@@ -15,7 +15,7 @@ See [PLAN.md](PLAN.md) for architecture, costs and phases, and [spike/FINDINGS.m
 
 Open http://127.0.0.1:8001. Keep the same address: saved pieces are stored per address in your browser.
 
-Without Claude, reading, analysis and playback all work, but chord symbols and chat are off.
+Without Claude (`MT_LLM_PROVIDER=none`, or `ollama` with a model that can't see images), reading, analysis and playback work, but no chord symbols, titles or page layout are read, so no chords play. http://127.0.0.1:8001/api/health shows which model the running server uses.
 
 ## Turn on Claude
 
@@ -34,11 +34,20 @@ Restart the server after you change `.env`.
 
 The playback voice is a small electric-piano synth. It plays what the app *read*, so hearing it is also a quick way to catch misread notes.
 
+## What the chat may say
+
+Facts about the piece come from the reading, and theory comes only from the library above. When the library has nothing on a question, the chat says so and doesn't answer from memory. This is a rule in the prompt (`meetthemusic/prompts.py`), backed by a note in each request saying whether anything was found; replies aren't checked by a second model.
+
+## Length of chat replies
+
+A reply runs to 2,000 tokens (`MT_MAX_REPLY_TOKENS`, about 8,000 characters or 1,500 words), then finishes its sentence. No sentence may be longer than 1,000 tokens (`MT_MAX_SENTENCE_TOKENS`). Replies are shown a whole sentence at a time, so one never stops in the middle. Only visible words count, not Claude's hidden thinking.
+
 ## Reading details
 
 - **Solo and piano pages.** Claude flags a page with a solo staff above the piano. The page is cut along lines that follow the tilt of the staves into the solo and the piano of every system, each is read on its own, and the two are stacked. Every system's solo line must have as many bars as its piano; a cut that took in a neighbouring staff is not used. If a system can't be matched, the whole page is read the usual way.
 - **Which way up.** Before the full reading, Claude takes a quick look at a small copy of the page and says whether it is upside down. If it is, the page is turned first, so the clef, key and chords are read the right way up. If the full reading disagrees, the note reader tries the page both ways up.
-- **Time signature.** If Claude and the note reader read different ones, the one more of the bars add up to is used (Claude's on a tie).
+- **Time signature.** What the bars add up to comes first: the time signature the most bars fill is used, whichever reader named it, or neither. Adding up can't tell 4/4 from 2/2 (both hold four quarter notes), so there Claude's reading of the page decides. The note reader often takes a printed 4/4 for 2/2, so without Claude such a page is taken as 4/4.
+- **How long chords last.** Three chords in a 4/4 bar last 2, 1 and 1 beats. Any other number of chords, or another meter, shares the bar evenly.
 - **A solo part in another tuning.** On a solo-and-piano page, a solo printed in another key than the piano (a bass in solo tuning, a clarinet) is played back at the pitch it sounds. The shift comes from the two key signatures, and is used only if it is also the shift that makes most of the solo's notes match the piano's. The notes stay as printed, and the chat is told.
 - **Bars start together.** In playback every bar starts at the same moment in all parts, so a bar read too long in one part does not push the rest of it late.
 - **Clefs.** The page's clef is imposed on the opening clef only; later clef changes stay as read. When lines are read one at a time and Claude says the page prints its clef on the first line only (fake-book style), a line that shows no clef carries on with the clef the line before ended in.

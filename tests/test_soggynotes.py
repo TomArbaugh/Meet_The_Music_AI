@@ -1,4 +1,7 @@
 """Soggy Notes pop-up: the server turns what was asked into an address, and checks every value."""
+import re
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
@@ -197,9 +200,9 @@ def test_a_named_tonic_and_mode_becomes_the_right_key_and_number():
 def test_the_starting_note_comes_from_the_message_or_the_estimated_key():
     assert key_in_message("what modes are in bars 1-3 in F") == "F"
     assert key_in_message("this song is in F") == "F"
-    assert key_in_message("modes in bars 1 to 3, key of Bb") == "A#"
+    assert key_in_message("modes in bars 1 to 3, key of Bb") == "Bb"
     assert key_in_message("is this in a way modal") is None
-    assert tonic_of("C major") == "C" and tonic_of("B- minor") == "A#" and tonic_of(None) is None
+    assert tonic_of("C major") == "C" and tonic_of("B- minor") == "Bb" and tonic_of(None) is None
 
 
 def _signed_with_bars():
@@ -249,7 +252,113 @@ def test_mode_questions_about_the_music_are_answered_from_the_notes_not_the_mode
 
 def test_a_minor_estimate_is_counted_in_its_relative_major():
     assert home_major_of("D minor")[0] == "F" and home_major_of("C major")[0] == "C" and home_major_of(None) is None
-    assert home_major_of("A minor")[0] == "C" and home_major_of("E- major")[0] == "D#"
+    assert home_major_of("A minor")[0] == "C" and home_major_of("E- major")[0] == "Eb"
     _, basis = home_major_of("D minor")
     text = summarize_bar_modes([(1, 6), (2, 6), (3, 5)], "F", True, False, basis)
     assert "D Aeolian (mode 6 of F major)" in text and "D major" not in text and "same notes as D minor" in text
+
+
+def test_keys_are_spelled_as_musicians_write_them():
+    from meetthemusic.soggynotes import MAJOR_KEYS, degree_name, major_key
+    assert [major_key(k) for k in ("D#", "A#", "G#", "Eb", "F#", "Gb", "C#", "Db", "Cb", "E#", "Fb")] == ["Eb", "Bb", "Ab", "Eb", "F#", "Gb", "C#", "Db", "Cb", "F", "E"]
+    for k in MAJOR_KEYS:  # one of each letter, and never sharps and flats together
+        notes = [degree_name(k, n) for n in range(1, 8)]
+        assert sorted(n[0] for n in notes) == list("ABCDEFG") and not ("#" in "".join(notes) and "b" in "".join(notes)), notes
+    assert mode_names_in("Eb", [1, 4, 5]) == ["Eb Ionian", "Ab Lydian", "Bb Mixolydian"]
+    assert mode_names_in("F#", [7]) == ["E# Locrian"] and mode_names_in("Gb", [4]) == ["Cb Lydian"]
+    assert tonic_modes("play Eb Dorian") == ("Db", [2]) and tonic_modes("play F# Lydian") == ("C#", [4])
+    assert home_major_of("E- minor")[0] == "Gb" and home_major_of("D# minor")[0] == "F#" and home_major_of("C minor")[0] == "Eb"
+
+
+def test_the_pop_up_still_gets_sharps_while_the_title_has_flats():
+    r = build_request("arpeggio", "Eb", [], ["1", "5"], True, BASE)
+    assert "key=D%23" in r["url"] and r["config"]["key"] == "D#"
+    assert r["label"] == "Eb Ionian, Bb Mixolydian arpeggios (modes 1, 5 of Eb major)"
+    i = build_request("interval", "b♭", ["perfect 5"], [], False, BASE)
+    assert i["config"]["key"] == "A#" and i["label"] == "perfect 5 in Bb"
+    assert build_request("arpeggio", "C", [], ["Dorian"], False, BASE, "what does Eb Dorian sound like")["label"].startswith("Eb Dorian")
+
+
+def test_a_flat_key_is_counted_and_named_in_flats():
+    pairs = bar_modes(["m1: Eb4 w", "m2: Bb4 w", "m3: D4 w"], [1, 2, 3], "Eb")
+    assert pairs == [(1, 1), (2, 5), (3, 7)]
+    text = summarize_bar_modes(pairs, "Eb", True, False, home_major_of("Eb major")[1])
+    assert "Eb Ionian (mode 1 of Eb major)" in text and "Bb Mixolydian" in text and "#" not in text
+
+
+def test_a_minor_key_the_person_types_is_counted_in_its_relative_major():
+    from meetthemusic.soggynotes import key_named
+    for said in ("what modes are in bars 1-3 in D minor", "this song is in Dm", "bars 1 to 3, key of D min", "in d minor", "modes of D minor", "mode 2 of D minor", "what are the D minor modes"):
+        assert key_named(said) == ("F", "D"), said
+    assert key_named("in E flat minor") == ("Gb", "Eb") and key_named("in F# minor") == ("A", "F#") and key_named("in A minor") == ("C", "A")
+    assert key_named("in D") == ("D", None) == key_named("in D major") and key_named("in E flat") == ("Eb", None)
+    for no in ("is this in a minor key", "is it in a minor way", "what is Dm7", "why does the D minor chord work"):
+        assert key_named(no) is None, no
+
+
+def test_the_modes_of_a_minor_key_are_its_relative_majors():
+    r = build_request("arpeggio", "D", [], [], False, BASE, "play the modes of D minor")
+    assert r["config"]["key"] == "F" and r["config"]["modes"] == [1, 2, 3, 4, 5, 6, 7]
+    assert "G Dorian" in r["label"] and "Bb Lydian" in r["label"] and "D Aeolian" in r["label"] and r["basis"] == "F major, which has the same notes as D minor"
+    assert build_request("arpeggio", "D", [], ["2"], False, BASE, "play mode 2 of D minor")["label"].startswith("G Dorian")
+    assert build_request("arpeggio", "D", [], ["Aeolian"], False, BASE, "play a D natural minor scale")["label"].startswith("D Aeolian")
+    assert build_request("arpeggio", "D", [], [], False, BASE, "play the modes of D major")["config"]["key"] == "D"
+    assert build_request("arpeggio", "D", [], ["Dorian"], False, BASE, "play D Dorian")["config"]["key"] == "C"  # still the one that starts on D
+    i = build_request("interval", "D", ["minor 3"], [], False, BASE, "play D minor 3rd")
+    assert i["config"]["key"] == "D" and i["label"] == "minor 3 in D"
+
+
+def test_a_typed_minor_key_in_the_chat(monkeypatch):
+    monkeypatch.setattr(main, "_llm", FakeLLM(lookup=False))
+    body = _signed_with_bars()
+    events = sse_events(TestClient(main.app).post("/api/chat", json={**body, "message": "what modes are in bars 1-4 in D minor"}))
+    text = "".join(e.get("text", "") for e in events if e["type"] == "text")
+    assert "key=F" in events[0]["url"] and "Bars 1-3 rest on D (mode 6 of F major, D Aeolian)" in text
+    assert "I counted in F major, which has the same notes as D minor." in text
+
+
+def test_the_page_keeps_chord_numbers_when_it_drops_octaves():
+    js = (Path(main.__file__).parent.parent / "web" / "app.js").read_text()
+    pattern = re.search(r"const dropOctaves = .*?replace\(/(.+?)/g", js).group(1)
+    assert re.sub(pattern, r"\1", "C4, Bb3 and F#5 over Eb7, B7, Ab6, C9, Bb7#5") == "C, Bb and F# over Eb7, B7, Ab6, C9, Bb7#5"
+
+
+def _asked_to_play(monkeypatch, message, **soggy):
+    fake = FakeLLM()
+
+    async def guard(text, history=None):
+        return TopicVerdict(on_topic=True, reason="t", lookup=False, soggy_key="D", **soggy)
+
+    fake.guard = guard
+    monkeypatch.setattr(main, "_llm", fake)
+    events = sse_events(TestClient(main.app).post("/api/chat", json={**_signed_with_bars(), "message": message}))
+    return events, getattr(fake, "last_library", "")
+
+
+def test_modes_sound_together_and_intervals_separately_unless_asked(monkeypatch):
+    dorian = dict(soggy_pattern="arpeggio", soggy_modes=["Dorian"])
+    third = dict(soggy_pattern="interval", soggy_intervals=["major 3"])
+    for message, soggy, playback in (("what does D Dorian sound like", dorian, "all-together"), ("play the modes of D minor", dorian, "all-together"),
+                                     ("play D Dorian one note at a time", dorian, "sequence"), ("play a major third from D", third, "sequence"),
+                                     ("what modes are in bars 1-3 in F, separately", dorian, "sequence")):
+        events, _ = _asked_to_play(monkeypatch, message, **soggy)
+        assert events[0]["config"]["playback"] == playback, message
+    assert "one note at a time" in "".join(e.get("text", "") for e in events)
+
+
+def test_what_is_played_is_explained_from_the_textbook(monkeypatch):
+    events, given = _asked_to_play(monkeypatch, "what does D Dorian sound like", soggy_pattern="arpeggio", soggy_modes=["Dorian"])
+    assert "<passage" in given and any(e["type"] == "sources" for e in events)
+
+
+def test_the_chat_is_told_when_the_textbook_has_nothing(monkeypatch):
+    fake = FakeLLM(lookup=True, search_query="zyzzyva flugelhorn valves")
+    monkeypatch.setattr(main, "_llm", fake)
+    TestClient(main.app).post("/api/chat", json={**signed_analysis(), "message": "why?"})
+    assert 'for "zyzzyva flugelhorn valves" found nothing' in fake.last_library and "explain no theory" in fake.last_library
+
+
+def test_the_prompt_never_allows_answers_from_memory():
+    from meetthemusic.prompts import CHAT_SYSTEM
+    assert "Never add theory, history or facts from your own memory" in CHAT_SYSTEM
+    assert "answer from general knowledge" not in CHAT_SYSTEM and "your own knowledge" not in CHAT_SYSTEM
