@@ -38,13 +38,17 @@ def asked_together(message: str) -> bool:
     return bool(_TOGETHER.search(message))
 
 
+def asks_why(message: str) -> bool:
+    return bool(re.search(r"\b(?:why|how come|how (?:do|did|can|does)|explain|what makes)\b", message, re.I))
+
+
 def asked_separate(message: str) -> bool:
     return bool(_SEPARATE.search(message))
 
 
 _OFFER = re.compile(r"I can play (?:that|those|the) measures?(?:\(s\))?\b.{0,20}so you can hear (?:it|them)\.\s*$")
 _YES = re.compile(r"^\W*(?:yes|yeah|yep|yup|sure|ok|okay|please|go ahead|do it|play (?:it|them|that|those|the measures?))\b", re.I)
-_APP_WROTE = ("The intervals include:", "That is a tritone!", "Those are the same note", "The player is sounding the arpeggios of those modes", " arpeggio in the key of ")
+_APP_WROTE = ("The intervals include:", "That is a tritone!", "Those are the same note", "Going by the root of the chord on each downbeat", "so I can't name a mode there", "so I went by the note each bar rests on", " arpeggio in the key of ")
 
 
 def accepts_measure(message: str, last_reply: str) -> bool:
@@ -57,8 +61,8 @@ def app_wrote(reply: str) -> bool:
     return any(words in reply for words in _APP_WROTE)
 
 
-def describe_chord(title: str, key: str, mode: int, together: bool) -> str:
-    return f"I'm playing {title} as the {MODE_NAMES[mode - 1]} arpeggio in the key of {key}, {'all together' if together else 'one note at a time'}."
+def describe_chord(title: str, key: str, mode: int) -> str:
+    return f"{title} is the {MODE_NAMES[mode - 1]} arpeggio in the key of {key}."
 
 
 def modes_named(message: str) -> list[int]:
@@ -253,22 +257,84 @@ def describe_bar_modes(pairs: list[tuple[int, int]], key: str) -> str:
     return ". ".join(parts) + "."
 
 
-def summarize_bar_modes(pairs: list[tuple[int, int]], key: str, whole_page: bool, said_key: bool, basis: str = "", together: bool = True) -> str:
-    """The reply itself for "what modes are in ...": worked out from the notes, so nothing is left for a model to invent."""
+def chord_modes(chords: list[tuple[int | None, str, list[str]]], bars: list[int | str], key: str, last: int) -> tuple[dict[int, list[tuple[int, str]]], list[tuple[int, str]]]:
+    """The mode of each measure, from the root of the chord on its downbeat, when every note of that chord is in `key`: F-7 in
+    Eb is mode 2, F Dorian. `chords`: (measure, symbol, notes) in order; a measure's first chord is the one on its downbeat, and
+    a measure with none keeps the chord before it. Returns {mode: [(measure, symbol)]} in order of appearance, and the measures
+    whose downbeat chord isn't in the key."""
+    downbeat: dict[int, tuple[str, list[str]]] = {}
+    ending: dict[int, tuple[str, list[str]]] = {}
+    for measure, symbol, notes in chords:
+        if measure is not None:
+            downbeat.setdefault(measure, (symbol, notes))
+            ending[measure] = (symbol, notes)
+    if not downbeat:
+        return {}, []
+    last = max(last, *downbeat)
+    wanted = [b for b in bars if isinstance(b, int)] + ([last] if "last" in bars else []) or list(range(min(downbeat), last + 1))
+    degree = {(_pc(key) + step) % 12: i + 1 for i, step in enumerate(DEGREE_STEPS)}
+    found: dict[int, list[tuple[int, str]]] = {}
+    outside: list[tuple[int, str]] = []
+    for number in dict.fromkeys(wanted):
+        before = [m for m in ending if m < number]
+        symbol, notes = downbeat.get(number) or (ending[max(before)] if before and number <= last else ("", []))
+        root = clean_note((re.match(r"[A-Ga-g][#b♯♭]?", symbol) or [""])[0])
+        if not root:
+            continue
+        read = [_read_note(n) for n in notes]
+        if read and all(read) and all(_pc(n[0]) in degree for n in read) and _pc(root) in degree:
+            found.setdefault(degree[_pc(root)], []).append((number, symbol))
+        else:
+            outside.append((number, symbol))
+    return found, outside
+
+
+def _measures(numbers: list[int]) -> str:
+    """[1, 2, 3, 7] -> "measures 1-3 and 7"."""
+    runs: list[list[int]] = []
+    for n in sorted(numbers):
+        if runs and runs[-1][1] == n - 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    words = [str(a) if a == b else f"{a}-{b}" for a, b in runs]
+    return f"measure{'s' if len(numbers) > 1 else ''} " + (", ".join(words[:-1]) + " and " + words[-1] if len(words) > 1 else words[0])
+
+
+def _key_hint(key: str, said_key: bool, basis: str) -> str:
+    if said_key:
+        return f" I counted in {basis}." if basis else ""
+    return f" I counted in {basis or f'{key} major, the key I estimated'}; if the song is in another key, tell me (\"in F\") and ask again."
+
+
+def summarize_chord_modes(found: dict[int, list[tuple[int, str]]], outside: list[tuple[int, str]], key: str, said_key: bool, basis: str = "") -> str:
+    """The reply itself for "what modes are in ..." when the page has chord symbols."""
+    lines = []
+    for mode, places in found.items():
+        symbols = list(dict.fromkeys(s for _, s in places))
+        lines.append(f"- **{mode_names_in(key, [mode])[0]}** (mode {mode} of {key} major) at {_measures([n for n, _ in places])}: {', '.join(symbols)}")
+    text = f"Going by the root of the chord on each downbeat, when that chord is in the key of {key} major:\n" + "\n".join(lines)
+    if not found:
+        many = len(outside) > 1
+        text = f"{', '.join(f'{s} (measure {n})' for n, s in outside)}, on the downbeat{'s' if many else ''}, {'are' if many else 'is'} not in the key of {key} major, so I can't name a mode there."
+    elif outside:
+        text += f"\n\nNot in the key, so I gave no mode: {', '.join(f'{s} (measure {n})' for n, s in outside)}."
+    return text + "\n\n" + _key_hint(key, said_key, basis).strip() if _key_hint(key, said_key, basis) else text
+
+
+def summarize_bar_modes(pairs: list[tuple[int, int]], key: str, whole_page: bool, said_key: bool, basis: str = "") -> str:
+    """The same for a page with no chord symbols: worked out from the notes, so nothing is left for a model to invent."""
+    why = "This page has no chord symbols I can place, so I went by the note each bar rests on (its longest-sounding note)."
     if whole_page:
         counts: dict[int, int] = {}
         for _, mode in pairs:
             counts[mode] = counts.get(mode, 0) + 1
         lines = [f"- {mode_names_in(key, [m])[0]} (mode {m} of {key} major): {n} bar{'s' if n != 1 else ''}"
                  for m, n in sorted(counts.items(), key=lambda kv: -kv[1])]
-        body = f"Counting by the note each bar rests on (its longest-sounding note), the {len(pairs)} bars I could place fall into:\n" + "\n".join(lines)
+        body = f"{why} The {len(pairs)} bars I could place fall into:\n" + "\n".join(lines) + "\n\n"
     else:
-        body = describe_bar_modes(pairs, key)
-    if said_key:
-        hint = f" I counted in {basis}." if basis else ""
-    else:
-        hint = f" I counted in {basis or f'{key} major, the key I estimated'}; if the song is in another key, tell me (\"in F\") and ask again."
-    return f"{body}\n\nThe player is sounding the arpeggios of those modes {'together' if together else 'one note at a time'}.{hint} Want me to explain why a bar fits its mode?"
+        body = f"{why} {describe_bar_modes(pairs, key)}"
+    return (body + _key_hint(key, said_key, basis)).replace("\n\n ", "\n\n").strip()
 
 
 def clean_key(raw: str) -> str | None:
@@ -293,8 +359,15 @@ def clean_interval(raw: str) -> str | None:
     return f"{kind}-{size}" if size in INTERVAL_KINDS[kind] else None
 
 
-# Said by the app itself whenever something shorter than a bar is asked for.
-OPENING = "Let me open Soggy Notes so you can hear it and play around with the key."
+# The app ends the reply with this question itself. Soggy Notes opens only on a yes, and the first time it says what it is.
+WHAT_IT_IS = "Soggy Notes is an ear-training site with a piano keyboard on screen. It plays intervals, scales and arpeggios in any key, and you can change the key yourself."
+
+
+def offer(earlier_replies: list[str], several: bool = False, how: str = "") -> str:
+    ask = f"Would you like me to open Soggy Notes so you can hear {'them' if several else 'it'}{' ' + how if how else ''} and play around with the key?"
+    return ask if any("open Soggy Notes" in r for r in earlier_replies) else f"{WHAT_IT_IS} {ask}"
+
+
 _BY_HALF_STEPS = {1: "minor-2", 2: "major-2", 3: "minor-3", 4: "major-3", 5: "perfect-4", 7: "perfect-5", 8: "minor-6", 9: "major-6", 10: "minor-7", 11: "major-7"}
 # Soggy Notes plays the 1-3-5-7 chord of each mode, so a seventh chord is the mode it belongs to.
 _CHORD_MODES = ((re.compile(r"(?:maj|ma|M|Δ|\^)7|Δ"), 1), (re.compile(r"7"), 5), (re.compile(r"(?:-|m|min|mi)7"), 2),
@@ -367,7 +440,7 @@ def _several_notes(notes: list[str], heights: list[int | None], home: str | None
     elif others:
         kinds = [name.split()[1] for name in others]
         fit += (f" They also fit {' and '.join(kinds)}" if len(kinds) < 3 else " So few notes fit other modes too") + (f"; I chose the one closest to this song's key, {home} major." if home else ".")
-    say = (f"Soggy Notes plays two notes at a time, so I'm playing each note against the root, {root}{' (the lowest note)' if None not in heights else ''}. The intervals include:\n"
+    say = (f"I took each note against the root, {root}{' (the lowest note)' if None not in heights else ''}. The intervals include:\n"
            + "\n".join(lines) + (f"\n\n{root} also comes back in another octave, which I left out." if repeats else "") + f"\n\n{fit}")
     title = f"{root} to {', '.join(names[1:])}"
     return f"each note against the root: {title}", {"pattern": "interval", "key": _soggy_note(root), "intervals": intervals, "modes": [], "title": title, "say": say}

@@ -305,6 +305,11 @@ class LLM:
         yield ("text", "\n\n*(Stopped after several playback requests.)*")
 
 
+# Said to the chat model whenever Soggy Notes is offered.
+ASKS_ITSELF = ("Nothing is playing yet: the app will end your reply by asking whether to open Soggy Notes, and opens it only on a yes. So never say it is open or playing, "
+               "don't offer it yourself, and don't end with a question of your own.")
+
+
 class ToolTurn:
     """The tools of one reply. Only one thing may sound per reply: a second call is refused, because each one would start the music
     again (or play over Soggy Notes)."""
@@ -318,9 +323,9 @@ class ToolTurn:
         if name not in {t["name"] for t in CHAT_TOOLS}:
             ok, text = False, f"Unknown tool {name}."
         elif self.playing:
-            ok, text = False, f"Not played: {self.playing} is already playing, and only one thing can play per reply. Write your answer now."
+            ok, text = False, f"Not played: {self.playing} is already set to play, and only one thing can play per reply. Write your answer now."
         elif not self.may_play:
-            ok, text = False, "Not played: Soggy Notes is already playing what they asked for. Write your answer now."
+            ok, text = False, "Not played: the app is already offering to open Soggy Notes for what they asked. Write your answer now."
         elif name not in self.may_play:
             ok, text = False, ("Not played: they asked for less than a whole bar, so use open_soggy_notes instead." if name == PLAY_TOOL["name"]
                                else "Not played: they want the whole measure, so use play_measures instead.")
@@ -338,12 +343,12 @@ class ToolTurn:
                 event, self.playing = ("answer", args["say"]), "nothing"
             elif args:
                 event, self.playing = ("soggy", args), "Soggy Notes"
-                text = f"Soggy Notes is open and playing {what}{'' if args['modes'] else ', lowest note first'}. The app has already told them it is opening, so don't say that again. "
+                text = f"Ready: Soggy Notes would play {what}{'' if args['modes'] else ', lowest note first'}. {ASKS_ITSELF} "
                 if "say" in args:
-                    text += f'It has also told them this, so don\'t repeat or contradict it: "{args["say"]}" In one or two short sentences, say where these notes are in the piece.'
+                    text += f'The app has already told them this, so don\'t repeat or contradict it: "{args["say"]}" In one or two short sentences, say where these notes are in the piece.'
                 else:
                     if args["modes"]:
-                        text += "It has also said which key and mode the chord is played as. "
+                        text += "The app has already said which key and mode the chord belongs to. "
                     text += "In a few short sentences, say what it is and where it is in the piece."
             else:
                 text += " Tell them so in one sentence, and offer to play the whole bar instead. Don't play it unless they ask."

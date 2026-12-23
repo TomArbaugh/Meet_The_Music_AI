@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .analysis import Analysis, Playback, analyze
 from .config import Settings, get_settings
-from .soggynotes import named_arpeggio, accepts_measure, app_wrote, describe_chord, asked_separate, asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_named, same_notes, summarize_bar_modes, asks_for_every_mode, MODE_NAMES, OPENING
+from .soggynotes import asks_why, chord_modes, named_arpeggio, offer, accepts_measure, summarize_chord_modes, app_wrote, describe_chord, asked_separate, asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_named, same_notes, summarize_bar_modes, asks_for_every_mode, MODE_NAMES
 from .errors import AppError, ErrorCode
 from .converse import ConverseLLM
 from .local import OllamaLLM
@@ -39,7 +39,7 @@ from .bars import bars_block, cited_bars, cited_chord
 from .budget import shared_budget, visitor_var
 from .readings import clean_reading
 from .library import Library, format_library, nothing_found, sources_of, tokenize
-from .llm import LLM, ChatTurn, VisionReading
+from .llm import LLM, ChatTurn, VisionReading, ASKS_ITSELF
 from .logging_setup import configure_logging, log_event, request_id_var, timed
 from .omr import OmrResult, read_music
 from .orientation import axis_candidates, rotate
@@ -521,6 +521,8 @@ async def chat(req: ChatRequest):
     soggy = None
     worked_out = ""
     direct_reply = ""
+    explain = False
+    by_chord: dict[int, list[tuple[int, str]]] = {}
     asked_bars, _ = cited_bars(req.message)
     if verdict is not None and not verdict.soggy_pattern and asked_bars and asks_about_modes(req.message):
         # A small classifier can miss this: bars were named and the question is about modes, so it is about the music.
@@ -539,7 +541,7 @@ async def chat(req: ChatRequest):
     if named:
         together = asked_together(req.message) or not (named.get("separate") or asked_separate(req.message))
         soggy = soggy_request("arpeggio", named["key"], [], named["modes"], together, settings.soggy_notes_url)
-        named_reply = describe_chord(named["title"], named["key"], int(named["modes"][0]), together)
+        named_reply = describe_chord(named["title"], named["key"], int(named["modes"][0]))
         log_event("soggy_notes", pattern="arpeggio", opened=bool(soggy), label=named["title"])
     if soggy:
         part, soggy["label"], soggy["basis"] = False, named["title"].strip(",").split(",")[0], ""
@@ -553,25 +555,40 @@ async def chat(req: ChatRequest):
             guess = home_major_of(req.analysis.estimated_key)
             home = said[0] if said else (guess[0] if guess else "C")
             basis = (same_notes(said[1]) if said[1] else "") if said else (guess[1] if guess else "")
-            pairs = bar_modes(req.analysis.measure_text, asked_bars, home)
-            if pairs:
+            chords = [(c.measure, c.symbol, c.pitches) for c in req.analysis.chords] if req.analysis.chords_aligned else []
+            by_chord, outside = chord_modes(chords, asked_bars, home, req.analysis.last_measure)
+            pairs = [] if by_chord or outside else bar_modes(req.analysis.measure_text, asked_bars, home)
+            if by_chord or outside:
+                key, modes, message = home, [str(n) for n in by_chord], ""
+                direct_reply = summarize_chord_modes(by_chord, outside, home, bool(said), basis)
+                if asks_why(req.message):  # explain it instead of listing it
+                    worked_out, direct_reply, explain = direct_reply, "", True
+            elif pairs:
                 found = list(dict.fromkeys(mode for _, mode in pairs))
                 key, modes, together, message = home, [str(n) for n in found], together, ""
                 worked_out = describe_bar_modes(pairs, home)
-                direct_reply = summarize_bar_modes(pairs, home, not asked_bars, bool(said), basis, together)
+                direct_reply = summarize_bar_modes(pairs, home, not asked_bars, bool(said), basis)
         again = bool(direct_reply) and direct_reply.split("\n\n")[0].strip() == last_reply.split("\n\n")[0].strip()
         if again:  # "go on" after the list of modes: explain it further, don't say and play the same thing twice
             direct_reply = ""
-        soggy = None if again else soggy_request(verdict.soggy_pattern, key, verdict.soggy_intervals, modes, together, settings.soggy_notes_url, message)
+        soggy = None if again or explain or (direct_reply and not modes) else soggy_request(verdict.soggy_pattern, key, verdict.soggy_intervals, modes, together, settings.soggy_notes_url, message)
         log_event("soggy_notes", pattern=verdict.soggy_pattern, opened=bool(soggy), label=(soggy or {}).get("label"))
-    soggy_note = f"<app_note>The app is opening the Soggy Notes pop-up now, playing exactly: {soggy['label']}. The person hears it now, so never say you can't play it. Talk about {'those intervals from that note' if soggy['config']['pattern'] == 'interval' else 'those modes and no others, by those names, in that key'}.{' (Its keyboard shows sharps only, so it labels some flats as sharps; keep the spelling given here.)' if re.search(r'\b[A-G]b\b', soggy['label']) else ''}{' The app worked this out from the notes, so state it as fact and explain it plainly: ' + worked_out if worked_out else ''}{' The modes are counted in ' + soggy['basis'] + '; say so.' if soggy['basis'] else ''} When you name notes, use letter names only (C, E, G or B♭), never octave numbers like C4.</app_note>" if soggy else ""
-
-    opened_first = bool(soggy) and soggy["config"]["pattern"] == "interval"  # an interval: say OPENING, then explain
-    if named_reply and soggy:
-        soggy_note = (f'<app_note>Soggy Notes is open and playing this, and the app has already told them: "{OPENING} {named_reply}" The key and the mode are right; don\'t repeat, '
-                      "correct or doubt them. In a few short sentences, say which notes it has and, if this piece has it, where. If it isn't in this piece, just say what it is.</app_note>")
-    elif opened_first:
-        soggy_note += f'<app_note>The app has already told them: "{OPENING}" Don\'t repeat that.</app_note>'
+    soggy_note = ""
+    if explain:
+        soggy_note = ("<app_note>The app worked this out, so state it as fact and explain why it is so: a measure takes its mode from the root of the chord on its downbeat, when every note of that "
+                      f"chord is in the key; the mode's number is the scale degree of that root. {worked_out}</app_note>")
+    if soggy:
+        kind = "those intervals from that note" if soggy["config"]["pattern"] == "interval" else "that chord" if named_reply else "those modes and no others, by those names, in that key"
+        soggy_note = f"<app_note>They want to hear: {soggy['label']}. {ASKS_ITSELF} In a few short sentences, talk about {kind}."
+        if named_reply:
+            soggy_note += f' The app has already told them: "{named_reply}" That is right; don\'t repeat, correct or doubt it. Say which notes it has and, if this piece has it, where. If it isn\'t in this piece, just say what it is.'
+        if re.search(r"\b[A-G]b\b", soggy["label"]):
+            soggy_note += " (Its keyboard shows sharps only, so it labels some flats as sharps; keep the spelling given here.)"
+        if worked_out:
+            soggy_note += " The app worked this out from the notes, so state it as fact and explain it plainly: " + worked_out
+        if soggy["basis"]:
+            soggy_note += f" The modes are counted in {soggy['basis']}; say so."
+        soggy_note += " When you name notes, use letter names only (C, E, G or B♭), never octave numbers like C4.</app_note>"
     if part:
         soggy_note = "<app_note>They want to hear something shorter than a bar. Find the notes or the chord in the analysis and call open_soggy_notes before writing anything. If it isn't clear which they mean, choose the likeliest and say which you chose.</app_note>"
     if accepted:
@@ -592,7 +609,7 @@ async def chat(req: ChatRequest):
     if soggy and not (verdict.lookup and verdict.search_query.strip()):
         # Something is being played: look up what it is, so it is explained from the book.
         names = [MODE_NAMES[n - 1] for n in soggy["config"].get("modes", [])]
-        query = f"{names[0]} mode" if len(names) == 1 else "diatonic modes" if names else "interval size and quality"
+        query = "chord-scale theory Roman numerals related to mode numbers" if by_chord else f"{names[0]} mode" if len(names) == 1 else "diatonic modes" if names else "interval size and quality"
     elif part and verdict.soggy_pattern == "interval":
         query = "interval size and quality"
     elif verdict is not None and not verdict.lookup:
@@ -618,42 +635,56 @@ async def chat(req: ChatRequest):
         plays: list[list[int]] = []
         part_open = False
         limit, cut_off = ReplyLimiter(settings.max_reply_tokens, settings.max_sentence_tokens), False
-        held = ""  # for less than a bar, text written before the pop-up opens waits, so that OPENING comes first
+        held = ""  # for less than a bar, text written before the tool is called waits, and is dropped if the app has its own answer
 
-        def pop_up(r: dict[str, Any], label: str) -> str:
-            return _sse({"type": "soggy", "url": r["url"], "origin": r["origin"], "config": r["config"], "label": label})
+        waiting = (soggy, soggy["label"], soggy["config"]["playback"] != "sequence") if soggy else None  # what Soggy Notes would play
+
+        by_root = False  # three or more notes, each played against the lowest
+
+        def asks() -> list[str]:
+            """The end of the reply: the question, then what the browser opens if they say yes."""
+            if not waiting:
+                return []
+            r, label, together = waiting
+            several = len(r["config"].get("modes") or r["config"].get("intervals") or []) > 1
+            how = ("with each note played against the root" if by_root else "" if r["config"]["pattern"] == "interval" and not together else "with the notes together" if together else "one note at a time")
+            said.append(("" if "".join(said).endswith("\n\n") else "\n\n") + offer([h.content for h in history if h.role == "assistant"], several, how))
+            return [_sse({"type": "text", "text": said[-1]}), _sse({"type": "soggy", "url": r["url"], "origin": r["origin"], "config": r["config"], "label": label})]
 
         try:
-            if soggy:
-                yield pop_up(soggy, soggy["label"])
-            if opened_first or (soggy and named_reply):
-                said.append(OPENING + "\n\n" + (named_reply + "\n\n" if named_reply else ""))
+            if named_reply:
+                said.append(named_reply + "\n\n")
                 yield _sse({"type": "text", "text": said[-1]})
             if passages:
                 yield _sse({"type": "sources", "sources": sources_of(passages)})
             if direct_reply:  # worked out from the notes, so no model is asked to guess it
                 said.append(direct_reply)
                 yield _sse({"type": "text", "text": direct_reply})
+                for line in asks():
+                    yield line
                 yield _sse({"type": "done"})
                 log_event("chat_complete", reply_chars=len(direct_reply), direct=True)
                 return
             async for event in llm.chat(req.analysis, history, req.message, "\n\n".join(b for b in (soggy_note, bars, format_library(passages) or nothing_found(query)) if b), may_play):  # bars + theory passages
                 if event[0] == "cut_off":
                     cut_off = True
+                elif event[0] == "soggy" and waiting:
+                    continue  # one offer per reply
                 elif event[0] == "soggy":
                     asked = dict(event[1])
                     title, say = asked.pop("title"), asked.pop("say", "")
                     together = asked_together(req.message) or (asked["pattern"] == "arpeggio" and not asked.pop("separate", False) and not asked_separate(req.message))
                     asked.pop("separate", None)
                     if asked["pattern"] == "arpeggio":
-                        say = describe_chord(title, asked["key"], int(asked["modes"][0]), together)
+                        say = describe_chord(title, asked["key"], int(asked["modes"][0]))
                     if opened := soggy_request(**asked, together=together, base_url=settings.soggy_notes_url):
                         log_event("soggy_notes", pattern=asked["pattern"], opened=True, label=title)
-                        yield pop_up(opened, title)
-                        text, held, part_open = OPENING + "\n\n" + (say + "\n\n" if say else ""), "", True
-                        chars += len(text)
-                        said.append(text)
-                        yield _sse({"type": "text", "text": text})
+                        waiting, by_root = (opened, title, together), "The intervals include:" in say
+                        held, part_open = "", True
+                        if say:
+                            chars += len(say) + 2
+                            said.append(say + "\n\n")
+                            yield _sse({"type": "text", "text": said[-1]})
                 elif event[0] == "answer":  # the app's own words are the whole reply
                     held, chars = "", chars + len(event[1])
                     said.append(event[1])
@@ -674,6 +705,8 @@ async def chat(req: ChatRequest):
                 chars += len(text)
                 said.append(text)
                 yield _sse({"type": "text", "text": text})
+            for line in asks():
+                yield line
             yield _sse({"type": "done"})
             log_event("chat_complete", reply_chars=chars, limit_reached=limit.full, model_cut_off=cut_off)
         except AppError as err:

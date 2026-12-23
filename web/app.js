@@ -56,7 +56,9 @@ async function store(mode, fn) {
     tx.onerror = () => reject(tx.error);
   });
 }
-const saveSession = (s) => store("readwrite", (os) => os.put(s));
+// Private windows can refuse to store a song (Safari's engine won't keep the picture). The song still opens and the chat goes on; it just
+// isn't there next time. Letting the error out would leave the chat box locked.
+const saveSession = (s) => store("readwrite", (os) => os.put(s)).catch((e) => console.warn("This song can't be saved in this window.", e));
 const loadSession = (id) => store("readonly", (os) => os.get(id));
 const listSessions = () => store("readonly", (os) => os.getAll());
 const deleteSession = (id) => store("readwrite", (os) => os.delete(id));
@@ -143,29 +145,52 @@ $("delete-session").addEventListener("click", async () => {
 
 // ---------- Soggy Notes pop-up (soggynotes.com) ------------------------------------------------------
 // The server decides what to play and builds the address; this only shows it in a frame inside a pop-up.
-let soggy = null; // { origin, config } of the request on screen
+let soggy = null; // { origin, config, started } of the request on screen
+let soggyPage = { origin: "", loaded: false, ready: false }; // what the frame holds; it loads out of sight as soon as Soggy Notes is offered
 const soggyOpener = () => $("soggy-modal");
 
 // Replies name notes by letter only: "C4, E4" becomes "C, E". A 6, 7 or 9 stays, because Eb7 and Ab6 are chords.
 const dropOctaves = (text) => text.replace(/\b([A-G][#b♯♭]?)[1-5]\b/g, "$1");
 
+const soggyOrigin = (event) => { try { return new URL(event.url).origin === event.origin ? event.origin : null; } catch { return null; } };
+
+// Load the page before it is asked for. Safari and DuckDuckGo allow sound only straight after a click, so on the "yes" the page must
+// already be there: waiting for it to load would use the click up.
+function loadSoggy(event, again = false) {
+  const origin = soggyOrigin(event);
+  if (!origin || (!again && soggyPage.origin === origin)) return;
+  soggyPage = { origin, loaded: false, ready: false };
+  $("soggy-frame").src = event.url; // sets the key and pattern; it plays nothing until it is told to
+}
+$("soggy-frame").addEventListener("load", () => { soggyPage.loaded = true; });
+
+// Only ever called from a click or a typed yes.
 function openSoggy(event) {
-  let origin;
-  try { origin = new URL(event.url).origin; } catch { return; }
-  if (origin !== event.origin) return;
+  const origin = soggyOrigin(event);
+  if (!origin) return;
   player.stop(); // never play the song over the pop-up
-  soggy = { origin, config: event.config, started: false };
+  loadSoggy(event, soggyPage.loaded && !soggyPage.ready); // loaded but silent: it wasn't reachable then, so try again
+  soggy = { origin, config: event.config, started: soggyPage.ready };
   $("soggy-title").textContent = `Soggy Notes · ${event.label}`;
-  $("soggy-frame").src = event.url; // the address sets the key and pattern; playing starts when the page says it is ready
   show("soggy-modal", true);
+  if (soggyPage.ready) playSoggy();
   $("soggy-close").focus();
 }
 
 function closeSoggy() {
   show("soggy-modal", false);
-  $("soggy-frame").src = "about:blank"; // also stops the sound
+  if (soggy) loadSoggy({ url: `${soggy.origin}/`, origin: soggy.origin }, true); // loading it afresh stops the sound, and has it ready for next time
   soggy = null;
 }
+
+// The button under a reply that ends by asking whether to open Soggy Notes.
+function addSoggyOffer(bubble, event) {
+  if (!event || !soggyOrigin(event)) return;
+  const button = Object.assign(document.createElement("button"), { type: "button", className: "soggy-open", textContent: "Open Soggy Notes" });
+  button.addEventListener("click", () => openSoggy(event));
+  bubble.append(button);
+}
+const YES = /^\W*(?:yes|yeah|yep|yup|sure|ok|okay|please|go ahead|do it|open (?:it|soggy notes)|play it|let'?s (?:hear|do) it)(?:[\s,.!]+(?:yes|please|thanks|thank you|sure|open (?:it|soggy notes|it up)|play it|do it|go ahead|let me hear it|sounds good))*[\s.!]*$/i;
 
 $("soggy-close").addEventListener("click", closeSoggy);
 $("soggy-modal").addEventListener("pointerdown", (e) => { if (e.target === $("soggy-modal")) closeSoggy(); });
@@ -177,12 +202,12 @@ function playSoggy() {
 }
 $("soggy-replay").addEventListener("click", playSoggy);
 
-// Soggy Notes says "ready" when it has loaded; start the sound then, once. (Starting on load, from the address, let
-// two starts overlap in development: the second stopped the first note, so only the upper note was heard.)
+// Soggy Notes says "ready" when it has loaded. If they already said yes, start the sound then, once. (Starting on load, from the
+// address, let two starts overlap in development: the second stopped the first note, so only the upper note was heard.)
 window.addEventListener("message", (e) => {
+  if (e.origin !== soggyPage.origin || e.source !== $("soggy-frame").contentWindow || e.data?.type !== "ear-trainer:ready") return;
+  soggyPage.ready = true;
   if (!soggy || soggy.started) return;
-  if (e.origin !== soggy.origin || e.source !== $("soggy-frame").contentWindow) return;
-  if (e.data?.type !== "ear-trainer:ready") return;
   soggy.started = true;
   playSoggy();
 });
@@ -807,7 +832,10 @@ function renderMessages() {
   for (const t of current.history) {
     const div = addMessage(t.role, t.content);
     if (t.sources) addSources(div, t.sources);
+    addSoggyOffer(div, t.soggy);
   }
+  const offered = current.history.at(-1)?.soggy;
+  if (offered) loadSoggy(offered);
 }
 
 $("chat-input").addEventListener("keydown", (e) => {
@@ -820,6 +848,16 @@ $("chat-form").addEventListener("submit", async (e) => {
   if (!message || !current) return;
   $("chat-input").value = "";
 
+  const offered = current.history.at(-1)?.soggy;
+  if (offered && YES.test(message)) { // no trip to the server: the sound has to start from this key press
+    openSoggy(offered);
+    addMessage("user", message);
+    const reply = `Opening Soggy Notes: ${offered.label}.`;
+    addSoggyOffer(addMessage("assistant", reply), offered);
+    current.history.push({ role: "user", content: message }, { role: "assistant", content: reply, soggy: offered });
+    await saveSession(current);
+    return;
+  }
   const command = parsePlayCommand(message);
   if (command) {
     addMessage("user", message);
@@ -841,6 +879,7 @@ $("chat-form").addEventListener("submit", async (e) => {
   let failed = null;
   let guarded = false;
   let sources = [];
+  let offer = null; // Soggy Notes, if the reply ends by asking to open it
 
   try {
     const res = await fetch("/api/chat", {
@@ -873,7 +912,7 @@ $("chat-form").addEventListener("submit", async (e) => {
         const event = JSON.parse(line.slice(6));
         if (event.type === "text") { reply += event.text; bubble.innerHTML = renderMarkdown(dropOctaves(reply)); }
         else if (event.type === "sources") sources = event.sources || [];
-        else if (event.type === "soggy") openSoggy(event);
+        else if (event.type === "soggy") { offer = { url: event.url, origin: event.origin, config: event.config, label: event.label }; loadSoggy(offer); }
         else if (event.type === "error") failed = event;
         else if (event.type === "play") {
           const problem = playRange(event.first, event.last);
@@ -907,7 +946,8 @@ $("chat-form").addEventListener("submit", async (e) => {
     bubble.classList.add("guarded"); // off-topic redirect: not added to the conversation
   } else {
     addSources(bubble, sources);
-    current.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply), ...(sources.length ? { sources } : {}) });
+    addSoggyOffer(bubble, offer);
+    current.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply), ...(sources.length ? { sources } : {}), ...(offer ? { soggy: offer } : {}) });
     await saveSession(current);
   }
   enableChat(true);

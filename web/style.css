@@ -306,6 +306,7 @@ body.dragging .dropzone { border-color: var(--gold, #ffc857); }
 
 /* ---------- Soggy Notes pop-up ---------- */
 .soggy-hint { margin: .6rem 0 0; font-size: .85rem; color: var(--ink); }
+.soggy-open { display: block; margin-top: .7rem; padding: .45rem 1rem; font-size: .88rem; }
 .soggy-hint b { color: var(--gold); font-weight: 700; }
 .modal { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 1rem; background: rgba(12, 5, 24, .72); backdrop-filter: blur(3px); }
 .modal-card {
