@@ -55,6 +55,13 @@ def cited_bars(text: str) -> tuple[list[int | str], str]:
     return list(dict.fromkeys(bars)), re.sub(r"\s+", " ", rest).strip()
 
 
+def cited_chord(text: str, analysis: Analysis) -> str | None:
+    """The first chord symbol of this piece that is written out in the question ("the Abmaj7 in bar 4"). Plain letters don't count."""
+    words = re.findall(r"[^\s,;:?!()]+", text.replace("♭", "b").replace("♯", "#"))
+    symbols = {c.symbol for c in analysis.chords if len(c.symbol) > 2 or c.symbol[-1:].isdigit()}
+    return next((w for w in (word.rstrip(".") for word in words) if w in symbols), None)
+
+
 def _numbers_in_order(analysis: Analysis) -> dict[int, str]:
     """Measure number -> its note text, in the order the bars appear in the score."""
     found: dict[int, str] = {}

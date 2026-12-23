@@ -362,3 +362,253 @@ def test_the_prompt_never_allows_answers_from_memory():
     from meetthemusic.prompts import CHAT_SYSTEM
     assert "Never add theory, history or facts from your own memory" in CHAT_SYSTEM
     assert "answer from general knowledge" not in CHAT_SYSTEM and "your own knowledge" not in CHAT_SYSTEM
+
+
+def test_two_notes_or_a_chord_from_the_piece():
+    from meetthemusic.soggynotes import part_of_bar
+    def ask(**raw):
+        args = part_of_bar(raw)[1]
+        return args and (args["key"], args["intervals"] or args["modes"])
+    assert ask(notes=["B3", "Bb3"]) == ("Bb", ["minor-2"])  # the lower note is the starting note, whichever is named first
+    assert ask(notes=["Cb4", "Eb4"]) == ("Cb", ["major-3"]) and ask(notes=["Eb4", "Cb4"]) == ("Cb", ["major-3"])
+    assert ask(notes=["Eb4", "Bb4"]) == ("Eb", ["perfect-5"]) and ask(notes=["C4", "E5"]) == ("C", ["major-3"])
+    assert ask(chord="B7") == ("E", ["5"]) and ask(chord="Ebmaj7") == ("Eb", ["1"]) and ask(chord="F-7/Bb") == ("Eb", ["2"])
+    for raw in ({"notes": ["C4"]}, {"notes": ["H4", "<b>"]},
+                {"chord": "Bb7#5"}, {"chord": "Ao7"}, {"chord": 7}, {}, None):
+        assert part_of_bar(raw)[1] is None, raw
+
+
+def test_only_one_thing_plays_per_reply():
+    from meetthemusic.llm import ToolTurn
+    result, _, _ = analyze(scale_musicxml())
+    turn = ToolTurn(result, ("play_measures", "open_soggy_notes"))
+    assert turn.run("play_measures", {"first": 1, "last": 2})[2] == ("play", 1, 2)
+    assert turn.run("play_measures", {"first": 1, "last": 2})[::2] == (False, None) and turn.run("open_soggy_notes", {"notes": ["C4", "E4"]})[2] is None
+    part = ToolTurn(result, ("open_soggy_notes",))
+    assert part.run("play_measures", {"first": 1, "last": 1})[2] is None  # less than a bar was asked for
+    assert part.run("open_soggy_notes", {"notes": ["C4"]})[2] is None and part.run("open_soggy_notes", {"notes": ["C4", "E4"]})[2][0] == "soggy"
+    assert ToolTurn(result, ()).run("play_measures", {"first": 1, "last": 1})[2] is None  # Soggy Notes is already playing
+
+
+def test_less_than_a_bar_opens_soggy_notes_and_says_so_first(monkeypatch):
+    from meetthemusic.soggynotes import OPENING, part_of_bar
+
+    class Part(FakeLLM):
+        async def guard(self, text, history=None):
+            return TopicVerdict(on_topic=True, reason="t", lookup=False, soggy_pattern="interval", soggy_key="B", soggy_intervals=["minor 2"])
+
+        async def chat(self, analysis, history, message, library="", may_play=()):
+            self.may_play = may_play
+            yield ("text", "Sure, one moment. ")
+            yield ("soggy", part_of_bar({"notes": ["D4", "F4"]})[1])
+            yield ("text", "D up to F is a minor third.")
+
+    fake = Part()
+    monkeypatch.setattr(main, "_llm", fake)
+    events = sse_events(TestClient(main.app).post("/api/chat", json={**_signed_with_bars(), "message": "play the interval in bar 2"}))
+    assert fake.may_play == ("open_soggy_notes",)
+    pop_ups = [e for e in events if e["type"] == "soggy"]
+    assert len(pop_ups) == 1 and pop_ups[0]["config"]["key"] == "D" and pop_ups[0]["config"]["intervals"] == ["minor-3"]  # not the classifier's guess
+    assert "".join(e.get("text", "") for e in events) == OPENING + "\n\nD up to F is a minor third."
+
+
+def test_an_interval_asked_for_by_name_opens_with_the_same_words_and_no_bars_play(monkeypatch):
+    from meetthemusic.soggynotes import OPENING
+    events, _ = _asked_to_play(monkeypatch, "play a major third from D", soggy_pattern="interval", soggy_intervals=["major 3"])
+    text = "".join(e.get("text", "") for e in events)
+    assert text.startswith(OPENING) and text.count(OPENING) == 1
+
+
+def test_three_or_more_notes_are_played_against_the_root_and_named():
+    from meetthemusic.soggynotes import part_of_bar
+    args = part_of_bar({"notes": ["G4", "Bb3", "Eb4", "Bb4"]}, home="Eb")[1]
+    assert (args["key"], args["intervals"]) == ("Bb", ["major-6", "perfect-4"])  # the lowest is the root; the others keep their order
+    assert "against the root, Bb (the lowest note). The intervals include:" in args["say"]
+    assert "- Root to first harmony: Bb to G, major 6th\n- Root to second harmony: Bb to Eb, perfect 4th" in args["say"]
+    assert "Bb also comes back in another octave" in args["say"] and "fit best into **Bb Mixolydian**, mode 5 of Eb major" in args["say"]
+    assert build_request(args["pattern"], args["key"], args["intervals"], args["modes"], False, BASE)["config"]["intervals"] == ["major-6", "perfect-4"]
+    assert "**A Phrygian**" in part_of_bar({"notes": ["A3", "Bb3", "E4"]}, home="F")[1]["say"]
+    tritone = part_of_bar({"notes": ["B3", "D4", "F4"]}, home="C")[1]
+    assert tritone["intervals"] == ["minor-3"] and "B to F, tritone (Soggy Notes can't play this one)" in tritone["say"] and "B Locrian" in tritone["say"]
+    assert "C to E, major 3rd, plus an octave" in part_of_bar({"notes": ["C3", "E4", "G4"]})[1]["say"]
+    repeated = part_of_bar({"notes": ["Bb3", "Bb3", "Bb3", "Eb4"]}, home="Eb")[1]
+    assert repeated["intervals"] == ["perfect-4"] and "Root to first harmony: Bb to Eb" in repeated["say"] and "**Bb Mixolydian**" in repeated["say"]
+    assert "So few notes fit other modes too" in repeated["say"] and "another octave" not in repeated["say"]
+
+
+def test_a_chord_soggy_notes_does_not_have_is_played_from_its_root():
+    from meetthemusic.soggynotes import part_of_bar
+    args = part_of_bar({"chord": "Bb7#5"}, {"Bb7#5": ["Bb", "D", "F#", "Ab"]}, "Eb")[1]
+    assert args["key"] == "Bb" and args["intervals"] == ["major-3", "minor-6", "minor-7"] and "minor 6th by ear, written as a 5th" in args["say"]
+    assert "3 of the 4 notes are in it" in args["say"]
+
+
+def test_the_same_note_in_two_octaves_offers_the_measure(monkeypatch):
+    from meetthemusic.soggynotes import part_of_bar
+    words = "Those are the same note an octave apart, I can play the measure they are in so you can hear them."
+    assert part_of_bar({"notes": ["C4", "C5"], "measures": [3]})[1] == {"pattern": "", "say": words}
+    assert "the measures they are in" in part_of_bar({"notes": ["C4", "C5"], "measures": [3, 4]})[1]["say"]
+    assert part_of_bar({"notes": ["C4", "C4"], "measures": [3]})[1]["say"].startswith("Those are the same note, I can play")
+
+    class Octave(FakeLLM):
+        async def guard(self, text, history=None):
+            return TopicVerdict(on_topic=True, reason="t", lookup=False, part_of_bar=True)
+
+        async def chat(self, analysis, history, message, library="", may_play=()):
+            yield ("text", "One moment. ")
+            yield ("answer", words)
+            yield ("text", "And more.")
+
+    monkeypatch.setattr(main, "_llm", Octave())
+    events = sse_events(TestClient(main.app).post("/api/chat", json={**_signed_with_bars(), "message": "play the octave in bar 3"}))
+    assert "".join(e.get("text", "") for e in events) == words and all(e["type"] != "soggy" for e in events)
+
+
+def test_a_chord_named_from_the_piece_is_not_taken_for_a_question_about_modes(monkeypatch):
+    from meetthemusic.analysis import ChordInfo
+    from meetthemusic.bars import cited_chord
+    result, _, _ = analyze(scale_musicxml())
+    result.chords = [ChordInfo(measure=2, symbol="Abmaj7", pitches=["Ab", "C", "Eb", "G"]), ChordInfo(measure=2, symbol="Eb")]
+    assert cited_chord("play the notes of the Abmaj7.", result) == "Abmaj7" and cited_chord("what is bar 2 in Eb", result) is None
+
+    class Chord(FakeLLM):
+        async def guard(self, text, history=None):
+            return TopicVerdict(on_topic=True, reason="t", lookup=False, soggy_pattern="arpeggio", soggy_key="Ab", soggy_modes=["Ionian"])
+
+        async def chat(self, analysis, history, message, library="", may_play=()):
+            self.may_play = may_play
+            yield ("text", "Hi.")
+
+    fake = Chord()
+    monkeypatch.setattr(main, "_llm", fake)
+    body = {"analysis": result.model_dump(mode="json"), "signature": sign(result, main.settings.signing_secret)}
+    events = sse_events(TestClient(main.app).post("/api/chat", json={**body, "message": "let me hear the notes of the Abmaj7 in bar 2 one by one"}))
+    pop_ups = [e["config"] for e in events if e["type"] == "soggy"]
+    assert [(c["key"], c["modes"], c["playback"]) for c in pop_ups] == [("G#", [1], "sequence")]  # that chord, not a list of modes
+    assert fake.may_play == ()  # the app opened it, so nothing else plays
+
+
+def test_a_tritone_gets_its_own_answer():
+    from meetthemusic.soggynotes import part_of_bar
+    words = "That is a tritone! I can play that measure again so you can hear it."
+    assert part_of_bar({"notes": ["B3", "F4"], "measures": [4]})[1] == {"pattern": "", "say": words}
+    assert part_of_bar({"notes": ["B3", "F4", "B3"], "measures": [4]})[1]["say"] == words
+    assert "I can play those measures again" in part_of_bar({"notes": ["F4", "B3"], "measures": [4, 5]})[1]["say"]
+    assert "measure" not in part_of_bar({"notes": ["C4", "F#4"]})[1]["say"]  # not from the piece: no measure to offer
+
+
+@pytest.mark.parametrize("message, raw, playback, how", [
+    ("play the B7 in bar 24 one note at a time", {"chord": "B7"}, "sequence", "one note at a time"),
+    ("let me hear the notes of the B7", {"notes": ["B2", "D#3", "F#3", "A3"]}, "sequence", "one note at a time"),
+    ("just the B7 in bar 24", {"chord": "B7"}, "all-together", "all together"),
+])
+def test_a_seventh_chord_plays_as_its_modes_arpeggio(monkeypatch, message, raw, playback, how):
+    from meetthemusic.soggynotes import part_of_bar
+
+    class Chord(FakeLLM):
+        async def guard(self, text, history=None):
+            return TopicVerdict(on_topic=True, reason="t", lookup=False, part_of_bar=True)
+
+        async def chat(self, analysis, history, text, library="", may_play=()):
+            yield ("soggy", part_of_bar(raw, {"B7": ["B", "D#", "F#", "A"]}, "Eb")[1])
+
+    monkeypatch.setattr(main, "_llm", Chord())
+    events = sse_events(TestClient(main.app).post("/api/chat", json={**_signed_with_bars(), "message": message}))
+    pop_up = next(e for e in events if e["type"] == "soggy")
+    assert (pop_up["config"]["key"], pop_up["config"]["modes"], pop_up["config"]["playback"]) == ("E", [5], playback)
+    assert f"I'm playing B7 as the Mixolydian arpeggio in the key of E, {how}." in "".join(e.get("text", "") for e in events)
+
+
+def test_a_tritone_that_is_not_from_the_piece_offers_no_measure():
+    from meetthemusic.llm import ToolTurn
+    result, _, _ = analyze(scale_musicxml())
+    raw = {"notes": ["C4", "F#4"], "measures": [1]}
+    assert "measure" not in ToolTurn(result, ("play_measures", "open_soggy_notes")).run("open_soggy_notes", raw)[2][1]
+    assert "that measure again" in ToolTurn(result, ("open_soggy_notes",)).run("open_soggy_notes", raw)[2][1]
+
+
+def test_a_yes_to_the_measure_offer_plays_the_measure(monkeypatch):
+    from meetthemusic.soggynotes import accepts_measure
+    offers = ("That is a tritone! I can play that measure again so you can hear it.",
+              "Those are the same note an octave apart, I can play the measures they are in so you can hear them.")
+    assert all(accepts_measure(yes, o) for o in offers for yes in ("yes", "Yes please", "sure", "ok, play it", "play the measure"))
+    assert not accepts_measure("no thanks", offers[0]) and not accepts_measure("yes", "Do you want more detail?")
+
+    class Yes(FakeLLM):
+        async def guard(self, text, history=None):
+            return TopicVerdict(on_topic=True, reason="t", lookup=False, part_of_bar=True, soggy_pattern="interval", soggy_intervals=["minor 2"])
+
+        async def chat(self, analysis, history, message, library="", may_play=()):
+            self.may_play, self.given = may_play, library
+            yield ("play", 2, 2)
+
+    fake = Yes()
+    monkeypatch.setattr(main, "_llm", fake)
+    history = [{"role": "user", "content": "play the tritone in bar 2"}, {"role": "assistant", "content": offers[0]}]
+    events = sse_events(TestClient(main.app).post("/api/chat", json={**_signed_with_bars(), "message": "yes", "history": history}))
+    assert fake.may_play == ("play_measures",) and [e["type"] for e in events if e["type"] in ("play", "soggy")] == ["play"]
+    assert "worked out by the app" in fake.given
+
+
+def test_every_reply_the_app_writes_is_recognized_as_its_own():
+    from meetthemusic.soggynotes import app_wrote, describe_chord, part_of_bar
+    assert app_wrote(summarize_bar_modes([(1, 6)], "F", True, True)) and app_wrote(summarize_bar_modes([(1, 6)], "F", False, True, together=False))
+    assert app_wrote(describe_chord("B7", "E", 5, True)) and not app_wrote("Bar 4 has an Abmaj7.")
+    assert all(app_wrote(part_of_bar({"notes": n})[1]["say"]) for n in (["C4", "C5"], ["C4", "F#4"], ["C4", "E4", "G4"]))
+
+
+def test_go_on_after_the_mode_list_does_not_repeat_it(monkeypatch):
+    fake = FakeLLM()
+
+    async def guard(text, history=None):
+        return TopicVerdict(on_topic=True, reason="t", lookup=False, soggy_pattern="arpeggio", soggy_from_piece=True)
+
+    fake.guard = guard
+    monkeypatch.setattr(main, "_llm", fake)
+    c, body = TestClient(main.app), _signed_with_bars()
+    first = "".join(e.get("text", "") for e in sse_events(c.post("/api/chat", json={**body, "message": "is any of that modal"})))
+    history = [{"role": "user", "content": "is any of that modal"}, {"role": "assistant", "content": first}]
+    events = sse_events(c.post("/api/chat", json={**body, "message": "go on", "history": history}))
+    assert "Counting by the note" in first and fake.chat_calls == 1 and all(e["type"] != "soggy" for e in events)
+    assert "worked out by the app" in fake.last_library
+
+
+@pytest.mark.parametrize("message, key, mode", [
+    ("play the C-7 one note at a time", "Eb", 6), ("play a G minor 7 chord", "F", 2), ("play Gm7", "F", 2), ("play an a minor 7 chord", "G", 2),
+    ("play an F major 7 one note at a time", "F", 1), ("let me hear the notes of the Abmaj7", "Ab", 1), ("hear an A flat major seventh", "Ab", 1),
+    ("play a B7", "E", 5), ("play the d7", "G", 5), ("hear a D dominant 7", "G", 5),
+    ("play a D-7b5 one note at a time", "Eb", 7), ("play Dm7(b5)", "Eb", 7), ("play D minor 7 flat 5", "Eb", 7), ("play F# half diminished", "G", 7), ("hear the F♯ø7", "G", 7),
+    ("play the relative minor one note at a time", "Eb", 6), ("play the relative minor of F", "F", 6), ("play the natural minor", "Eb", 6),
+    ("play C natural minor", "Eb", 6), ("play the natural minor of D", "F", 6), ("play d natural minor", "F", 6),
+])
+def test_every_seventh_chord_and_minor_asked_for_by_name_has_its_mode(message, key, mode):
+    from meetthemusic.soggynotes import named_arpeggio
+    args = named_arpeggio(message, "Eb", False)
+    assert args and (args["key"], args["modes"]) == (key, [str(mode)])
+
+
+@pytest.mark.parametrize("message", [
+    "play a minor 7 from C", "play a major seventh", "A minor seventh from D please", "play the Bb7#5", "play a C7b9", "play C7sus4", "play a C7 flat 9",
+    "play the B7 and the Bb7", "play the interval from the root to the third of the C7", "play D Dorian over the D-7", "play bar 7", "play bars 5-7", "play the b7",
+])
+def test_other_requests_are_not_taken_for_a_seventh_chord(message):
+    from meetthemusic.soggynotes import named_arpeggio
+    assert named_arpeggio(message, "Eb", True) is None
+
+
+def test_a_question_about_a_chord_opens_nothing():
+    from meetthemusic.soggynotes import named_arpeggio
+    for message in ("why is there a B7 in bar 24?", "what is the relative minor of Eb?", "play bars 24-25, I like the B7 there"):
+        assert named_arpeggio(message, "Eb", False) is None
+
+
+@pytest.mark.parametrize("message, guess, label, how", [
+    ("play a D-7b5 one note at a time", {}, "D-7b5", "I'm playing D-7b5 as the Locrian arpeggio in the key of Eb, one note at a time."),
+    ("play an F major 7", dict(soggy_pattern="interval", soggy_intervals=["major 3"]), "Fmaj7", "I'm playing Fmaj7 as the Ionian arpeggio in the key of F, all together."),
+    ("play the relative minor of F note by note", dict(soggy_pattern="arpeggio", soggy_modes=["Aeolian"]), "D minor", "I'm playing D minor, the relative minor of F major, as the Aeolian arpeggio in the key of F, one note at a time."),
+])
+def test_a_chord_asked_for_by_name_opens_whatever_the_classifier_thought(monkeypatch, message, guess, label, how):
+    from meetthemusic.soggynotes import OPENING
+    events, note = _asked_to_play(monkeypatch, message, **guess)
+    assert [e["label"] for e in events if e["type"] == "soggy"] == [label]
+    assert "".join(e.get("text", "") for e in events).startswith(f"{OPENING}\n\n{how}\n\n") and "already told them" in note

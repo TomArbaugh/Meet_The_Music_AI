@@ -24,12 +24,15 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, ORIENTATION_PROMPT, PLAY_TOOL, VISION_PROMPT, guard_input
+from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, ORIENTATION_PROMPT, PLAY_TOOL, SOGGY_TOOL, VISION_PROMPT, guard_input
+from .soggynotes import home_major_of, part_of_bar
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOOL_ROUNDS = 4
-# ("text", str) or ("play", first_measure, last_measure)
-ChatEvent = Union[tuple[str, str], tuple[str, int, int], tuple[str]]
+# ("text", str), ("play", first_measure, last_measure), ("soggy", arguments for soggynotes.build_request),
+# ("answer", str: the whole reply, written by the app) or ("cut_off",)
+ChatEvent = Union[tuple[str, str], tuple[str, int, int], tuple[str, dict], tuple[str]]
+CHAT_TOOLS = (PLAY_TOOL, SOGGY_TOOL)
 # Models that accept the server-side `fallbacks` parameter.
 _SERVER_FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-5-1"}
 
@@ -72,6 +75,7 @@ class TopicVerdict(BaseModel):
     soggy_modes: list[str] = Field(default_factory=list)
     soggy_together: bool = False
     soggy_from_piece: bool = False  # the modes are to be found in the uploaded music, not named by the person
+    part_of_bar: bool = False  # they want to hear something in the uploaded music that is shorter than a bar
 
 
 class ChatTurn(BaseModel):
@@ -238,12 +242,13 @@ class LLM:
             return TopicVerdict(on_topic=False, reason="classifier declined")
         return message.parsed_output
 
-    async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "") -> AsyncIterator[ChatEvent]:
+    async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "",
+                   may_play: tuple[str, ...] = ("play_measures", "open_soggy_notes")) -> AsyncIterator[ChatEvent]:
         """Stream a reply. Yields ("text", str) and ("play", first, last) events, and ("cut_off",) if the model hit its
         own token cap. The length of the reply is kept by reply_limit.ReplyLimiter, not here.
 
-        A manual tool loop: when Claude calls play_measures, the range is checked against the
-        piece, a play event goes to the browser, and Claude gets a tool_result and continues.
+        A manual tool loop: a tool call is checked by ToolTurn, its event goes to the browser, and Claude gets a tool_result
+        and continues. `may_play` names the tools allowed this time.
         """
         self.budget.check()
         model = self.s.chat_model
@@ -257,6 +262,7 @@ class LLM:
         ]
         if library:  # differs per question, so it goes after the cached analysis
             system.append({"type": "text", "text": library})
+        turn = ToolTurn(analysis, may_play)
         for _round in range(MAX_TOOL_ROUNDS):
             started = time.perf_counter()
             try:
@@ -265,7 +271,7 @@ class LLM:
                     max_tokens=self.s.chat_max_tokens,
                     output_config={"effort": self.s.chat_effort},
                     system=system,
-                    tools=[PLAY_TOOL],
+                    tools=list(CHAT_TOOLS),
                     messages=messages,
                     **self._fallback_kwargs(model),
                 ) as stream:
@@ -290,18 +296,59 @@ class LLM:
             for block in final.content:
                 if block.type != "tool_use":
                     continue
-                if block.name != "play_measures":
-                    results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": True,
-                                    "content": f"Unknown tool {block.name}."})
-                    continue
-                ok, text, span = check_play_range(block.input, analysis)
-                log_event("tool_play_measures", ok=ok, input=block.input)
-                if ok and span:
-                    yield ("play", span[0], span[1])
+                ok, text, event = turn.run(block.name, block.input)
+                if event:
+                    yield event
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not ok, "content": text})
             messages.append({"role": "assistant", "content": final.content})
             messages.append({"role": "user", "content": results})
         yield ("text", "\n\n*(Stopped after several playback requests.)*")
+
+
+class ToolTurn:
+    """The tools of one reply. Only one thing may sound per reply: a second call is refused, because each one would start the music
+    again (or play over Soggy Notes)."""
+
+    def __init__(self, analysis: Analysis, may_play: tuple[str, ...]):
+        self.analysis, self.may_play, self.playing = analysis, may_play, ""
+
+    def run(self, name: str | None, raw: Any) -> tuple[bool, str, ChatEvent | None]:
+        """(ok, text for the model, event for the browser)."""
+        event: ChatEvent | None = None
+        if name not in {t["name"] for t in CHAT_TOOLS}:
+            ok, text = False, f"Unknown tool {name}."
+        elif self.playing:
+            ok, text = False, f"Not played: {self.playing} is already playing, and only one thing can play per reply. Write your answer now."
+        elif not self.may_play:
+            ok, text = False, "Not played: Soggy Notes is already playing what they asked for. Write your answer now."
+        elif name not in self.may_play:
+            ok, text = False, ("Not played: they asked for less than a whole bar, so use open_soggy_notes instead." if name == PLAY_TOOL["name"]
+                               else "Not played: they want the whole measure, so use play_measures instead.")
+        elif name == PLAY_TOOL["name"]:
+            ok, text, span = check_play_range(raw, self.analysis)
+            if ok and span:
+                event, self.playing = ("play", *span), "the music"
+        else:
+            if "play_measures" in self.may_play and isinstance(raw, dict):  # not asked about the piece, so there is no measure to offer
+                raw = {k: v for k, v in raw.items() if k != "measures"}
+            home = home_major_of(self.analysis.estimated_key)
+            what, args = part_of_bar(raw, {c.symbol: c.pitches for c in self.analysis.chords}, home[0] if home else None)
+            ok, text = bool(args), what
+            if args and not args["pattern"]:  # the same note: nothing to open, and the app has the answer
+                event, self.playing = ("answer", args["say"]), "nothing"
+            elif args:
+                event, self.playing = ("soggy", args), "Soggy Notes"
+                text = f"Soggy Notes is open and playing {what}{'' if args['modes'] else ', lowest note first'}. The app has already told them it is opening, so don't say that again. "
+                if "say" in args:
+                    text += f'It has also told them this, so don\'t repeat or contradict it: "{args["say"]}" In one or two short sentences, say where these notes are in the piece.'
+                else:
+                    if args["modes"]:
+                        text += "It has also said which key and mode the chord is played as. "
+                    text += "In a few short sentences, say what it is and where it is in the piece."
+            else:
+                text += " Tell them so in one sentence, and offer to play the whole bar instead. Don't play it unless they ask."
+        log_event("tool_play", tool=name, ok=ok, input=raw)
+        return ok, text, event
 
 
 def check_play_range(raw: Any, analysis: Analysis) -> tuple[bool, str, tuple[int, int] | None]:

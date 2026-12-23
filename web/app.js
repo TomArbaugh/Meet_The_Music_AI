@@ -153,6 +153,7 @@ function openSoggy(event) {
   let origin;
   try { origin = new URL(event.url).origin; } catch { return; }
   if (origin !== event.origin) return;
+  player.stop(); // never play the song over the pop-up
   soggy = { origin, config: event.config, started: false };
   $("soggy-title").textContent = `Soggy Notes · ${event.label}`;
   $("soggy-frame").src = event.url; // the address sets the key and pattern; playing starts when the page says it is ready
@@ -171,6 +172,7 @@ $("soggy-modal").addEventListener("pointerdown", (e) => { if (e.target === $("so
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("soggy-modal").classList.contains("hidden")) closeSoggy(); });
 function playSoggy() {
   if (!soggy) return;
+  player.stop();
   $("soggy-frame").contentWindow?.postMessage({ type: "ear-trainer:configure", ...soggy.config, play: true }, soggy.origin);
 }
 $("soggy-replay").addEventListener("click", playSoggy);
@@ -694,6 +696,7 @@ function playRange(first, last, fromTrack = false) {
   if (last == null) last = b.hi;
   if (first > last) [first, last] = [last, first];
   if (first < b.lo || last > b.hi) return `This reading has bars ${b.lo}–${b.hi}.`;
+  if (soggy) closeSoggy();
   const ok = player.play(current.playback, first, last, {
     bpm: +$("tempo").value,
     chords: $("with-chords").checked,

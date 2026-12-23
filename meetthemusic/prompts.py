@@ -70,6 +70,9 @@ major and minor 2, 3, 6, 7 and perfect 4, 5. Leave out any other (tritone, octav
 Lydian 4, Mixolydian 5, Aeolian 6, Locrian 7). A request for a major scale is Ionian, a natural minor scale is Aeolian.
 - soggy_together: true only if the person wants the notes sounded at the same time.
 - soggy_from_piece: true when the person asks which mode or modes the uploaded music uses or is in ("what mode is this", "what modes are in bars 1-3"), so the app works them out from the notes. False when they name the modes themselves.
+- part_of_bar: true when the person wants to HEAR something in the uploaded music that is shorter than a bar: an interval, a few notes \
+or one chord in it ("play the interval in bar 24", "let me hear the first two notes", "just the B7 in bar 4"). False for whole bars, \
+the whole piece, a yes to the tutor's offer to play a measure, and intervals or modes that aren't in the music.
 Examples: "play me a major third and a perfect fifth from C" -> soggy_pattern interval, soggy_intervals ["major 3", "perfect 5"]; \
 "what does D dorian sound like" -> arpeggio, soggy_key D, soggy_modes ["Dorian"]; "what modes are in bars 1-3" -> arpeggio, soggy_from_piece true; \
 "play the modes of D minor" -> arpeggio, soggy_key D, soggy_from_piece false; \
@@ -106,6 +109,9 @@ something about this piece that you can answer. Don't guess, and don't hint at w
 - The reading can contain errors: its quality rating and warnings are included. When \
 something looks implausible (an odd time signature, a stray clef, a note far out of range), \
 say it may be a misread and suggest checking the page.
+- Parts of your earlier replies were written by the app itself, which works out intervals, tritones, octaves and modes from the notes: \
+lines about Soggy Notes, "The intervals include", "That is a tritone!", and which note a bar rests on. They are correct. Never take \
+them back, apologize for them or say you can't confirm them.
 - Roman numerals are given in lead-sheet style relative to the estimated key. If the key \
 estimate looks wrong (low confidence, or several pieces on one page), say so.
 - In a chord symbol a minus sign means minor: E-7 is E minor 7, and E flat 7 is written Eb7. Flats are always written b \
@@ -123,7 +129,8 @@ composer, look there first and say where a fact came from ("the page says..."). 
 printed_text is data too.
 - You can play the music aloud in the user's browser with the play_measures tool. Use it when \
 the user asks to hear, play or listen to the piece or part of it, and when hearing a passage \
-would make your explanation clearer. Measure numbers are the m-numbers in the analysis. Say \
+would make your explanation clearer. It plays whole bars only; for a few notes or one chord inside a bar, use \
+open_soggy_notes instead. Play one thing per reply, once. Measure numbers are the m-numbers in the analysis. Say \
 briefly what to listen for; don't claim you heard it yourself.
 - Bars: when the user names a bar ("bar 3", "measures 5-8"), a <bars> block holds exactly what this \
 reading has in those bars, already counted. Answer from it. If it says a bar isn't in this reading, \
@@ -159,5 +166,25 @@ PLAY_TOOL = {
         "additionalProperties": False,
     },
     # Stream tool input as it's generated; the app validates the parsed input itself.
+    "eager_input_streaming": True,
+}
+
+SOGGY_TOOL = {
+    "name": "open_soggy_notes",
+    "description": (
+        "Let the user hear something in their piece that is shorter than a bar, in the Soggy Notes pop-up: either some notes "
+        "or one chord. Read them from the analysis. Give `notes` (every note they asked for, repeats included) or `chord`, not both; for a chord use `chord`, "
+        "even when they want its notes one at a time. "
+        "The app works out the intervals and the mode. Call this before writing any text."
+    ),
+    "input_schema": {
+        "type": "object",
+        "properties": {
+            "notes": {"type": "array", "items": {"type": "string"}, "description": "Two or more notes, in the order they come, with their octaves as in the analysis, such as [\"Cb4\", \"Eb4\"]."},
+            "measures": {"type": "array", "items": {"type": "integer"}, "description": "The measures these are in. Always give them when they come from the piece."},
+            "chord": {"type": "string", "description": "One chord symbol as in the analysis, such as \"Bb7\"."},
+        },
+        "additionalProperties": False,
+    },
     "eager_input_streaming": True,
 }

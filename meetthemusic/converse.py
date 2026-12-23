@@ -25,8 +25,8 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .llm import MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, Orientation, TopicVerdict, VisionReading, check_play_range
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, ORIENTATION_PROMPT, PLAY_TOOL, VISION_PROMPT, guard_input
+from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, Orientation, ToolTurn, TopicVerdict, VisionReading
+from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, ORIENTATION_PROMPT, VISION_PROMPT, guard_input
 
 NAME = "The AI model"
 
@@ -58,9 +58,8 @@ def _schema_tool(name: str, description: str, model: type[BaseModel]) -> dict[st
     return {"toolSpec": {"name": name, "description": description, "inputSchema": {"json": model.model_json_schema()}}}
 
 
-def _play_tool() -> dict[str, Any]:
-    return {"toolSpec": {"name": PLAY_TOOL["name"], "description": PLAY_TOOL["description"],
-                         "inputSchema": {"json": PLAY_TOOL["input_schema"]}}}
+def _chat_tools() -> list[dict[str, Any]]:
+    return [{"toolSpec": {"name": t["name"], "description": t["description"], "inputSchema": {"json": t["input_schema"]}}} for t in CHAT_TOOLS]
 
 
 def _first_json_object(text: str) -> Any:
@@ -194,8 +193,9 @@ class ConverseLLM:
         except Exception as exc:  # noqa: BLE001
             put(("error", exc))
 
-    async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "") -> AsyncIterator[ChatEvent]:
-        """Stream a reply with the same play_measures tool loop as llm.LLM.chat."""
+    async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "",
+                   may_play: tuple[str, ...] = ("play_measures", "open_soggy_notes")) -> AsyncIterator[ChatEvent]:
+        """Stream a reply with the same tool loop as llm.LLM.chat."""
         self.budget.check()
         model = self.s.converse_chat_model
         context = json.dumps(analysis.model_dump(mode="json", exclude_none=True), indent=1)
@@ -206,10 +206,11 @@ class ConverseLLM:
             system.append({"text": library})
         loop = asyncio.get_running_loop()
 
+        turn = ToolTurn(analysis, may_play)
         for _round in range(MAX_TOOL_ROUNDS):
             kwargs = {"modelId": model, "system": system, "messages": messages,
                       "inferenceConfig": {"maxTokens": self.s.converse_max_tokens},
-                      "toolConfig": {"tools": [_play_tool()]}}
+                      "toolConfig": {"tools": _chat_tools()}}
             queue: asyncio.Queue = asyncio.Queue()
             cancelled = threading.Event()
             started = time.perf_counter()
@@ -268,13 +269,9 @@ class ConverseLLM:
                     tool_input = None
                 assistant_content.append({"toolUse": {"toolUseId": tool["id"], "name": tool["name"],
                                                       "input": tool_input if isinstance(tool_input, dict) else {}}})
-                if tool["name"] != PLAY_TOOL["name"]:
-                    ok, text, span = False, f"Unknown tool {tool['name']}.", None
-                else:
-                    ok, text, span = check_play_range(tool_input, analysis)
-                log_event("tool_play_measures", ok=ok, input=tool_input)
-                if ok and span:
-                    yield ("play", span[0], span[1])
+                ok, text, event = turn.run(tool["name"], tool_input)
+                if event:
+                    yield event
                 results.append({"toolResult": {"toolUseId": tool["id"], "content": [{"text": text}],
                                                "status": "success" if ok else "error"}})
             messages.append({"role": "assistant", "content": assistant_content})

@@ -31,6 +31,7 @@ Restart the server after you change `.env`.
 - **Bar controls:** play the whole piece, or bars *n*–*k*, from the now-playing bar at the bottom of the page.
 - **Typed commands:** in chat, type `play measure 5`, `play bars 9-12`, `play the 3rd bar` or `play from bar 8 to the end`. These play instantly and don't use Claude.
 - **Ask Claude:** other requests ("let me hear the bridge") go to Claude, which can start playback with its `play_measures` tool.
+- **Less than a bar:** a few notes or one chord from the piece ("play the interval in bar 24") open in Soggy Notes instead, through the `open_soggy_notes` tool. The app works out the interval from the notes. Three or more notes are played one by one against the lowest (the root), listed that way in the reply, with the mode they fit best. A plain seventh chord plays as its mode's arpeggio (major 7 is Ionian, 7 is Mixolydian, minor 7 is Dorian, minor 7♭5 is Locrian; the relative or natural minor is Aeolian), all together or one note at a time. An octave or a tritone isn't opened; the reply offers the measure instead. Only one thing plays per reply, and opening Soggy Notes stops the song.
 
 The playback voice is a small electric-piano synth. It plays what the app *read*, so hearing it is also a quick way to catch misread notes.
 

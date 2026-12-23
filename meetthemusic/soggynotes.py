@@ -42,6 +42,25 @@ def asked_separate(message: str) -> bool:
     return bool(_SEPARATE.search(message))
 
 
+_OFFER = re.compile(r"I can play (?:that|those|the) measures?(?:\(s\))?\b.{0,20}so you can hear (?:it|them)\.\s*$")
+_YES = re.compile(r"^\W*(?:yes|yeah|yep|yup|sure|ok|okay|please|go ahead|do it|play (?:it|them|that|those|the measures?))\b", re.I)
+_APP_WROTE = ("The intervals include:", "That is a tritone!", "Those are the same note", "The player is sounding the arpeggios of those modes", " arpeggio in the key of ")
+
+
+def accepts_measure(message: str, last_reply: str) -> bool:
+    """A yes to the app's own offer to play the measure an octave or a tritone is in."""
+    return bool(_OFFER.search(last_reply) and _YES.search(message))
+
+
+def app_wrote(reply: str) -> bool:
+    """Whether the app worked out (part of) this reply from the notes, so the chat model doesn't take it back as its own guess."""
+    return any(words in reply for words in _APP_WROTE)
+
+
+def describe_chord(title: str, key: str, mode: int, together: bool) -> str:
+    return f"I'm playing {title} as the {MODE_NAMES[mode - 1]} arpeggio in the key of {key}, {'all together' if together else 'one note at a time'}."
+
+
 def modes_named(message: str) -> list[int]:
     """The modes the person actually wrote, in the order they wrote them: names ("Dorian"), or "mode 4" / "modes 1, 4 and 5"."""
     found: list[tuple[int, int]] = [(m.start(), i + 1) for i, name in enumerate(MODE_NAMES) for m in re.finditer(rf"\b{name}\b", message, re.I)]
@@ -272,6 +291,222 @@ def clean_interval(raw: str) -> str | None:
         return None
     kind, size = m.group(1).lower(), int(m.group(2))
     return f"{kind}-{size}" if size in INTERVAL_KINDS[kind] else None
+
+
+# Said by the app itself whenever something shorter than a bar is asked for.
+OPENING = "Let me open Soggy Notes so you can hear it and play around with the key."
+_BY_HALF_STEPS = {1: "minor-2", 2: "major-2", 3: "minor-3", 4: "major-3", 5: "perfect-4", 7: "perfect-5", 8: "minor-6", 9: "major-6", 10: "minor-7", 11: "major-7"}
+# Soggy Notes plays the 1-3-5-7 chord of each mode, so a seventh chord is the mode it belongs to.
+_CHORD_MODES = ((re.compile(r"(?:maj|ma|M|Δ|\^)7|Δ"), 1), (re.compile(r"7"), 5), (re.compile(r"(?:-|m|min|mi)7"), 2),
+                (re.compile(r"ø7?|(?:-|m|min|mi)7\(?b5\)?"), 7))
+
+
+_COUNT = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh")
+_NTH = {2: "2nd", 3: "3rd", 4: "4th", 5: "5th", 6: "6th", 7: "7th"}
+
+
+def _read_note(raw: Any) -> tuple[str, int | None] | None:
+    """"Cb4" -> ("Cb", its height in half steps); the height is None when no octave is given."""
+    m = re.fullmatch(r"([A-G])(##?|bb?)?(-?\d)?", str(raw).strip().replace("♯", "#").replace("♭", "b"))
+    if not m:
+        return None
+    signs = m[2] or ""  # Cb4 is written in octave 4 but sounds below C4, so the height isn't taken from the pitch class
+    return m[1] + signs, int(m[3]) * 12 + _LETTER[m[1]] + signs.count("#") - signs.count("b") if m[3] else None
+
+
+def _interval_name(low: str, high: str) -> str:
+    """"minor 3rd"; and when the notes are spelled as another size, "minor 6th by ear, written as a 5th"."""
+    size = ("CDEFGAB".index(high[0]) - "CDEFGAB".index(low[0])) % 7 + 1
+    steps = (_pc(high) - _pc(low)) % 12
+    if steps == 6:
+        return "tritone"
+    kind, number = _BY_HALF_STEPS[steps].split("-")
+    name = f"{kind} {_NTH[int(number)]}"
+    return name if size == int(number) or size not in _NTH else f"{name} by ear, written as a {_NTH[size]}"
+
+
+def best_mode(root: str, notes: list[str], home: str | None) -> tuple[str, int, str, list[str]]:
+    """The mode on `root` that holds the most of `notes`: (its name, its number, its major key, any others that fit as well).
+    When several fit equally, the one nearest the song's own key wins (fewest sharps or flats apart)."""
+    wanted = {_pc(n) for n in notes}
+    around = [0, 7, 2, 9, 4, 11, 6, 1, 8, 3, 10, 5]  # the circle of fifths
+    found = []
+    for n in range(1, 8):
+        parent = major_key(_spell(_letter_up(root, 1 - n), (_pc(root) - DEGREE_STEPS[n - 1]) % 12))
+        fits = len(wanted & {(_pc(parent) + step) % 12 for step in DEGREE_STEPS})
+        apart = (around.index(_pc(parent)) - around.index(_pc(home or parent))) % 12
+        found.append((-fits, min(apart, 12 - apart), n, parent))
+    found.sort()
+    names = [mode_names_in(parent, [n])[0] for _, _, n, parent in found]
+    return names[0], found[0][2], found[0][3], [name for name, f in zip(names[1:], found[1:]) if f[0] == found[0][0]]
+
+
+def _several_notes(notes: list[str], heights: list[int | None], home: str | None) -> tuple[str, dict[str, Any] | None]:
+    """Three or more notes: each one is played against the lowest (the root), and the app itself says that is what it is doing."""
+    at = heights.index(min(heights)) if None not in heights else 0  # with no octaves (a chord symbol) the first is the root
+    root, names, intervals, lines = notes[at], [notes[at]], [], []
+    repeats = False
+    for i, note in enumerate(notes):
+        if i == at or _pc(note) in {_pc(n) for n in names}:
+            repeats = repeats or i != at and _pc(note) == _pc(root) and heights[i] != heights[at]
+            continue
+        names.append(note)
+        steps = (_pc(note) - _pc(root)) % 12
+        wide = heights[i] is not None and heights[i] - heights[at] > 12
+        missing = "" if steps != 6 else " (Soggy Notes can't play this one)"
+        lines.append(f"- Root to {_COUNT[len(lines)]} harmony: {root} to {note}, {_interval_name(root, note)}{', plus an octave' if wide else ''}{missing}")
+        if steps != 6:
+            intervals.append(_BY_HALF_STEPS[steps])
+    if len(intervals) > MAX_ITEMS or not intervals:
+        return "Soggy Notes can't play that set of notes.", None
+    mode, number, parent, others = best_mode(root, names, home)
+    inside = sum((_pc(n) - _pc(parent)) % 12 in DEGREE_STEPS for n in names)
+    fit = f"Together, these notes fit best into **{mode}**, mode {number} of {parent} major."
+    if inside < len(names):
+        fit += f" {inside} of the {len(names)} notes are in it."
+    elif others:
+        kinds = [name.split()[1] for name in others]
+        fit += (f" They also fit {' and '.join(kinds)}" if len(kinds) < 3 else " So few notes fit other modes too") + (f"; I chose the one closest to this song's key, {home} major." if home else ".")
+    say = (f"Soggy Notes plays two notes at a time, so I'm playing each note against the root, {root}{' (the lowest note)' if None not in heights else ''}. The intervals include:\n"
+           + "\n".join(lines) + (f"\n\n{root} also comes back in another octave, which I left out." if repeats else "") + f"\n\n{fit}")
+    title = f"{root} to {', '.join(names[1:])}"
+    return f"each note against the root: {title}", {"pattern": "interval", "key": _soggy_note(root), "intervals": intervals, "modes": [], "title": title, "say": say}
+
+
+def _tritone(raw: dict[str, Any]) -> dict[str, Any]:
+    """Soggy Notes has no tritone, so nothing opens: this is the whole reply."""
+    count = _measure_count(raw)
+    offer = f"I can play {'that measure' if count == 1 else 'those measures'} again so you can hear it." if count else "Soggy Notes doesn't have that one, so I can't play it on its own."
+    return {"pattern": "", "say": f"That is a tritone! {offer}"}
+
+
+def _measure_count(raw: dict[str, Any]) -> int:
+    measures = raw.get("measures")
+    return len(set(measures)) if isinstance(measures, list) and all(isinstance(m, int) for m in measures) else 0
+
+
+def _arpeggio(root: str, mode: int, title: str) -> dict[str, Any]:
+    """The arpeggio of the mode on `root`: B, mode 5 -> Mixolydian in the key of E."""
+    key = major_key(_spell(_letter_up(root, 1 - mode), (_pc(root) - DEGREE_STEPS[mode - 1]) % 12))
+    return {"pattern": "arpeggio", "key": key, "intervals": [], "modes": [str(mode)], "title": title}
+
+
+def _seventh_chord(symbol: str, home: str | None = None) -> dict[str, Any] | None:
+    """A plain seventh chord as the arpeggio of the mode it belongs to: major 7 Ionian, 7 Mixolydian, minor 7 Dorian, minor 7b5
+    Locrian. The minor 7 on the relative minor of `home` (the song's major key) is Aeolian: C-7 in Eb. Its notes are the same."""
+    m = re.fullmatch(r"([A-G][#b]?)([^/]*)(?:/[A-G][#b]?)?", symbol)
+    mode = next((n for kind, n in _CHORD_MODES if m and kind.fullmatch(m[2])), None)
+    if not mode:
+        return None
+    if mode == 2 and home and _pc(m[1]) == (_pc(home) + 9) % 12:
+        mode = 6
+    return _arpeggio(m[1], mode, m[1] + m[2])
+
+
+# A seventh chord as people write or say it: "C-7", "Cmaj7", "a D minor 7 flat 5", "F# half diminished". Small letters count too,
+# except where they are likelier something else: "a minor 7" (an interval) and "b7" (a flat seventh).
+_ROOT = r"(?<![\w#])(?P<root>[A-G]|[c-g]|(?<=\b[Aa]n )a|b(?=b?[ -]?(?:-|m|[Mm]aj|half|Δ|ø)|b7))(?P<sign>[#b]|[ -](?:flat|sharp)\b)?"
+_7TH = r"(?:7(?:th)?|(?i:seventh))"
+_MINOR_7 = rf"[ -]*(?:-|m|(?i:minor|min|mi))[ -]*{_7TH}"
+_SAID_CHORD = re.compile(
+    rf"{_ROOT}(?:(?P<m7b5>{_MINOR_7}[ -]*\(?(?:b5|(?i:flat)[ -]*(?:5|(?i:five|fifth)))\)?|[ -]*(?:ø7?|(?i:half[ -]*dim(?:inished)?)(?:[ -]*{_7TH})?))"
+    rf"|(?P<m7>{_MINOR_7})|(?P<maj7>[ -]*(?:(?:M|\^|(?i:major|maj|ma))[ -]*{_7TH}|Δ7?))|(?P<dom>7| (?i:dominant)(?: {_7TH})?| {_7TH}))"
+    r"(?![\w#+]|[ (]*[b#]\d| *(?:flat|sharp|sus|alt)\b| +(?:from|above|below|up|down|interval)\b)")
+_MINOR_SCALE = re.compile(r"\b(?:relative|natural)[ -]minor\b", re.I)
+_NAMED = r"(?P<root>[A-G]|[b-g](?=[#b]?\b)|(?<=\b[Aa]n )a)(?P<sign>[#b]|[ -](?:flat|sharp)\b)?(?![\w#])"
+_NATURAL_ON = re.compile(rf"(?<![\w#]){_NAMED} (?i:natural[ -]minor)\b|\b(?i:natural[ -]minor)(?: scale| arpeggio| chord)? (?:of|in|on|from|starting on) {_NAMED.replace('<root>', '<root2>').replace('<sign>', '<sign2>')}")
+_RELATIVE_OF = re.compile(rf"\b(?i:relative[ -]minor)(?: scale| arpeggio| chord)? (?:of|to|for|in) (?:the key of )?{_NAMED}(?! ?(?:-|m\b|minor))")
+_TO_HEAR = re.compile(r"\b(?:play|hear|listen to|sound(?:s|ed)?|arpeggiate)\b", re.I)
+_RIGHT_BEFORE = re.compile(r"\b(?:play|hear|listen to|arpeggiate)(?: me| us)?(?: just| only)?(?: (?:the )?(?:notes|arpeggio|sound) (?:of|in|for))?(?: the| an?| that| this)?(?: chord)? *$", re.I)
+_PART_OF_CHORD = re.compile(r"\b(?:intervals?|root|thirds?|fifths?|tritones?|octaves?)\b", re.I)
+
+
+def _chord_root(letter: str, sign: str | None) -> str:
+    sign = (sign or "").strip(" -").lower()
+    return letter.upper() + {"flat": "b", "sharp": "#"}.get(sign, sign)
+
+
+def named_arpeggio(message: str, home: str | None, wants_to_hear: bool) -> dict[str, Any] | None:
+    """The one seventh chord, relative minor or natural minor that the message asks to hear, as part_of_bar's arguments. Read here
+    from the person's own words, so that it is never another chord or key. `home`: the song's major key. `wants_to_hear`: the
+    classifier saw a request to play something small; without it, the chord must come right after "play" or "hear"."""
+    if asks_about_modes(message):
+        return None  # they name the mode themselves
+    text = message.replace("♭", "b").replace("♯", "#")
+    if _MINOR_SCALE.search(text):
+        if not wants_to_hear and not _TO_HEAR.search(text):
+            return None
+        if m := _NATURAL_ON.search(text):
+            root = _chord_root(m["root"] or m["root2"], m["sign"] or m["sign2"])
+            return _arpeggio(root, 6, f"{root} natural minor")
+        of = _RELATIVE_OF.search(text)
+        major = major_key(_chord_root(of["root"], of["sign"])) if of else home
+        if not major:
+            return None
+        root = degree_name(major, 6)
+        return _arpeggio(root, 6, f"{root} natural minor" if re.search(r"natural", text, re.I) else f"{root} minor, the relative minor of {major} major,")
+    found = list(_SAID_CHORD.finditer(text))
+    kinds = {"m7b5": "-7b5", "m7": "-7", "maj7": "maj7", "dom": "7"}
+    chords = {_chord_root(m["root"], m["sign"]) + next(kinds[k] for k in kinds if m[k]) for m in found}
+    if len(chords) != 1 or _PART_OF_CHORD.search(_SAID_CHORD.sub(" ", text)):
+        return None
+    if not wants_to_hear and not _RIGHT_BEFORE.search(text[:found[0].start()]):
+        return None
+    args = _seventh_chord(chords.pop(), home)
+    return {**args, "separate": True} if args and re.search(r"\bnotes (?:of|in|from)\b", text, re.I) else args  # "the notes of the B7"
+
+
+def _soggy_note(note: str) -> str:
+    return CHROMATIC[_pc(note)] if len(note) > 2 else note
+
+
+def part_of_bar(raw: Any, chords: dict[str, list[str]] | None = None, home: str | None = None) -> tuple[str, dict[str, Any] | None]:
+    """Notes or one chord from the piece, as Soggy Notes can play them: (text for the chat model, arguments for build_request), or
+    (what is wrong, None). Everything is worked out here from the notes, never taken from the model. "say" is text the app
+    writes in the reply itself; with no pattern, that text is the whole reply and nothing opens. `chords`: symbol -> its notes."""
+    raw = raw if isinstance(raw, dict) else {}
+    notes, chord = raw.get("notes"), raw.get("chord")
+    if isinstance(notes, list) and notes:
+        found = [_read_note(n) for n in notes]
+        if not 2 <= len(found) <= 24 or not all(found):
+            return "Give two or more notes, such as [\"Cb4\", \"Eb4\"].", None
+        names, heights = [n for n, _ in found], [h for _, h in found]
+        different = list({_pc(n): n for n in reversed(names)}.values())
+        if len(different) == 1:
+            count = _measure_count(raw)
+            same = "the same note" if len(set(heights)) == 1 and None not in heights else "the same note an octave apart"
+            where = "measure they are" if count == 1 else "measures they are" if count > 1 else "measure(s) they are"
+            return same, {"pattern": "", "say": f"Those are {same}, I can play the {where} in so you can hear them."}
+        spelled = {_pc(n) for n in names}
+        for symbol, members in (chords or {}).items():  # all the notes of one of the piece's seventh chords: that chord, note by note
+            if len(spelled) == 4 and all(map(_read_note, members)) and {_pc(_read_note(n)[0]) for n in members} == spelled and (args := _seventh_chord(symbol, home)):
+                return f"the notes of the chord {args['title']}", {**args, "separate": True}
+        if len(names) > 2:
+            if len(different) == 2 and (_pc(different[0]) - _pc(different[1])) % 12 == 6:
+                return "a tritone", _tritone(raw)
+            return _several_notes(names, heights, home)
+        first = next(i for i, n in enumerate(names) if _pc(n) == _pc(names[0]))
+        second = next(i for i, n in enumerate(names) if _pc(n) != _pc(names[0]))
+        if None not in heights and heights[second] < heights[first]:
+            first, second = second, first
+        low, high = names[first], names[second]
+        interval = _BY_HALF_STEPS.get((_pc(high) - _pc(low)) % 12)
+        if not interval:
+            return "a tritone", _tritone(raw)
+        what = f"{low} to {high} ({_interval_name(low, high)})"
+        return what, {"pattern": "interval", "key": _soggy_note(low), "intervals": [interval], "modes": [], "title": what}
+    if isinstance(chord, str) and chord.strip():
+        symbol = chord.strip().replace("♯", "#").replace("♭", "b")
+        m = re.fullmatch(r"([A-G][#b]?)([^/]*)(?:/[A-G][#b]?)?", symbol)
+        if args := _seventh_chord(symbol, home):
+            return f"the chord {args['title']}", args
+        members = [_read_note(n) for n in (chords or {}).get(symbol, [])]
+        if m and len(members) > 2 and all(members):  # another kind of chord: its notes, one by one against its root
+            names = sorted((n for n, _ in members), key=lambda n: _pc(n) != _pc(m[1]))
+            if _pc(names[0]) == _pc(m[1]):
+                return _several_notes(names, [None] * len(names), home)
+        return f"{symbol[:20]} isn't a chord in this reading that Soggy Notes can play.", None
+    return "Give either the notes or one chord.", None
 
 
 def build_request(pattern: str, key: str, intervals: list[str], modes: list[str], together: bool, base_url: str,

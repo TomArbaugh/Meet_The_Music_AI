@@ -41,7 +41,7 @@ class FakeLLM:
         self.guard_saw = (text, history)
         return TopicVerdict(on_topic=self.on_topic, reason="test", lookup=self.lookup, search_query=self.search_query)
 
-    async def chat(self, analysis, history, message, library=""):
+    async def chat(self, analysis, history, message, library="", may_play=()):
         self.chat_calls += 1
         self.last_library = library
         yield ("text", "The key is ")
@@ -241,7 +241,7 @@ def test_a_long_chat_reply_ends_with_a_whole_sentence_and_its_note_is_not_sent_b
     from meetthemusic.reply_limit import GO_ON
 
     class Long(FakeLLM):
-        async def chat(self, analysis, history, message, library=""):
+        async def chat(self, analysis, history, message, library="", may_play=()):
             self.history, self.finished = history, False
             for _ in range(400):
                 yield ("text", "The Db in bar 4 is borrowed ")
@@ -261,7 +261,7 @@ def test_a_chat_reply_the_model_cut_short_still_ends_with_a_whole_sentence(monke
     from meetthemusic.reply_limit import GO_ON
 
     class Cut(FakeLLM):
-        async def chat(self, analysis, history, message, library=""):
+        async def chat(self, analysis, history, message, library="", may_play=()):
             yield ("text", "Mostly no. The clearest example is Db in bars 4 and")
             yield ("cut_off",)
 

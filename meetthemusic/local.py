@@ -21,9 +21,9 @@ from pydantic import BaseModel, ValidationError
 from .analysis import Analysis
 from .config import Settings
 from .errors import AppError, ErrorCode
-from .llm import MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, TopicVerdict, VisionReading, check_play_range
+from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, ToolTurn, TopicVerdict, VisionReading
 from .logging_setup import log_event
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, PLAY_TOOL, VISION_PROMPT, guard_input
+from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, VISION_PROMPT, guard_input
 
 NAME = "The local model"
 
@@ -46,9 +46,8 @@ def map_ollama_error(exc: Exception, settings: Settings, model: str = "") -> App
     return AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't be reached.", {"error_type": type(exc).__name__})
 
 
-def _tool_spec() -> dict[str, Any]:
-    return {"type": "function", "function": {"name": PLAY_TOOL["name"], "description": PLAY_TOOL["description"],
-                                             "parameters": PLAY_TOOL["input_schema"]}}
+def _chat_tools() -> list[dict[str, Any]]:
+    return [{"type": "function", "function": {"name": t["name"], "description": t["description"], "parameters": t["input_schema"]}} for t in CHAT_TOOLS]
 
 
 class OllamaLLM:
@@ -115,8 +114,9 @@ class OllamaLLM:
             return TopicVerdict(on_topic=False, reason="classifier gave no verdict")
         return result  # type: ignore[return-value]
 
-    async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "") -> AsyncIterator[ChatEvent]:
-        """Stream a reply with the same play_measures tool loop as llm.LLM.chat."""
+    async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "",
+                   may_play: tuple[str, ...] = ("play_measures", "open_soggy_notes")) -> AsyncIterator[ChatEvent]:
+        """Stream a reply with the same tool loop as llm.LLM.chat."""
         model = self.s.ollama_chat_model
         context = json.dumps(analysis.model_dump(mode="json", exclude_none=True), indent=1)
         messages: list[dict[str, Any]] = [
@@ -124,8 +124,9 @@ class OllamaLLM:
             *({"role": t.role, "content": t.content} for t in history),
             {"role": "user", "content": message},
         ]
+        turn = ToolTurn(analysis, may_play)
         for _round in range(MAX_TOOL_ROUNDS):
-            body = {"model": model, "messages": messages, "stream": True, "tools": [_tool_spec()],
+            body = {"model": model, "messages": messages, "stream": True, "tools": _chat_tools(),
                     "options": self._options(self.s.ollama_max_tokens)}
             started = time.perf_counter()
             text_parts: list[str] = []
@@ -169,12 +170,8 @@ class OllamaLLM:
                         args = json.loads(args)
                     except json.JSONDecodeError:
                         args = None
-                if name != PLAY_TOOL["name"]:
-                    ok, text, span = False, f"Unknown tool {name}.", None
-                else:
-                    ok, text, span = check_play_range(args, analysis)
-                log_event("tool_play_measures", ok=ok, input=args)
-                if ok and span:
-                    yield ("play", span[0], span[1])
+                ok, text, event = turn.run(name, args)
+                if event:
+                    yield event
                 messages.append({"role": "tool", "tool_name": name, "content": text})
         yield ("text", "\n\n*(Stopped after several playback requests.)*")
