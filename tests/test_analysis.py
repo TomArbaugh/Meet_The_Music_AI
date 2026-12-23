@@ -83,3 +83,28 @@ def test_playback_timings():
     assert len(g7) == 4 and all(e[1] == 2.0 for e in g7)  # G7 lasts to the barline
     assert all(48 <= e[2] <= 76 for e in chords)
     assert result.first_measure == 1 and result.last_measure == 4
+
+
+def _one_note_bars(bars: str) -> str:
+    return ('<?xml version="1.0"?><score-partwise version="4.0"><part-list><score-part id="P1"><part-name>x</part-name></score-part></part-list><part id="P1">'
+            + bars + "</part></score-partwise>")
+
+
+def test_a_chord_under_a_whole_note_held_over_from_the_bar_before_is_played():
+    whole = '<note><pitch><step>G</step><octave>4</octave></pitch><duration>4</duration>{tie}<type>whole</type></note>'
+    time = "<attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time></attributes>"
+    xml = _one_note_bars(f'<measure number="1">{time}{whole.format(tie='<tie type="start"/>')}</measure>'
+                         f'<measure number="2">{whole.format(tie='<tie type="stop"/><tie type="start"/>')}</measure>'
+                         f'<measure number="3">{whole.format(tie='<tie type="stop"/>')}</measure>')
+    _, _, playback = analyze(xml, chord_symbols=[(1, ["C"]), (2, ["E7"]), (3, ["A-7", "D7"])])
+    assert [(e[0], e[1]) for e in playback.events if e[3] == 0] == [(0, 12)]  # still one long note
+    assert sorted({(e[0], e[1]) for e in playback.events if e[3] == 1}) == [(0, 4), (4, 4), (8, 2), (10, 2)]
+
+
+@pytest.mark.parametrize("symbol, notes", [
+    ("Cmaj9", "C E G B D"), ("CMaj7", "C E G B"), ("Cma7", "C E G B"), ("CΔ7", "C E G B"), ("CΔ", "C E G B"), ("C7(b9)", "C E G Bb Db"), ("Dm7(b5)", "D F Ab C"),
+    ("Cm(maj7)", "C Eb G B"), ("C-maj7", "C Eb G B"), ("C6/9", "C E G A D"), ("C+7", "C E G# Bb"), ("G7+5", "G B D# F"), ("C7#5", "C E G# Bb"), ("C-7/Bb", "Bb C Eb G"),
+])
+def test_chord_spellings_that_used_to_be_silent_or_wrong(symbol, notes):
+    from meetthemusic.analysis import chord_info
+    assert chord_info(symbol, 1, None)[0].pitches == notes.split()

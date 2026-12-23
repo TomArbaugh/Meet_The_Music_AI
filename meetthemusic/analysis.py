@@ -125,9 +125,6 @@ def build_playback(score: stream.Score, solo: bool = False) -> Playback:
         for el in merged.recurse().notes:
             start = float(el.getOffsetInHierarchy(merged))
             if isinstance(el, harmony.ChordSymbol):
-                m = el.getContextByClass(stream.Measure)
-                bar_end = float(m.getOffsetInHierarchy(merged) + m.duration.quarterLength) if m else start + 4
-                chord_marks.append((start, el, bar_end))
                 continue
             dur = float(el.duration.quarterLength)
             if dur <= 0:  # grace notes
@@ -135,6 +132,12 @@ def build_playback(score: stream.Score, solo: bool = False) -> Playback:
             begin = at(start)
             for p in el.pitches:
                 played[-1].append((begin, at(start + dur, end=True) - begin, int(p.midi)))
+        # Chord symbols are timed on the part as written: joining tied notes empties a bar whose only note is held over from the
+        # bar before, and an empty bar has no length, so its chord would be silent.
+        for cs in part.recurse().getElementsByClass(harmony.ChordSymbol):
+            start = float(cs.getOffsetInHierarchy(part))
+            m = cs.getContextByClass(stream.Measure)
+            chord_marks.append((start, cs, float(m.getOffsetInHierarchy(part) + m.duration.quarterLength) if m else start + 4))
         # A chord symbol sounds until the next one, or the end of its bar.
         chord_marks.sort(key=lambda c: c[0])
         for i, (start, cs, bar_end) in enumerate(chord_marks):
@@ -229,12 +232,18 @@ def _key_sig_text(sharps: int) -> str:
 
 def normalize_chord_symbol(symbol: str) -> str:
     """Printed symbols → music21 figures: ♭/♯ glyphs, a minus sign after the root means minor (A-7 is Am7), and a flat root written 'b' → '-'."""
-    s = symbol.strip().replace("♭", "b").replace("♯", "#").replace("Δ", "maj7")
+    s = symbol.strip().replace("♭", "b").replace("♯", "#").replace("Δ7", "maj7").replace("Δ", "maj7")
+    s = re.sub(r"\((maj7|[b#+]\d+(?:[b#+]\d+)*)\)", r"\1", s, flags=re.I)  # C7(b9) → C7b9, Cm(maj7) → Cmmaj7
+    s = re.sub(r"(?<=.)(?:Maj|MAJ|MA|Ma|ma(?!j))(?=\d)", "maj", s)  # CMaj7, CMA7, Cma7 → Cmaj7
+    s = re.sub(r"^([A-G][#b]?)6/9", r"\g<1>6add9", s)  # not a slash bass
+    s = re.sub(r"^([A-G][#b]?)69$", r"\g<1>6add9", s)
     s = re.sub(r"ø7?", "m7b5", s)  # half-diminished: Fø7 / Fø → Fm7b5
     s = s.replace("°", "dim")  # diminished: C°7 → Cdim7
     s = re.sub(r"^([A-G][#b]?)o(?=\d|/|$)", r"\1dim", s)  # diminished written with a small o: F#o7 → F#dim7, Co → Cdim
     s = re.sub(r"^([A-G][#b]?)-", r"\1m", s)  # lead-sheet minor: A-7 → Am7, Bb-7 → Bbm7, F#-7 → F#m7, F- → Fm. Done before flats become "-".
-    s = re.sub(r"\+(?=\d)", "#", s)  # G7+5 → G7#5
+    s = re.sub(r"(?<=\d)\+(?=\d)", "#", s)  # G7+5 → G7#5, but C+7 is an augmented seventh
+    s = re.sub(r"maj(?=9|11|13)", "M", s)  # the only spelling music21 has for these
+    s = re.sub(r"^([A-G][#b]?)(?:m|min)maj7", r"\1mM7", s)
     s = s.replace("+", "aug")  # C+ → Caug
     if len(s) >= 2 and s[0] in "ABCDEFG" and s[1] == "b":
         s = s[0] + "-" + s[2:]
