@@ -45,6 +45,7 @@ class Analysis(BaseModel):
     chords: list[ChordInfo] = []
     chords_aligned: bool = False
     measure_text: list[str] = []
+    lower_staves: list[str] = []  # the staves under the top one (the piano of a solo page, the left hand of a piano page), bar by bar with the beat of each note
     rotation_applied: int = 0
     warnings: list[str] = []
 
@@ -68,22 +69,35 @@ DEFAULT_TEMPO = 96
 
 
 def _bars_together(parts: list) -> tuple[list[PlaybackMeasure], list]:
-    """The bars for playback, each starting at the same moment in every part: a bar lasts as long as its longest part, so one that was
-    read too long in one part does not push the rest of that part late. Also returns, for each part, the function that turns a time in
-    that part into the time it is played (`end=True` for the end of a note, which on a bar line belongs to the bar before)."""
-    bars = [[(float(m.getOffsetInHierarchy(p)), float(m.duration.quarterLength), m.number) for m in p.getElementsByClass(stream.Measure)] for p in parts]
+    """The bars for playback, each starting at the same moment in every part. A bar lasts as long as its time signature when at least one
+    part fills it exactly; a part read too long there is squeezed into it, so the others don't fall silent waiting for it. When no part
+    fits, the bar lasts as long as its longest part. Also returns, for each part, the function that turns a time in that part into the
+    time it is played (`end=True` for the end of a note, which on a bar line belongs to the bar before; `voice` is the note's voice,
+    since only the voice that is too long is squeezed)."""
+    bars, voices = [], []
+    for p in parts:
+        own = list(p.getElementsByClass(stream.Measure))
+        bars.append([(float(m.getOffsetInHierarchy(p)), float(m.duration.quarterLength), m.number) for m in own])
+        voices.append([{v.id: float(v.highestTime) for v in m.voices} for m in own])
+    metres = [[float(m.barDuration.quarterLength) for m in p.getElementsByClass(stream.Measure)] for p in parts]
     starts = [0.0]
     for i in range(max(map(len, bars), default=0)):
-        starts.append(starts[-1] + max(b[i][1] for b in bars if i < len(b)))
+        lengths = [b[i][1] for b in bars if i < len(b)]
+        fits = any(i < len(b) and abs(b[i][1] - metre[i]) < 1e-6 for b, metre in zip(bars, metres))
+        metre = next(metre[i] for metre in metres if i < len(metre))
+        starts.append(starts[-1] + (metre if fits else max(lengths)))
     measures = [PlaybackMeasure(n=n, start=starts[i], dur=starts[i + 1] - starts[i]) for i, (_, _, n) in enumerate(bars[0])]
 
-    def placer(own: list[tuple[float, float, int]]):
-        def at(t: float, end: bool = False) -> float:
+    def placer(own: list[tuple[float, float, int]], own_voices: list[dict]):
+        def at(t: float, end: bool = False, voice=None) -> float:
             i = max((k for k, (start, _, _) in enumerate(own) if (start < t - 1e-6 if end else start <= t + 1e-6)), default=None)
-            return t if i is None else starts[i] + t - own[i][0]
+            if i is None:
+                return t
+            room, length = starts[i + 1] - starts[i], own_voices[i].get(voice, own[i][1])
+            return starts[i] + (t - own[i][0]) * (room / length if length > room + 1e-6 else 1.0)
         return at
 
-    return measures, [placer(b) for b in bars]
+    return measures, [placer(b, v) for b, v in zip(bars, voices)]
 
 
 def _solo_shift(parts: list, played: list[list[tuple[float, float, int]]]) -> int:
@@ -109,8 +123,9 @@ def _solo_shift(parts: list, played: list[list[tuple[float, float, int]]]) -> in
     return shift if best == shift else 0
 
 
-def build_playback(score: stream.Score, solo: bool = False) -> Playback:
-    """`solo`: the first part is a solo line above a piano; it is played at the pitch it sounds."""
+def build_playback(score: stream.Score, solo: bool = False, unread: frozenset[int] = frozenset()) -> Playback:
+    """`solo`: the first part is a solo line above a piano; it is played at the pitch it sounds. `unread`: measures with a printed chord
+    symbol that has no notes here (N.C., or one the app can't read), so the chord before must not sound on through them."""
     parts = list(score.parts) or [score]
     measures, place = _bars_together(parts)
     marks = list(score.flatten().getElementsByClass(tempo.MetronomeMark))
@@ -129,17 +144,31 @@ def build_playback(score: stream.Score, solo: bool = False) -> Playback:
             dur = float(el.duration.quarterLength)
             if dur <= 0:  # grace notes
                 continue
-            begin = at(start)
+            voice = el.activeSite.id if isinstance(el.activeSite, stream.Voice) else None
+            begin = at(start, voice=voice)
             for p in el.pitches:
-                played[-1].append((begin, at(start + dur, end=True) - begin, int(p.midi)))
+                played[-1].append((begin, at(start + dur, end=True, voice=voice) - begin, int(p.midi)))
         # Chord symbols are timed on the part as written: joining tied notes empties a bar whose only note is held over from the
         # bar before, and an empty bar has no length, so its chord would be silent.
         for cs in part.recurse().getElementsByClass(harmony.ChordSymbol):
             start = float(cs.getOffsetInHierarchy(part))
             m = cs.getContextByClass(stream.Measure)
             chord_marks.append((start, cs, float(m.getOffsetInHierarchy(part) + m.duration.quarterLength) if m else start + 4))
-        # A chord symbol sounds until the next one, or the end of its bar.
+        # A chord lasts until the next one is printed: a bar with none plays the chord before it again.
         chord_marks.sort(key=lambda c: c[0])
+        held, carried = None, []
+        for m in part.getElementsByClass(stream.Measure):
+            begin = float(m.getOffsetInHierarchy(part))
+            bar_end = begin + float(m.duration.quarterLength)
+            here = [c for c in chord_marks if begin - 1e-6 <= c[0] < bar_end - 1e-6]
+            if m.number in unread:
+                held = None
+            elif here:
+                held = here[-1][1]
+            elif held is not None:
+                carried.append((begin, held, bar_end))
+        chord_marks = sorted(chord_marks + carried, key=lambda c: c[0])
+        # Within its bar a chord sounds until the next one.
         for i, (start, cs, bar_end) in enumerate(chord_marks):
             end = min(chord_marks[i + 1][0] if i + 1 < len(chord_marks) else bar_end, bar_end)
             midis = sorted(int(p.midi) for p in cs.pitches)
@@ -222,6 +251,37 @@ def _note_text(n: note.GeneralNote) -> str:
     if n.isChord:
         return "[" + " ".join(_pitch_text(p) for p in n.pitches) + f"] {d}"
     return f"{_pitch_text(n.pitch)} {d}"
+
+
+def _bar_notes(m: stream.Measure) -> list[note.GeneralNote]:
+    """The notes and rests of a bar in order, including those written in separate voices. Hidden rests (fillers) are left out there."""
+    if not m.voices:
+        return list(m.notesAndRests)
+    found = [(float(n.getOffsetInHierarchy(m)), n) for n in m.recurse().notesAndRests if not (n.isRest and n.style.hideObjectOnPrint)]
+    return [n for _, n in sorted(found, key=lambda x: x[0])]
+
+
+def _staff_names(count: int, solo: bool) -> list[str]:
+    """What the staves under the top one are called."""
+    if count == 2 and solo:
+        return ["piano, right hand", "piano, left hand"]
+    return ["left hand"] if count == 1 else [f"staff {i + 2}" for i in range(count)]
+
+
+def _beat_text(m: stream.Measure) -> str:
+    """"beat 1: [G#3 B3 E4] h; beat 3: D#4 q": what starts on each beat, lowest note first, so notes that sound together can be compared."""
+    ts = m.timeSignature or m.getContextByClass(meter.TimeSignature)
+    beat = 4 / ts.denominator if ts else 1.0
+    at: dict[float, list[str]] = {}
+    for n in _bar_notes(m):
+        if isinstance(n, harmony.ChordSymbol) or (n.isRest and n.style.hideObjectOnPrint):
+            continue
+        held = getattr(n, "tie", None)
+        pitches = [_pitch_text(p) for p in sorted(n.pitches, key=lambda p: p.ps)]
+        length = _note_text(n).rsplit(" ", 1)[1]
+        text = f"rest {length}" if n.isRest else f"{pitches[0] if len(pitches) == 1 else '[' + ' '.join(pitches) + ']'} {length}"
+        at.setdefault(round(float(n.getOffsetInHierarchy(m)) / beat + 1, 2), []).append(text + (" (held over)" if held and held.type in ("stop", "continue") else ""))
+    return "; ".join(f"beat {k:g}: {' + '.join(v)}" for k, v in sorted(at.items())) or "(empty)"
 
 
 def _key_sig_text(sharps: int) -> str:
@@ -434,6 +494,7 @@ def analyze(
     # Chord symbols from the vision stage: analyze each, and merge into the score when the
     # measure numbers fit the score homr produced.
     by_number = {m.number: m for m in measures}
+    unread: set[int] = set()
     if chord_symbols:
         max_measure = max((m for m, _ in chord_symbols), default=0)
         aligned = 0 < max_measure <= len(measures) + 1
@@ -445,13 +506,22 @@ def analyze(
                 result.chords.append(info)
                 if m is not None and cs is not None:
                     m.insert(offsets[i], cs)
+                elif cs is None:
+                    unread.add(number)
         result.chords_aligned = aligned
         if not aligned:
             warn(result.warnings, "Chord symbols not lined up with the bars", "they are listed in order instead")
 
     for m in measures[:MAX_MEASURE_LINES]:
-        items = [_note_text(n) for n in m.notesAndRests]
+        items = [_note_text(n) for n in _bar_notes(m)]
         result.measure_text.append(f"m{m.number}: " + (", ".join(items) if items else "(empty)"))
+    below = list(score.parts)[1:]
+    names = _staff_names(len(below), solo)
+    for i, m in enumerate(measures[:MAX_MEASURE_LINES]):
+        for name, part_bars in zip(names, [list(p.getElementsByClass(stream.Measure)) for p in below]):
+            if i < len(part_bars):
+                long = float(part_bars[i].duration.quarterLength) > float(part_bars[i].barDuration.quarterLength) + 1e-6
+                result.lower_staves.append(f"m{m.number} {name}: {_beat_text(part_bars[i])}{' (read too long for the bar, so its later beats are uncertain)' if long else ''}")
     if len(measures) > MAX_MEASURE_LINES:
         warn(result.warnings, "Chat sees only part of this piece", f"only the first {MAX_MEASURE_LINES} measures are in the chat context")
 
@@ -461,7 +531,7 @@ def analyze(
         warn(result.warnings, "Poor reading quality", f"{q.wrong} of {q.measures} measures don't add up to the time signature")
 
     merged_xml = GeneralObjectExporter(score).parse().decode("utf-8")
-    playback = build_playback(score, solo)
+    playback = build_playback(score, solo, frozenset(unread))
     if playback.solo_shift:
         up, name = playback.solo_shift > 0, interval.Interval(abs(playback.solo_shift)).niceName.lower()
         result.solo_sounds = (f"The solo part sounds a {name} {'higher' if up else 'lower'} than it is printed (a transposing instrument, or a "

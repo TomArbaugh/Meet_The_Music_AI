@@ -201,7 +201,7 @@ def test_a_cited_bar_is_looked_up_and_handed_to_the_model(monkeypatch):
     fake = FakeLLM()
     monkeypatch.setattr(main, "get_llm", lambda: fake)
     sse_events(client.post("/api/chat", json={**signed_analysis(), "message": "what notes are in bar 3?"}))
-    assert "<bars" in fake.last_library and "bar 3: m3: C5 q, G4 q, E4 q, C4 q" in fake.last_library
+    assert "<bars" in fake.last_library and "bar 3: m3: C5 quarter, G4 quarter, E4 quarter, C4 quarter" in fake.last_library
 
 
 def test_a_bar_that_isnt_in_the_piece_is_said_so(monkeypatch):

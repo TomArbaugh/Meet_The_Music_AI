@@ -137,3 +137,103 @@ The bass part moves into treble clef for its highest notes and back again, and b
 ## How far to trust these numbers
 
 Six photos is a small test, each was scored once per test, and the fixes were developed on these same pages. The results show the fixes work here. New pages may score lower, so the next useful test is a set of photos the app has never seen.
+
+# Bug list: past and present
+
+**Added:** December 23, 2026
+
+This list comes from the project's history and from testing up to today. It is newer than the report above, so where the two differ, go by this list: the missing first note in bar 21 of *Always*, for example, is now fixed. The accuracy scores above have not been measured again since these fixes.
+
+Songs already saved in the browser keep the reading they were saved with. To get a reading or playback fix on one, press **Delete** and add the photo again.
+
+## Fixed
+
+### Reading the page
+
+| Bug | How it was fixed |
+|---|---|
+| Notes lost their flats and sharps on lines after the first, because homr forgot the key signature | The app looks for a printed sign beside each note, applies the key to the plain notes, then restores the real naturals (single-line pages only) |
+| *Limehouse Blues* was read with five flats instead of four | On single-line pages, the clef and key homr finds printed are used before Claude's |
+| *Can't Help Lovin'* came out in 2/2 instead of 4/4 | What the bars add up to now comes first. 2/2 is used only when Claude sees it on the page |
+| Bars were missed or counted wrong | When the count differs from Claude's on a single-line page, the page is read one line at a time and put back together in order |
+| Single-line pages were paired up as if they were piano music | Claude says how many staves are joined, and homr's pairing is switched off when there is only one |
+| The solo staff on the Dragonetti pages was missed or mixed into the piano | Each system is cut into solo and piano along the tilt of the page, and each is read on its own |
+| Upside-down photos were misread | A quick check turns the page over before the full reading |
+| The key was guessed as the relative minor or major by mistake | The printed key signature narrows it to two keys. The first chord, then the last note, decides between them |
+| *Always* bar 21 lost its first note, a half-note D | When a bar comes up short, its line is cut a few ways and read again. A new reading is used only if the bar adds up and the rest of the line still matches |
+| False first and second ending brackets were drawn in *Always* | Ending brackets are removed when the page has no repeat sign |
+
+### Playback
+
+| Bug | How it was fixed |
+|---|---|
+| No chords played on the jazz tunes | The server was using a local model that can't see photos, so it is now set to Claude. The chords box also says "no chords read" when there are none |
+| Chords under a whole note held over from the bar before were silent (*All by Myself*) | Chord lengths now come from the bars as written. Joining the held notes had left the bar with no length |
+| Chords stopped at the bar line when the next bar had none printed (*Always*, bar 22) | A chord now carries on until the next one is printed |
+| Some chord spellings were silent, such as Cmaj9, C6/9 and Cm(maj7), and C+7 was misread as C♯7 | More spellings are understood |
+| Three chords in a 4/4 bar were split evenly | They now last 2, 1 and 1 beats |
+| A bar read too long or too short pushed the rest of that part out of time | Every bar starts together in all parts, and short bars get a hidden rest |
+| The end of the solo's run in Dragonetti page 6 came 2 beats late, leaving a silence | The piano's first two bars had gaps and a tied note that aren't on the page. These are removed when that makes the bar fit. Any bar still too long is squeezed to the right length |
+| The solo bass played a whole step flat against the piano | The app works out the tuning from the two key signatures and the notes, and plays the bass at its true pitch |
+
+### Chat
+
+| Bug | How it was fixed |
+|---|---|
+| E♭ major was shown as "E- major", which reads as E minor | Flats are now written with a "b" everywhere |
+| Replies stopped mid-sentence | Claude's hidden thinking was using up the limit, so it no longer counts. A reply that reaches the limit finishes its sentence |
+| "E♭7" was shown as "E♭" | The page was removing octave numbers and took the 7 with them. It now keeps 6, 7 and 9 |
+| Keys were spelled D♯ major instead of E♭ major | Keys and notes keep their proper spelling |
+| "D minor" was counted as D major when naming modes | Minor keys are counted in their relative major |
+| Claude explained theory from its own memory | It is told to use only *Open Music Theory*, and to say so when the book has no answer |
+| The chat took back correct answers, or couldn't say where a mode was used | The app works out the modes bar by bar from the chords, and tells Claude those answers are right |
+| The chat could not see the piano part, or a piano page's left hand | It now gets every staff, with the beat each note starts on |
+| A dotted half was sometimes called a half note | Note lengths are spelled out in words for the bars you name |
+| Mode answers sounded more certain than they are | They now say they are high-level estimates |
+
+### Soggy Notes and the page
+
+| Bug | How it was fixed |
+|---|---|
+| Perfect 4ths and 5ths never played | One line in Soggy Notes was dropping them. It is fixed in that project's code (see "Not fixed yet" for the live site) |
+| The song kept playing over Soggy Notes, and one request played three times | Only one thing can play per reply, and opening Soggy Notes stops the song. The repeats most likely came from Claude asking to play several times |
+| Asking for B to B♭ set up B to C, and "play the relative minor" played A minor | The app works out intervals from the notes, and chords and minor keys from your own words |
+| Soggy Notes did not play by itself in DuckDuckGo | It loads in the background and starts on your click, which those browsers allow. Tested in the same browser engine, not in DuckDuckGo itself |
+| Soggy Notes was offered only if you asked to hear something | Asking about an interval is now enough |
+| The Soggy Notes window came up empty | Its local servers had stopped, so they were restarted. This was not a code bug and can happen again |
+| The chat box locked in private windows | A song that can't be saved no longer stops the page |
+| On a phone, the top buttons ran off the screen | They now wrap onto a second row |
+
+## Not fixed yet
+
+### Reading the page
+
+- ***All by Myself*, bars 6 and 30.** Bar 6 still loses its first note, which comes back as a rest, and bar 30 is still a beat short. The fix for *Always* doesn't run here, because this page is read one line at a time and the line breaks it needs are lost.
+- ***Always*, bar 32.** The last bar still has the wrong note and length.
+- ***Limehouse Blues*.** It still shows 34 bars instead of 32.
+- **Dragonetti page 6, solo.** The high D is still read as C in bars 1, 17 and 20, and the C♯ in bar 17 still loses its sharp.
+- **Dragonetti page 6, piano.** The right hand of bar 1 is still read too long, so some of its inner notes play slightly off the beat.
+- **Dragonetti page 3.** This is still the weakest page. It misses some clef changes, loses top notes in repeated chords, and misreads the fast octaves in bars 3–5.
+- **Missing sharps and flats on solo-and-piano pages.** The key fix covers single-line pages only.
+- **A key change partway through a page.** The key fix is skipped when such a page is read one line at a time.
+- **Chord symbols can change between readings.** One reading of *Can't Help Lovin'* had B♭7 in bar 3, and another had B♭-7.
+- **2/2 without Claude.** A true 2/2 page is shown as 4/4 when Claude is switched off.
+
+### Playback and chat
+
+- **C7alt is silent, and C(♭5) plays the wrong notes.** The app reads C(♭5) as a chord on C♭.
+- **Theory answers can still slip.** Claude is told to use only the textbook, but nothing checks each reply against it.
+- **Book search misses some questions.** Seven known weak spots are marked in the tests, and loosely related "Read more" links can appear.
+- **Repeated offers.** Claude sometimes mentions Soggy Notes just before the app makes its own offer.
+
+### Soggy Notes
+
+- **Tritones and octaves can't be played there.** The chat offers to play the whole bar instead.
+- **Its keyboard shows sharps only,** so E♭ is labeled D♯.
+- **The live soggynotes.com may still skip perfect 4ths and 5ths.** The fix is on GitHub, but it hasn't been confirmed on the live site.
+
+### Speed, cost and going live
+
+- **Slow readings.** CloudFront waits at most 60 seconds, and some pages take about that long. Re-reading short bars adds more time: about 30 seconds for *Always*, measured with two photos being read at once.
+- **The local spending count can miss a call.** This can happen when two copies of the app run at once on the same computer. The hosted version is designed to use a database that avoids this.
+- **Two security steps wait for the first deploy.** One is checking that a visitor can't fake their address to get around the daily limits. The other is replacing the shared secret between CloudFront and the app with signed requests. Both are in `PLAN.md`, sections 6 and 7.

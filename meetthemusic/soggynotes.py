@@ -48,7 +48,15 @@ def asked_separate(message: str) -> bool:
 
 _OFFER = re.compile(r"I can play (?:that|those|the) measures?(?:\(s\))?\b.{0,20}so you can hear (?:it|them)\.\s*$")
 _YES = re.compile(r"^\W*(?:yes|yeah|yep|yup|sure|ok|okay|please|go ahead|do it|play (?:it|them|that|those|the measures?))\b", re.I)
-_APP_WROTE = ("The intervals include:", "That is a tritone!", "Those are the same note", "Going by the root of the chord on each downbeat", "so I can't name a mode there", "so I went by the note each bar rests on", " arpeggio in the key of ")
+
+
+# Said with every answer about the modes of a piece.
+ESTIMATE = "These modes are high-level estimates, meant to help you see the shape of the song."
+_APP_WROTE = ("The intervals include:", "That is a tritone!", "Those are the same note", "Going by the root of the chord on each downbeat", "so I can't name a mode there", "so I went by the note each bar rests on", " arpeggio in the key of ", ESTIMATE)
+
+
+def about_this_piece(message: str) -> bool:
+    return bool(re.search(r"\b(?:song|piece|tune|music|page|here|bars?|measures?|melody|they|these|those|it|you)\b", message, re.I))
 
 
 def accepts_measure(message: str, last_reply: str) -> bool:
@@ -319,7 +327,7 @@ def summarize_chord_modes(found: dict[int, list[tuple[int, str]]], outside: list
         text = f"{', '.join(f'{s} (measure {n})' for n, s in outside)}, on the downbeat{'s' if many else ''}, {'are' if many else 'is'} not in the key of {key} major, so I can't name a mode there."
     elif outside:
         text += f"\n\nNot in the key, so I gave no mode: {', '.join(f'{s} (measure {n})' for n, s in outside)}."
-    return text + "\n\n" + _key_hint(key, said_key, basis).strip() if _key_hint(key, said_key, basis) else text
+    return text + "\n\n" + (ESTIMATE + _key_hint(key, said_key, basis) if found else _key_hint(key, said_key, basis).strip()).strip()
 
 
 def summarize_bar_modes(pairs: list[tuple[int, int]], key: str, whole_page: bool, said_key: bool, basis: str = "") -> str:
@@ -334,7 +342,7 @@ def summarize_bar_modes(pairs: list[tuple[int, int]], key: str, whole_page: bool
         body = f"{why} The {len(pairs)} bars I could place fall into:\n" + "\n".join(lines) + "\n\n"
     else:
         body = f"{why} {describe_bar_modes(pairs, key)}"
-    return (body + _key_hint(key, said_key, basis)).replace("\n\n ", "\n\n").strip()
+    return (body.rstrip(" ") + ("" if body.endswith("\n\n") else " ") + ESTIMATE + _key_hint(key, said_key, basis)).strip()
 
 
 def clean_key(raw: str) -> str | None:
@@ -440,6 +448,7 @@ def _several_notes(notes: list[str], heights: list[int | None], home: str | None
     elif others:
         kinds = [name.split()[1] for name in others]
         fit += (f" They also fit {' and '.join(kinds)}" if len(kinds) < 3 else " So few notes fit other modes too") + (f"; I chose the one closest to this song's key, {home} major." if home else ".")
+    fit += " That mode is a high-level estimate."
     say = (f"I took each note against the root, {root}{' (the lowest note)' if None not in heights else ''}. The intervals include:\n"
            + "\n".join(lines) + (f"\n\n{root} also comes back in another octave, which I left out." if repeats else "") + f"\n\n{fit}")
     title = f"{root} to {', '.join(names[1:])}"

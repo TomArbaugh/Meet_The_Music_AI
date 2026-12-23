@@ -7,10 +7,10 @@
   <title>Meet the Music</title>
   <link rel="preload" href="/fonts/shrikhand-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/fonts/fonts.css">
-  <link rel="stylesheet" href="style.css?v=21">
+  <link rel="stylesheet" href="style.css?v=24">
   <script src="/vendor/opensheetmusicdisplay-3.0.0.min.js" defer></script>
   <script src="playback.js?v=10" defer></script>
-  <script src="app.js?v=40" defer></script>
+  <script src="app.js?v=41" defer></script>
 </head>
 <body>
   <div class="liquid" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
@@ -62,7 +62,7 @@
       <div id="result" class="hidden">
         <div class="card">
           <div class="photo-row">
-            <img id="photo" alt="Your photo">
+            <button id="photo-open" type="button" title="Open the page" aria-label="Open the page you photographed, full size"><img id="photo" alt=""></button>
             <dl id="facts"></dl>
           </div>
           <div id="warnings-bar" class="warnings-bar" hidden>
@@ -125,6 +125,14 @@
         <button id="soggy-replay" type="button" class="ghost">Play again</button>
         <span>No sound? Tap inside the window once, then play again.</span>
       </div>
+    </div>
+  </div>
+  <div id="photo-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="photo-title">
+    <div class="modal-card">
+      <button id="photo-close" class="modal-x" type="button" aria-label="Close">×</button>
+      <div id="photo-title" class="modal-title"></div>
+      <div id="photo-view" tabindex="0"><img id="photo-large" alt="The page you photographed"></div>
+      <div class="modal-foot"><button id="photo-zoom" type="button" class="ghost">Zoom in</button><span>Click the page to zoom in or out.</span></div>
     </div>
   </div>
   <div id="stock-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="stock-title">

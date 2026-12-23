@@ -853,10 +853,13 @@ def test_every_bar_starts_together_in_all_parts():
     top = converter.parse(_line_xml([("C5", 4)], [("D5", 4)], [("E5", 4)])).parts[0]
     low = converter.parse(_line_xml([("C3", 4), ("D3", 2)], [("E3", 4)], [("F3", 4)])).parts[0]  # bar 1 was read two beats too long
     played = build_playback(stream.Score([top, low]))
-    assert [(m.start, m.dur) for m in played.measures] == [(0, 6), (6, 4), (10, 4)]
+    assert [(m.start, m.dur) for m in played.measures] == [(0, 4), (4, 4), (8, 4)]
     starts = {midi: (start, dur) for start, dur, midi, _ in played.events}
-    assert starts[74] == starts[52] == (6, 4) and starts[76] == starts[53] == (10, 4)
-    assert starts[72] == (0, 4)  # the part that was read right is not stretched, it waits
+    assert starts[74] == starts[52] == (4, 4) and starts[76] == starts[53] == (8, 4)
+    assert starts[72] == (0, 4)  # the part that was read right never waits; the long one is squeezed into the bar
+    assert starts[48][0] == 0 and abs(sum(starts[50]) - 4) < 1e-6 and abs(starts[50][0] - 8 / 3) < 1e-6
+    both = build_playback(stream.Score([converter.parse(_line_xml([("C5", 4), ("D5", 2)], [("E5", 4)])).parts[0]]))
+    assert [m.dur for m in both.measures] == [6, 4]  # nothing fits the time signature: no note is squeezed
 
 
 # ---- which way up, time signature, solo tuning ----
@@ -1138,3 +1141,113 @@ def test_lines_read_one_at_a_time_open_with_the_printed_clef_and_key(monkeypatch
         given.clear()
         systems.read_by_systems(page, main.settings, 4.0, [{}, {}], "bass", once, layout)
         assert given == [want, want]
+
+
+# ---- filler among a piano's voices, false endings, lost notes ----
+
+
+def _voiced_piano():
+    """Bar 1 ends in a note tied to nothing; bar 2 holds a gap and the stray end of that tie before its second chord (6 beats)."""
+    from music21 import meter, note, stream, tie
+    first, second = stream.Measure(number=1), stream.Measure(number=2)
+    first.append(meter.TimeSignature("4/4")); first.append(note.Note("C4", quarterLength=3))
+    loose = note.Note("A3", quarterLength=1); loose.tie = tie.Tie("start"); first.append(loose)
+    gap = note.Rest(quarterLength=1); gap.style.hideObjectOnPrint = True
+    stray = note.Note("A3", quarterLength=1); stray.tie = tie.Tie("stop")
+    for n in (note.Note("E4", quarterLength=2), gap, stray, note.Note("D4", quarterLength=2)):
+        second.append(n)
+    return GeneralObjectExporterFor(stream.Score([stream.Part([first, second])]))
+
+
+def GeneralObjectExporterFor(score):
+    from music21.musicxml.m21ToXml import GeneralObjectExporter
+    return GeneralObjectExporter(score).parse().decode()
+
+
+def test_a_gap_and_a_note_tied_to_nothing_are_taken_out_of_a_bar_that_is_too_long():
+    from music21 import converter, stream
+    from meetthemusic.barfix import drop_filler
+    out, fixed = drop_filler(_voiced_piano())
+    bars = list(converter.parse(out).parts[0].getElementsByClass(stream.Measure))
+    assert fixed == 1 and [(float(n.offset), n.nameWithOctave) for n in bars[1].notes] == [(0.0, "E4"), (2.0, "D4")]
+    assert bars[0].notes[-1].tie is None
+
+
+def test_a_bar_too_long_with_real_notes_is_left_alone():
+    from meetthemusic.barfix import drop_filler
+    xml = _xml(4, 5, 4)
+    assert drop_filler(xml) == (xml, 0)
+
+
+def test_ending_brackets_need_a_repeat_sign():
+    from music21 import bar, spanner, stream, note, converter
+    from meetthemusic.barfix import drop_false_endings
+    for repeat in (False, True):
+        ms = [stream.Measure(number=i + 1) for i in range(2)]
+        for m in ms:
+            m.append(note.Note("C4", quarterLength=4))
+        ms[0].rightBarline = bar.Repeat(direction="end") if repeat else bar.Barline("heavy-heavy")
+        part = stream.Part(ms); part.insert(0, spanner.RepeatBracket(ms[0], number=1)); part.insert(0, spanner.RepeatBracket(ms[1], number=2))
+        out, dropped = drop_false_endings(GeneralObjectExporterFor(stream.Score([part])))
+        assert ("<ending" in out) is repeat and dropped == (0 if repeat else 2) and "heavy-heavy" not in out
+
+
+def _line_reading(*bars):
+    from music21 import meter, note, stream
+    part = stream.Part()
+    for i, notes in enumerate(bars):
+        m = stream.Measure(number=i + 1)
+        if i == 0:
+            m.append(meter.TimeSignature("4/4"))
+        for name, length in notes:
+            m.append(note.Rest(quarterLength=length) if name == "r" else note.Note(name, quarterLength=length))
+        part.append(m)
+    return GeneralObjectExporterFor(stream.Score([part]))
+
+
+def test_a_short_bar_is_filled_only_from_a_reading_that_agrees_with_the_rest_of_the_line(monkeypatch):
+    from PIL import Image
+    from music21 import converter, stream
+    from meetthemusic import systems
+    whole, run = [("C3", 4)], [("D3", .5), ("E3", .5), ("F#3", .5), ("A3", .5)]
+    first = _line_reading(whole, run, whole)
+    lost = _line_reading(whole, [("r", 2), *run], whole)
+    right = _line_reading(whole, [("D3", 2), *run], whole)
+    other_clef = _line_reading([("A4", 4)], [("B4", 2), ("B4", .5), ("C5", .5), ("D#5", .5), ("F5", .5)], [("A4", 4)])
+    changed = _line_reading(whole, [("G3", 4)], whole)
+    monkeypatch.setattr(systems, "find_staves", lambda i, s: [{"min_y": 100, "max_y": 140}])
+    fake = type("S", (), {"prepare_pages": False})()
+
+    def fill(*readings):
+        left = iter(readings * 7)
+        monkeypatch.setattr(systems, "_read_crop", lambda c, s, b=None, st=1: systems.Piece(tag=1, top=0, musicxml=next(left), from_tag=1))
+        monkeypatch.setattr(systems, "READS_AT_ONCE", 1)
+        out, filled = systems.refill_short_bars(first, Image.new("RGB", (200, 300), "white"), fake, 4.0)
+        bar = list(converter.parse(out).parts[0].getElementsByClass(stream.Measure))[1]
+        return filled, [n.nameWithOctave if n.isNote else "r" for n in bar.notesAndRests]
+
+    assert fill(lost, right, other_clef, changed) == ([2], ["D3", "D3", "E3", "F#3", "A3"])
+    assert fill(lost, changed) == ([2], ["r", "D3", "E3", "F#3", "A3"])
+    assert fill(other_clef, changed)[0] == []
+
+
+def test_the_chat_sees_the_piano_and_older_songs_keep_their_signature():
+    import hashlib, hmac, json
+    from meetthemusic.analysis import analyze
+    from meetthemusic.bars import bars_block
+    from meetthemusic.signing import verify
+    result, _, _ = analyze(_solo_and_piano(2, up=2)[0], solo=True)
+    assert result.lower_staves[0].startswith("m1 piano, right hand: beat 1: ") and result.lower_staves[1].startswith("m1 piano, left hand: ")
+    block = bars_block(result, [2])
+    assert "m2 piano, right hand" in block and "m2 piano, left hand" in block and "m1 piano" not in block
+    alone, _, _ = analyze(_xml(4, 4))
+    assert alone.lower_staves == []
+    before = {k: v for k, v in alone.model_dump(mode="json").items() if k != "lower_staves"}
+    old = hmac.new(b"s", json.dumps(before, sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()
+    assert verify(alone, old, "s")
+
+
+def test_a_chord_sounds_on_through_bars_with_none_printed_but_not_past_no_chord():
+    from meetthemusic.analysis import analyze
+    _, _, playback = analyze(_xml(4, 4, 4, 4, 4), [(2, ["D7"]), (4, ["N.C."])])
+    assert sorted({(e[0], e[1]) for e in playback.events if e[3] == 1}) == [(4.0, 4.0), (8.0, 4.0)]

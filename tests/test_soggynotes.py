@@ -679,3 +679,18 @@ def test_the_page_opens_soggy_notes_only_on_a_yes():
     assert all(yes.search(t) for t in ("yes", "Yes please!", "sure", "ok, open it", "go ahead", "Yeah, sounds good", "open Soggy Notes", "play it"))
     assert not any(yes.search(t) for t in ("no", "no thanks", "yes, but why is it Dorian?", "ok what about bar 7", "play bar 5", "please explain modes"))
     assert js.count("openSoggy(") == 3  # its definition, the button and the typed yes: never from the reply itself
+
+
+def test_answers_about_the_modes_of_the_piece_say_they_are_estimates(monkeypatch):
+    from meetthemusic.soggynotes import ESTIMATE
+    asked, _ = _asked_to_play(monkeypatch, "what modes are in bars 1-3", soggy_pattern="arpeggio", soggy_from_piece=True)
+    text = "".join(e.get("text", "") for e in asked)
+    assert text.count(ESTIMATE) == 1 and text.index(ESTIMATE) < text.index("Would you like me to open")
+    named, _ = _asked_to_play(monkeypatch, "what does D Dorian sound like", soggy_pattern="arpeggio", soggy_modes=["Dorian"])
+    assert ESTIMATE not in "".join(e.get("text", "") for e in named)  # what a mode is, not a guess about the song
+
+
+def test_asking_about_an_interval_is_enough_to_be_offered_soggy_notes():
+    from meetthemusic.prompts import CHAT_SYSTEM, GUARD_SYSTEM
+    assert "They don't have to ask to hear it" in GUARD_SYSTEM and "even if they \\" not in CHAT_SYSTEM
+    assert "only asked about it, so the app can offer to let them hear it" in CHAT_SYSTEM

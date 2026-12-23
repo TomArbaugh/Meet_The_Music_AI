@@ -27,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from music21 import converter, stream
+from music21 import converter, layout, stream
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 from PIL import Image, ImageOps
 
@@ -304,6 +304,78 @@ def reread_bad_bars(pieces: list[Piece], crops: list[Crop], page: Image.Image, s
                     if after == (0, 0):
                         left[tag] = []
     return len(improved)
+
+
+def _lines(part: stream.Part) -> list[list[stream.Measure]]:
+    """The bars of a part, line by line, from the line breaks the note reader marked."""
+    lines: list[list[stream.Measure]] = []
+    for m in part.getElementsByClass(stream.Measure):
+        if not lines or any(x.isNew for x in m.getElementsByClass(layout.SystemLayout)):
+            lines.append([])
+        lines[-1].append(m)
+    return lines
+
+
+def _sound(m: stream.Measure) -> list[tuple[float, float, tuple[int, ...]]]:
+    return [(float(n.offset), float(n.duration.quarterLength), tuple(p.midi for p in n.pitches)) for n in m.notes]
+
+
+def _filled(m: stream.Measure) -> float:
+    """How far into the bar what was read reaches; a hidden rest is only filler, added where nothing was read."""
+    return max((float(n.offset + n.duration.quarterLength) for n in m.notesAndRests if not (n.isRest and n.style.hideObjectOnPrint)), default=0.0)
+
+
+MAX_LINES_REREAD = 3
+
+
+def refill_short_bars(xml: str, img: Image.Image, settings: Settings, bar_beats: float | None, printed: dict | None = None) -> tuple[str, list[int]]:
+    """(the music with short bars filled in, their numbers). For a single-line page: a bar that comes out short has lost a note, so its line
+    is cut out a few ways and read again. A reading is used only if the bar now adds up, still holds every note it had, in order, and the
+    rest of the line reads as it did before; of those, the one with the least silence wins (a lost note can also come back as a rest)."""
+    score = converter.parse(xml)
+    parts = list(score.parts) if hasattr(score, "parts") and len(score.parts) else [score]
+    if bar_beats is None or len(parts) != 1:
+        return xml, []
+    lines = _lines(parts[0])
+    first = lines[0][0] if lines else None
+    short = {i: [k for k, m in enumerate(line) if m is not first and _filled(m) < bar_beats - 1e-6 and len(m.notes) and not m.voices] for i, line in enumerate(lines)}
+    short = {i: bars for i, bars in short.items() if bars}
+    if not short or len(short) > MAX_LINES_REREAD:
+        return xml, []
+    page = prepare(img) if settings.prepare_pages else img
+    crops = make_crops(page, find_staves(page, settings))
+    if len(crops) != len(lines):
+        return xml, []  # the lines can't be matched to the page
+    jobs = []
+    for i in short:
+        for d_top, d_bottom in ((0, 0), *RECUTS):
+            top, bottom = max(0, crops[i].top + d_top), min(page.size[1], crops[i].bottom + d_bottom)
+            image = ImageOps.expand(page.crop((0, top, page.size[0], bottom)), border=(0, PAD_PX, 0, PAD_PX), fill=(255, 255, 255))
+            jobs.append((i, Crop(crops[i].tag, top, bottom, image, layout=printed if printed and printed["one_key"] else None)))
+    contexts = [contextvars.copy_context() for _ in jobs]
+    with ThreadPoolExecutor(max_workers=READS_AT_ONCE) as pool:
+        readings = list(pool.map(lambda c, job: c.run(_read_crop, job[1], settings, bar_beats), contexts, jobs))
+    best: dict[tuple[int, int], tuple[float, stream.Measure]] = {}
+    for (i, _), piece in zip(jobs, readings):
+        if piece.musicxml is None or piece.from_tag != piece.tag:
+            continue
+        again = list(converter.parse(piece.musicxml).recurse().getElementsByClass(stream.Measure))
+        others = [k for k in range(len(lines[i])) if k not in short[i]]
+        if len(again) != len(lines[i]) or not others or any(_sound(again[k]) != _sound(lines[i][k]) for k in others):
+            continue
+        for k in short[i]:
+            had, has = [n[2] for n in _sound(lines[i][k])], iter(n[2] for n in _sound(again[k]))
+            sounding = sum(n[1] for n in _sound(again[k]))
+            if abs(_filled(again[k]) - bar_beats) < 1e-6 and all(n in has for n in had) and sounding > best.get((i, k), (0.0,))[0]:
+                best[i, k] = (sounding, again[k])
+    for (i, k), (_, new) in best.items():
+        old = lines[i][k]
+        old.remove(list(old.notesAndRests))
+        for n in new.notesAndRests:
+            old.insert(n.offset, copy.deepcopy(n))
+    numbers = sorted(lines[i][k].number for i, k in best)
+    log_event("short_bars_reread", short=[lines[i][k].number for i, bars in short.items() for k in bars], filled=numbers)
+    return (GeneralObjectExporter(score).parse().decode("utf-8"), numbers) if best else (xml, [])
 
 
 def continue_clefs(pieces: list[Piece], first_clef: str | None, clef_once: bool = False) -> None:

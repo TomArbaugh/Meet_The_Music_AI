@@ -31,7 +31,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .analysis import Analysis, Playback, analyze
 from .config import Settings, get_settings
-from .soggynotes import asks_why, chord_modes, named_arpeggio, offer, accepts_measure, summarize_chord_modes, app_wrote, describe_chord, asked_separate, asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_named, same_notes, summarize_bar_modes, asks_for_every_mode, MODE_NAMES
+from .soggynotes import ESTIMATE, about_this_piece, asks_why, chord_modes, named_arpeggio, offer, accepts_measure, summarize_chord_modes, app_wrote, describe_chord, asked_separate, asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_named, same_notes, summarize_bar_modes, asks_for_every_mode, MODE_NAMES
 from .errors import AppError, ErrorCode
 from .converse import ConverseLLM
 from .local import OllamaLLM
@@ -45,10 +45,10 @@ from .omr import OmrResult, read_music
 from .orientation import axis_candidates, rotate
 from . import stock
 from .layout import Layout, apply_layout, fitting_time, from_reading as layout_from_reading
-from .barfix import pad_short_bars
+from .barfix import drop_false_endings, drop_filler, pad_short_bars
 from .prepare import printed_text
 from .notices import warn
-from .systems import count_bars, read_by_systems, read_solo_and_piano, read_solo_line, replace_solo_part
+from .systems import count_bars, read_by_systems, refill_short_bars, read_solo_and_piano, read_solo_line, replace_solo_part
 from .prompts import OFF_TOPIC_REPLY
 from .reply_limit import ReplyLimiter, without_notes
 from .signing import sign, verify
@@ -327,6 +327,17 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
             musicxml, _ = await run_in_threadpool(apply_layout, musicxml, Layout(time=fits))
     if reading is not None and reading.measures:
         musicxml = await _check_bar_count(musicxml, reading, page_image, warnings, seen)
+    if reading is not None and reading.staves_per_system == 1 and not reading.solo_line:
+        try:
+            with timed("short_bars"):
+                musicxml, filled = await run_in_threadpool(refill_short_bars, musicxml, page_image, settings, _bar_beats(reading), seen)
+        except AppError as err:  # the first reading stands
+            log_event("short_bars_failed", logging.WARNING, error=err.code.value)
+            filled = []
+        if filled:
+            warn(warnings, "Short bars read again", f"bars {', '.join(map(str, filled))} had lost a note")
+    musicxml, _ = await run_in_threadpool(drop_false_endings, musicxml)
+    musicxml, _ = await run_in_threadpool(drop_filler, musicxml)
     layout = layout_from_reading(reading) if reading is not None else None
     if layout is not None:
         # The layout (clef, key and time signature) is what Claude read from the photo; the note reader only supplies the notes.
@@ -365,7 +376,7 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
         musicxml=merged_xml,
         playback=playback,
         preview_jpeg=base64.b64encode(
-            await run_in_threadpool(to_jpeg_bytes, omr.upright_image, 900, 80)
+            await run_in_threadpool(to_jpeg_bytes, omr.upright_image, 2000, 82)
         ).decode("ascii"),
     )
 
@@ -590,7 +601,7 @@ async def chat(req: ChatRequest):
             soggy_note += f" The modes are counted in {soggy['basis']}; say so."
         soggy_note += " When you name notes, use letter names only (C, E, G or B♭), never octave numbers like C4.</app_note>"
     if part:
-        soggy_note = "<app_note>They want to hear something shorter than a bar. Find the notes or the chord in the analysis and call open_soggy_notes before writing anything. If it isn't clear which they mean, choose the likeliest and say which you chose.</app_note>"
+        soggy_note = "<app_note>They are asking about, or want to hear, something shorter than a bar. Find the notes or the chord in the analysis (the piano is in lower_staves) and call open_soggy_notes before writing anything. If it isn't clear which they mean, choose the likeliest and say which you chose.</app_note>"
     if accepted:
         soggy_note = "<app_note>They said yes to hearing the whole measure or measures those notes are in. Work out which from the conversation and call play_measures now.</app_note>"
     if app_wrote(last_reply):
@@ -640,6 +651,16 @@ async def chat(req: ChatRequest):
         waiting = (soggy, soggy["label"], soggy["config"]["playback"] != "sequence") if soggy else None  # what Soggy Notes would play
 
         by_root = False  # three or more notes, each played against the lowest
+
+        about_piece = verdict is not None and (verdict.soggy_from_piece or bool(asked_bars) or app_wrote(last_reply) or (not verdict.soggy_pattern and about_this_piece(req.message)))
+
+        def estimate() -> list[str]:
+            """The line that goes with every answer about the modes of this piece, unless the reply already has it."""
+            reply = "".join(said)
+            if not (about_piece and asks_about_modes(req.message) and asks_about_modes(reply)) or "high-level estimate" in reply:
+                return []
+            said.append(("" if reply.endswith("\n\n") else "\n\n") + ESTIMATE)
+            return [_sse({"type": "text", "text": said[-1]})]
 
         def asks() -> list[str]:
             """The end of the reply: the question, then what the browser opens if they say yes."""
@@ -705,7 +726,7 @@ async def chat(req: ChatRequest):
                 chars += len(text)
                 said.append(text)
                 yield _sse({"type": "text", "text": text})
-            for line in asks():
+            for line in estimate() + asks():
                 yield line
             yield _sse({"type": "done"})
             log_event("chat_complete", reply_chars=chars, limit_reached=limit.full, model_cut_off=cut_off)

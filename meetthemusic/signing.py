@@ -14,7 +14,10 @@ from .analysis import Analysis
 
 
 def _canonical(analysis: Analysis) -> bytes:
-    return json.dumps(analysis.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()
+    data = analysis.model_dump(mode="json")
+    if not data["lower_staves"]:
+        del data["lower_staves"]  # songs saved before this field existed keep their signature
+    return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
 
 
 def sign(analysis: Analysis, secret: str) -> str:

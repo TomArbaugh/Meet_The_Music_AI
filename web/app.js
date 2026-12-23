@@ -647,6 +647,40 @@ async function renderScore(xml) {
   }
 }
 
+// ---------- The photographed page, large ---------------------------------------------------
+function zoomPhoto(on, at = null) {
+  const view = $("photo-view");
+  view.classList.toggle("zoomed", on);
+  $("photo-zoom").textContent = on ? "Zoom out" : "Zoom in";
+  if (on) { // keep the spot that was clicked in view
+    view.scrollLeft = (at ? at.x : 0.5) * view.scrollWidth - view.clientWidth / 2;
+    view.scrollTop = (at ? at.y : 0) * view.scrollHeight - (at ? view.clientHeight / 2 : 0);
+  }
+}
+function openPhoto() {
+  if (!current || !photoUrl) return;
+  $("photo-title").textContent = current.title;
+  $("photo-large").src = photoUrl;
+  show("photo-modal", true);
+  zoomPhoto(false);
+  $("photo-close").focus();
+}
+function closePhoto() { show("photo-modal", false); $("photo-open").focus(); }
+$("photo-open").addEventListener("click", openPhoto);
+$("photo-close").addEventListener("click", closePhoto);
+$("photo-zoom").addEventListener("click", () => zoomPhoto(!$("photo-view").classList.contains("zoomed")));
+$("photo-large").addEventListener("click", (e) => {
+  const img = e.currentTarget, box = img.getBoundingClientRect();
+  const scale = Math.min(box.width / img.naturalWidth, box.height / img.naturalHeight); // the page as drawn, without the bars beside it
+  const w = img.naturalWidth * scale, h = img.naturalHeight * scale;
+  const part = (v) => Math.min(1, Math.max(0, v));
+  zoomPhoto(!$("photo-view").classList.contains("zoomed"), {
+    x: part((e.clientX - box.left - (box.width - w) / 2) / w), y: part((e.clientY - box.top - (box.height - h) / 2) / h),
+  });
+});
+$("photo-modal").addEventListener("pointerdown", (e) => { if (e.target === $("photo-modal")) closePhoto(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("photo-modal").classList.contains("hidden")) closePhoto(); });
+
 // ---------- Playback ---------------------------------------------------------------------
 const player = new Player();
 const np = $("now-playing");

@@ -39,7 +39,7 @@ def piece(first=1, count=4, numbers=None):
 
 def test_a_cited_bar_gives_its_notes_and_chords():
     block = bars_block(piece(), [2])
-    assert "bar 2: m2: C4 q; chords: G7 (V7)" in block and block.startswith("<bars")
+    assert "bar 2: m2: C4 quarter; chords: G7 (V7)" in block and block.startswith("<bars")
 
 
 def test_no_citation_means_no_block():
@@ -63,3 +63,9 @@ def test_a_pickup_bar_numbered_zero_is_not_bar_one():
     pickup = piece(numbers=[0, 1, 2, 3])
     block = bars_block(pickup, [1])
     assert "bar 1: m1:" in block and "counting" not in block
+
+
+def test_note_lengths_are_spelled_out_for_the_chat():
+    from meetthemusic.bars import _spelled
+    assert _spelled("m23: Eb4 q, D4 h., [F4 D3] 8th., rest w") == "m23: Eb4 quarter, D4 dotted half, [F4 D3] dotted 8th, rest whole"
+    assert _spelled("m1 left hand: beat 1: G#3 h + B3 q.; beat 3: A3 q (held over)") == "m1 left hand: beat 1: G#3 half + B3 dotted quarter; beat 3: A3 quarter (held over)"

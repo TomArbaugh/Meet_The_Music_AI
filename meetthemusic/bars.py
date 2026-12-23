@@ -72,6 +72,14 @@ def _numbers_in_order(analysis: Analysis) -> dict[int, str]:
     return found
 
 
+_NAMES = {"w": "whole", "h": "half", "q": "quarter"}
+
+
+def _spelled(text: str) -> str:
+    """Note lengths in words: "D4 h." is "D4 dotted half". The dot is easily overlooked by the chat model."""
+    return re.sub(r"(?<= )(w|h|q|8th|16th|32nd)(\.*)(?=[,;]| |$)", lambda m: "double-" * (len(m[2]) == 2) + "dotted " * bool(m[2]) + _NAMES.get(m[1], m[1]), text)
+
+
 def bars_block(analysis: Analysis, cited: list[int | str]) -> str:
     """What is in the cited bars, counted against this piece. Empty when no bar was cited."""
     if not cited:
@@ -95,6 +103,7 @@ def bars_block(analysis: Analysis, cited: list[int | str]) -> str:
             continue
         chords = [c for c in analysis.chords if c.measure == number]
         chord_text = "; chords: " + ", ".join(c.symbol + (f" ({c.roman})" if c.roman else "") for c in chords) if chords else ""
-        lines.append(f"{label}{how}: m{number}: {text_of[number]}{chord_text}")
+        lines.append(f"{label}{how}: m{number}: {'top staff: ' if analysis.lower_staves else ''}{_spelled(text_of[number])}{chord_text}")
+        lines.extend(f"  {_spelled(line)}" for line in analysis.lower_staves if line.startswith(f"m{number} "))
     return ("<bars note=\"Exactly what this reading has in the bars the user named. Use this, not a guess.\">\n"
             + "\n".join(lines) + "\n</bars>")
