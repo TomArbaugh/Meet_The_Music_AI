@@ -162,6 +162,15 @@ Songs already saved in the browser keep the reading they were saved with. To get
 | The key was guessed as the relative minor or major by mistake | The printed key signature narrows it to two keys. The first chord, then the last note, decides between them |
 | *Always* bar 21 lost its first note, a half-note D | When a bar comes up short, its line is cut a few ways and read again. A new reading is used only if the bar adds up and the rest of the line still matches |
 | False first and second ending brackets were drawn in *Always* | Ending brackets are removed when the page has no repeat sign |
+| *Limehouse Blues* showed 34 bars instead of 32 | Bars that aren't on the page are dropped where one printed line meets the next |
+| Chords landed in the wrong bar when the bar count was off | Chords are matched to their printed line first, then to the bar |
+| A good reading could be replaced by a worse one | The two readings are compared by how many bars add up. Claude's bar count only breaks a near tie |
+| A long page could lose all its chords when Claude's reading ran out of room | Claude is asked again with more room. If that is cut off too, the lines that arrived are used |
+| A second key partway down a single-line page was replaced by the first | A second key is kept when at least two lines on each side agree |
+| Claude sometimes read the wrong key at the top of a page | If the note reader found a different key, Claude is asked about the key alone, and two votes out of three win |
+| Claude sometimes took joined staves for single ones, or tablature for a second staff | The app looks on the photo for the lines that join staves |
+| A page in both 4/4 and 3/4 was sometimes shown in 3/4 only, at random | The app was losing track of the meter while counting. It now gives the same answer every time |
+| Bad photos were read anyway, with poor results | The photo is checked first. It is straightened, brightened or cropped if that is needed, and you are asked for a new one if it can't be read |
 
 ### Playback
 
@@ -171,6 +180,7 @@ Songs already saved in the browser keep the reading they were saved with. To get
 | Chords under a whole note held over from the bar before were silent (*All by Myself*) | Chord lengths now come from the bars as written. Joining the held notes had left the bar with no length |
 | Chords stopped at the bar line when the next bar had none printed (*Always*, bar 22) | A chord now carries on until the next one is printed |
 | Some chord spellings were silent, such as Cmaj9, C6/9 and Cm(maj7), and C+7 was misread as C♯7 | More spellings are understood |
+| C7alt and G°maj7 were silent, and C(♭5) played the wrong notes | These spellings are now understood |
 | Three chords in a 4/4 bar were split evenly | They now last 2, 1 and 1 beats |
 | A bar read too long or too short pushed the rest of that part out of time | Every bar starts together in all parts, and short bars get a hidden rest |
 | The end of the solo's run in Dragonetti page 6 came 2 beats late, leaving a silence | The piano's first two bars had gaps and a tied note that aren't on the page. These are removed when that makes the bar fit. Any bar still too long is squeezed to the right length |
@@ -190,6 +200,7 @@ Songs already saved in the browser keep the reading they were saved with. To get
 | The chat could not see the piano part, or a piano page's left hand | It now gets every staff, with the beat each note starts on |
 | A dotted half was sometimes called a half note | Note lengths are spelled out in words for the bars you name |
 | Mode answers sounded more certain than they are | They now say they are high-level estimates |
+| Two drafts of a reply ran together | A reply that is already whole ends there, and separate parts start on a new paragraph |
 
 ### Soggy Notes and the page
 
@@ -210,25 +221,24 @@ Songs already saved in the browser keep the reading they were saved with. To get
 
 - ***All by Myself*, bars 6 and 30.** Bar 6 still loses its first note, which comes back as a rest, and bar 30 is still a beat short. The fix for *Always* doesn't run here, because this page is read one line at a time and the line breaks it needs are lost.
 - ***Always*, bar 32.** The last bar still has the wrong note and length.
-- ***Limehouse Blues*.** It still shows 34 bars instead of 32.
 - **Dragonetti page 6, solo.** The high D is still read as C in bars 1, 17 and 20, and the C♯ in bar 17 still loses its sharp.
 - **Dragonetti page 6, piano.** The right hand of bar 1 is still read too long, so some of its inner notes play slightly off the beat.
 - **Dragonetti page 3.** This is still the weakest page. It misses some clef changes, loses top notes in repeated chords, and misreads the fast octaves in bars 3–5.
 - **Missing sharps and flats on solo-and-piano pages.** The key fix covers single-line pages only.
-- **A key change partway through a page.** The key fix is skipped when such a page is read one line at a time.
+- **A key change partway through a page.** It works on IMG_8207 but not on IMG_8210, where the second key is missed.
 - **Chord symbols can change between readings.** One reading of *Can't Help Lovin'* had B♭7 in bar 3, and another had B♭-7.
 - **2/2 without Claude.** A true 2/2 page is shown as 4/4 when Claude is switched off.
 
 ### Playback and chat
 
-- **C7alt is silent, and C(♭5) plays the wrong notes.** The app reads C(♭5) as a chord on C♭.
+- **Bars read too long on single-line pages also play too long.**
 - **Theory answers can still slip.** Claude is told to use only the textbook, but nothing checks each reply against it.
 - **Book search misses some questions.** Seven known weak spots are marked in the tests, and loosely related "Read more" links can appear.
 - **Repeated offers.** Claude sometimes mentions Soggy Notes just before the app makes its own offer.
 
 ### Soggy Notes
 
-- **Tritones and octaves can't be played there.** The chat offers to play the whole bar instead.
+- **Tritones and octaves can't be played there.** Asked for a tritone, the chat usually opens a chord that contains one, but in 1 of 3 tries it set up F♯ to B, a perfect 4th.
 - **Its keyboard shows sharps only,** so E♭ is labeled D♯.
 - **The live soggynotes.com may still skip perfect 4ths and 5ths.** The fix is on GitHub, but it hasn't been confirmed on the live site.
 

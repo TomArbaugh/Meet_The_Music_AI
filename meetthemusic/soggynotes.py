@@ -591,6 +591,26 @@ def part_of_bar(raw: Any, chords: dict[str, list[str]] | None = None, home: str 
     return "Give either the notes or one chord.", None
 
 
+_NAME = r"([A-G])(#|b|[- ]?(?:sharp|flat)\b)?(\d)?(?![A-Za-z#\d])"
+_TWO_NOTES = re.compile(rf"(?<![A-Za-z#]){_NAME}\s*(?:(?P<down>down to)|(?:up )?to|and|-|–|→)\s*(?:an? )?{_NAME}")
+
+
+def named_interval(message: str) -> dict[str, Any] | None:
+    """The interval between two notes the message names ("from B to Bb"), as part_of_bar's arguments, or None. Worked out here from the notes,
+    so it is never the classifier's guess. It is counted up from the first note, unless they say "down", give octaves, or name one letter
+    twice: B to Bb is the half step between them, not the major seventh up. For one Soggy Notes can't play (a tritone) the pattern is ""."""
+    m = _TWO_NOTES.search(message.replace("♭", "b").replace("♯", "#"))
+    if not m:
+        return None
+    first, second = _chord_root(m[1], m[2]), _chord_root(m[5], m[6])
+    if m[3] and m[7]:
+        notes = [first + m[3], second + m[7]]
+    else:
+        half_steps_up = (_pc(second) - _pc(first)) % 12
+        notes = [second, first] if m["down"] or (first[0] == second[0] and half_steps_up > 6) else [first, second]
+    return part_of_bar({"notes": notes})[1]
+
+
 def build_request(pattern: str, key: str, intervals: list[str], modes: list[str], together: bool, base_url: str,
                   message: str = "") -> dict[str, Any] | None:
     """What to send to the front end, or None if the request names nothing the Soggy Notes can play.

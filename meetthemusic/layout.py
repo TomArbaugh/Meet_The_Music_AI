@@ -14,6 +14,7 @@ import re
 from dataclasses import dataclass
 
 from music21 import clef, converter, key, meter, stream
+from music21 import layout as music21_layout
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 
 CLEFS = {"treble": clef.TrebleClef, "bass": clef.BassClef, "alto": clef.AltoClef, "tenor": clef.TenorClef}
@@ -63,7 +64,8 @@ def fitting_time(xml: str, said: tuple[int, int] | None) -> tuple[int, int] | No
     printed 4/4 for 2/2, so its 2/2 only counts when Claude read it too; otherwise the music is taken as 4/4.
 
     None means "leave the note reader's signatures": Claude read none and they already fit at least as well (the music may change meter)."""
-    measures = list(converter.parse(xml).recurse().getElementsByClass(stream.Measure))
+    score = converter.parse(xml)  # kept in a name: bars only know their time signature while the score they sit in is still in memory
+    measures = list(score.recurse().getElementsByClass(stream.Measure))
     bars = [(m, float(m.highestTime)) for m in measures if m.highestTime > 0]
     read = [(t.numerator, t.denominator) for m in measures for t in m.getElementsByClass(meter.TimeSignature)]
 
@@ -110,6 +112,33 @@ def _move(p, steps: int) -> None:
     p.octave = (dnn - 1) // 7  # the sharp or flat stays on the note
 
 
+def _two_keys(measures: list[stream.Measure], sharps: int) -> list[tuple[int, int]] | None:
+    """[(bar counted from 0, sharps), ...] for a page with a second key signature partway down, such as another song under the first; None if
+    it has one key. A signature misread on a single line doesn't count: each key must hold for two lines or more, and be read at the start of a
+    line. If neither is the one Claude read from the page (`sharps`), both must hold for three."""
+    lines: list[tuple[int, int]] = []  # (first bar, the signature it is under)
+    now = None
+    for i, m in enumerate(measures):
+        starts = i == 0 or any(s.isNew for s in m.getElementsByClass(music21_layout.SystemLayout))
+        read = [k.sharps for k in m.getElementsByClass(key.KeySignature)]
+        if read and not starts and read[-1] != now:
+            return None
+        now = read[-1] if read else now
+        if starts:
+            lines.append((i, now))
+    signs = [s for _, s in lines]
+    for i in range(1, len(signs) - 1):
+        if signs[i - 1] == signs[i + 1]:
+            signs[i] = signs[i - 1]
+    changes = [i for i in range(1, len(signs)) if signs[i] != signs[i - 1]]
+    if len(changes) != 1 or None in signs:
+        return None
+    at = changes[0]
+    if min(at, len(signs) - at) < (2 if sharps in signs else 3):
+        return None
+    return [(0, signs[0]), (lines[at][0], signs[-1])]
+
+
 def apply_layout(xml: str, layout: Layout) -> tuple[str, list[str]]:
     """(the music with the layout applied, a plain-words note for each thing that was changed)."""
     if layout.clef is None and layout.sharps is None and layout.time is None:
@@ -154,10 +183,12 @@ def apply_layout(xml: str, layout: Layout) -> tuple[str, list[str]]:
 
         if layout.sharps is not None:
             old_sigs = {k.sharps for k in part.recurse().getElementsByClass(key.KeySignature)}
+            keys = _two_keys(measures, layout.sharps) or [(0, layout.sharps)]
             for k in list(part.recurse().getElementsByClass(key.KeySignature)):
                 k.activeSite.remove(k)
-            first.insert(0, key.KeySignature(layout.sharps))
-            if old_sigs != {layout.sharps}:
+            for bar, sharps in keys:
+                measures[bar].insert(0, key.KeySignature(sharps))
+            if old_sigs != {s for _, s in keys}:
                 notes_made.append(f"key signature: the note reader had {' and '.join(_key_text(s) for s in sorted(old_sigs)) or 'none'}, "
-                                  f"the page has {_key_text(layout.sharps)}")
+                                  f"the page has {' and then '.join(_key_text(s) for _, s in keys)}")
     return GeneralObjectExporter(score).parse().decode("utf-8"), notes_made

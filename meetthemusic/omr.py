@@ -11,6 +11,7 @@ import os
 import json
 import subprocess
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,7 +22,8 @@ from .analysis import parse_musicxml, reading_quality
 from .prepare import prepare
 from .config import Settings
 from .errors import AppError, ErrorCode
-from .logging_setup import timed
+from . import trace
+from .logging_setup import log_event, timed
 from .orientation import axis_candidates, rotate
 from .validation import to_png_bytes
 
@@ -38,6 +40,7 @@ class OmrAttempt:
     wrong_ratio: float = 1.0
     error: str | None = None
     printed: dict | None = None  # the clef and key homr saw printed at the start of a single-line page
+    key_guess: int | None = None  # the key it read there without being sure anything is printed
 
     @property
     def usable(self) -> bool:
@@ -52,6 +55,18 @@ class OmrResult:
     upright_image: Image.Image
     attempts: list[OmrAttempt] = field(default_factory=list)
     printed: dict | None = None
+    key_guess: int | None = None
+
+
+_TELLING = ("Staff ", "Staffs ", "Staves:", "Systems after", "Found ", "No staffs", "Time signature", "homr_run:", "Traceback")
+
+
+def log_homr(call: str, output: str, returncode: int, **fields) -> None:
+    """What homr itself said: the staves it found, the clef and key it used on each, where it put the key back. All of it goes to a file
+    when files are kept."""
+    lines = [line.strip() for line in output.splitlines() if line.strip().startswith(_TELLING)]
+    log_event("homr_output", call=call, returncode=returncode, lines=[line[:300] for line in lines][:80], tail=output[-800:] if returncode else None,
+              file=trace.save(f"homr-{call}.log", output), **fields)
 
 
 def _homr_command(settings: Settings, path: Path) -> list[str]:
@@ -71,6 +86,7 @@ def run_homr(img: Image.Image, settings: Settings, staves: int | None = None, pa
         path.write_bytes(to_png_bytes(img))
         report = Path(tmp) / "layout.json"
         try:
+            started = time.perf_counter()
             proc = subprocess.run(
                 _homr_command(settings, path),
                 capture_output=True,
@@ -85,6 +101,7 @@ def run_homr(img: Image.Image, settings: Settings, staves: int | None = None, pa
         except FileNotFoundError as exc:
             raise AppError(ErrorCode.INTERNAL, "The music reader (homr) is not installed.") from exc
         output = proc.stdout + proc.stderr
+        log_homr("page", output, proc.returncode, duration_ms=round((time.perf_counter() - started) * 1000))
         staffs = max((int(n) for n in _STAFFS_RE.findall(output)), default=0)
         xml_path = path.with_suffix(".musicxml")
         xml = xml_path.read_text(encoding="utf-8") if proc.returncode == 0 and xml_path.exists() else None
@@ -94,8 +111,12 @@ def run_homr(img: Image.Image, settings: Settings, staves: int | None = None, pa
 
 def _attempt(img: Image.Image, rotation: int, settings: Settings, staves: int | None = None, page_layout: dict | None = None) -> OmrAttempt:
     with timed("omr_attempt", rotation=rotation) as log:
-        xml, staffs, tail, printed = run_homr(prepare(img) if settings.prepare_pages else img, settings, staves, page_layout)
-        attempt = OmrAttempt(rotation=rotation, musicxml=xml, staffs=staffs, printed=printed)
+        page = prepare(img) if settings.prepare_pages else img
+        trace.save(f"page-{rotation}.jpg", page)
+        xml, staffs, tail, printed = run_homr(page, settings, staves, page_layout)
+        trace.save(f"page-{rotation}.musicxml", xml)
+        guess = (printed or {}).get("key_guess")
+        attempt = OmrAttempt(rotation=rotation, musicxml=xml, staffs=staffs, printed=printed if guess is None else None, key_guess=guess)
         if xml is None:
             attempt.error = "no staffs found" if "No staffs found" in tail else "homr failed"
         else:
@@ -160,6 +181,8 @@ def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | No
             "No music could be read from this photo. Try a flat page, even lighting, and one page per photo.",
             {"attempts": [{"rotation": a.rotation, "error": a.error, "notes": a.notes} for a in attempts]},
         )
+    log_event("omr_chosen", rotation=best.rotation, axes=axes, upside_down_hint=upside_down_hint, wrong_ratio=round(best.wrong_ratio, 3),
+              others=[{"rotation": a.rotation, "measures": a.measures, "wrong_ratio": round(a.wrong_ratio, 3), "error": a.error} for a in attempts if a is not best])
     return OmrResult(
         musicxml=best.musicxml,
         rotation=best.rotation,
@@ -167,4 +190,5 @@ def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | No
         upright_image=rotate(img, best.rotation),
         attempts=attempts,
         printed=best.printed,
+        key_guess=best.key_guess,
     )

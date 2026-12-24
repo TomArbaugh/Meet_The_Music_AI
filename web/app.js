@@ -58,7 +58,8 @@ async function store(mode, fn) {
 }
 // Private windows can refuse to store a song (Safari's engine won't keep the picture). The song still opens and the chat goes on; it just
 // isn't there next time. Letting the error out would leave the chat box locked.
-const saveSession = (s) => store("readwrite", (os) => os.put(s)).catch((e) => console.warn("This song can't be saved in this window.", e));
+const saveSession = (s) => store("readwrite", (os) => os.put(s)).then(() => logAction("song_saved", { title: s.title, turns: s.history.length }))
+  .catch((e) => { logAction("save_failed", { error: String(e?.name || e) }); console.warn("This song can't be saved in this window.", e); });
 const loadSession = (id) => store("readonly", (os) => os.get(id));
 const listSessions = () => store("readonly", (os) => os.getAll());
 const deleteSession = (id) => store("readwrite", (os) => os.delete(id));
@@ -78,7 +79,7 @@ function setStatus(text) {
 // Errors show only their type, never the detail.
 const ERROR_TYPES = {
   INVALID_REQUEST: "Invalid request", INVALID_IMAGE: "Not a usable image", IMAGE_TOO_LARGE: "Image too large",
-  IMAGE_TOO_SMALL: "Image too small", NOT_SHEET_MUSIC: "Not sheet music", OMR_FAILED: "Couldn't read the music",
+  IMAGE_TOO_SMALL: "Image too small", RETAKE_PHOTO: "Please retake this photo", NOT_SHEET_MUSIC: "Not sheet music", OMR_FAILED: "Couldn't read the music",
   OMR_TIMEOUT: "Reading took too long", ANALYSIS_FAILED: "Analysis failed", INVALID_SIGNATURE: "Analysis expired",
   OFF_TOPIC: "Off topic", RATE_LIMITED: "Too many requests", FORBIDDEN: "Not allowed", BUDGET_REACHED: "Monthly budget reached",
   VISITOR_LIMIT: "Daily limit reached", REQUEST_TOO_LARGE: "Request too large", LLM_NOT_CONFIGURED: "Model not set up",
@@ -98,8 +99,17 @@ function setBusy(text) {
 
 function setError(err) {
   if (!err) { show("error", false); return; }
+  logAction("error_shown", { code: err.code || null, request_id: err.request_id || null });
   const id = err.request_id ? ` (reference: ${err.request_id})` : "";
-  $("error").textContent = `${errorType(err)}${id}`;
+  $("error").textContent = err.code === "RETAKE_PHOTO" ? `${errorType(err)}. ${err.message}` : `${errorType(err)}${id}`;
+  if (err.retry) { // the photo check can be wrong, so it never has the last word
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ghost";
+    button.textContent = "Read it anyway";
+    button.addEventListener("click", err.retry);
+    $("error").append(" ", button);
+  }
   show("error", true);
 }
 
@@ -131,6 +141,7 @@ $("sessions").addEventListener("change", async (e) => {
 $("delete-session").addEventListener("click", async () => {
   if (!current || !confirm(`Delete "${current.title}" from this browser?`)) return;
   await deleteSession(current.id);
+  logAction("song_deleted", { title: current.title });
   current = null;
   player.stop();
   show("now-playing", false);
@@ -162,7 +173,7 @@ function loadSoggy(event, again = false) {
   soggyPage = { origin, loaded: false, ready: false };
   $("soggy-frame").src = event.url; // sets the key and pattern; it plays nothing until it is told to
 }
-$("soggy-frame").addEventListener("load", () => { soggyPage.loaded = true; });
+$("soggy-frame").addEventListener("load", () => { soggyPage.loaded = true; logAction("soggy_loaded", { origin: soggyPage.origin }); });
 
 // Only ever called from a click or a typed yes.
 function openSoggy(event) {
@@ -172,6 +183,7 @@ function openSoggy(event) {
   loadSoggy(event, soggyPage.loaded && !soggyPage.ready); // loaded but silent: it wasn't reachable then, so try again
   soggy = { origin, config: event.config, started: soggyPage.ready };
   $("soggy-title").textContent = `Soggy Notes · ${event.label}`;
+  logAction("soggy_opened", { label: event.label, ready: soggyPage.ready });
   show("soggy-modal", true);
   if (soggyPage.ready) playSoggy();
   $("soggy-close").focus();
@@ -179,6 +191,7 @@ function openSoggy(event) {
 
 function closeSoggy() {
   show("soggy-modal", false);
+  logAction("soggy_closed");
   if (soggy) loadSoggy({ url: `${soggy.origin}/`, origin: soggy.origin }, true); // loading it afresh stops the sound, and has it ready for next time
   soggy = null;
 }
@@ -198,6 +211,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("sogg
 function playSoggy() {
   if (!soggy) return;
   player.stop();
+  logAction("soggy_play", { pattern: soggy.config.pattern, key: soggy.config.key || null, playback: soggy.config.playback || null });
   $("soggy-frame").contentWindow?.postMessage({ type: "ear-trainer:configure", ...soggy.config, play: true }, soggy.origin);
 }
 $("soggy-replay").addEventListener("click", playSoggy);
@@ -207,6 +221,7 @@ $("soggy-replay").addEventListener("click", playSoggy);
 window.addEventListener("message", (e) => {
   if (e.origin !== soggyPage.origin || e.source !== $("soggy-frame").contentWindow || e.data?.type !== "ear-trainer:ready") return;
   soggyPage.ready = true;
+  logAction("soggy_ready", { waiting: !!soggy });
   if (!soggy || soggy.started) return;
   soggy.started = true;
   playSoggy();
@@ -437,10 +452,11 @@ async function shrink(file) {
   } catch { return file; }
 }
 
-async function analyzeFile(file, keepNotice = false) {
+async function analyzeFile(file, keepNotice = false, anyway = false) {
   if (analyzing) return;
   if (!keepNotice) setError(null);
   const problem = validateFile(file);
+  logAction("photo_chosen", { type: file.type, size: file.size, refused: problem });
   if (problem) { setError({ code: "INVALID_IMAGE" }); return; }
 
   analyzing = true;
@@ -450,28 +466,31 @@ async function analyzeFile(file, keepNotice = false) {
     const hash = await fileHash(file);
     const known = hash ? (await listSessions()).find((s) => s.hash === hash) : null;
     if (known) {
+      logAction("opened_saved_copy", { title: known.title });
       await openSession(known);
       setStatus("That page is already saved, so I opened it without uploading it again.");
       setTimeout(() => { if (!analyzing) setStatus(null); }, 6000);
       analyzing = false;
       return;
     }
-    await readNewSong(file, hash);
+    await readNewSong(file, hash, anyway);
   } finally {
     analyzing = false;
     setBusy(null);
   }
 }
 
-async function readNewSong(file, hash) {
+async function readNewSong(file, hash, anyway = false) {
   show("empty", false);
   setStatus("Reading the music. This takes 10–60 seconds…");
   setBusy("Reading the music. This takes 10–60 seconds…");
   const form = new FormData();
   form.append("image", await shrink(file));
+  if (anyway) form.append("anyway", "true");
   try {
     const res = await fetch("/api/analyze", { method: "POST", body: form });
     const body = await res.json().catch(() => null);
+    logAction("photo_read", { status: res.status, request_id: res.headers.get("x-request-id") });
     if (!res.ok) throw body?.error || { message: `Server error (${res.status}).` };
     const session = {
       id: crypto.randomUUID(),
@@ -489,6 +508,7 @@ async function readNewSong(file, hash) {
     await saveSession(session);
     await openSession(session);
   } catch (err) {
+    if (err?.code === "RETAKE_PHOTO") err.retry = () => { logAction("read_anyway"); analyzeFile(file, false, true); };
     setError(err instanceof Error ? { code: "UNREACHABLE" } : err);
     if (!current) show("empty", true);
   } finally {
@@ -567,6 +587,8 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("stoc
 // ---------- Rendering --------------------------------------------------------------------
 async function openSession(session) {
   current = session;
+  logAction("song_opened", { title: session.title, measures: session.analysis.measures, chords: session.analysis.chords.length, has_playback: !!session.playback,
+    chord_events: (session.playback?.events || []).filter((e) => e[3] === 1).length, turns: session.history.length });
   setError(null);
   show("empty", false);
   show("result", true);
@@ -635,6 +657,7 @@ async function renderScore(xml) {
   const el = $("score");
   el.replaceChildren();
   if (!window.opensheetmusicdisplay) {
+    logAction("score_viewer_missing");
     el.textContent = "The score viewer couldn't load (it comes from a CDN).";
     return;
   }
@@ -642,7 +665,9 @@ async function renderScore(xml) {
     osmd = new opensheetmusicdisplay.OpenSheetMusicDisplay(el, { autoResize: true, drawTitle: false, drawingParameters: "compacttight" });
     await osmd.load(xml);
     osmd.render();
+    logAction("score_drawn", { measures: osmd.Sheet?.SourceMeasures?.length ?? null, staves: osmd.Sheet?.Staves?.length ?? null });
   } catch (e) {
+    logAction("score_failed", { error: String(e?.message || e).slice(0, 300) });
     el.textContent = "The reading couldn't be drawn as a score, but the analysis and chat still work.";
   }
 }
@@ -780,6 +805,7 @@ function playSelected() {
   let last = parseInt($("to").value, 10);
   if (Number.isNaN(first)) first = b.lo;
   if (Number.isNaN(last)) last = b.hi;
+  logAction("play_button");
   const msg = playRange(Math.max(b.lo, Math.min(first, b.hi)), Math.max(b.lo, Math.min(last, b.hi)), true);
   if (msg) addMessage("cue", msg, "cue");
 }
@@ -883,6 +909,7 @@ $("chat-form").addEventListener("submit", async (e) => {
   $("chat-input").value = "";
 
   const offered = current.history.at(-1)?.soggy;
+  logAction("chat_sent", { chars: message.length, offer_waiting: !!offered });
   if (offered && YES.test(message)) { // no trip to the server: the sound has to start from this key press
     openSoggy(offered);
     addMessage("user", message);
@@ -894,6 +921,7 @@ $("chat-form").addEventListener("submit", async (e) => {
   }
   const command = parsePlayCommand(message);
   if (command) {
+    logAction("typed_play_command", command === "all" ? { all: true } : command);
     addMessage("user", message);
     const b = measureBounds();
     const range = command === "all" ? (b ? { first: b.lo, last: b.hi } : { first: 1, last: 1 }) : command;
@@ -950,6 +978,7 @@ $("chat-form").addEventListener("submit", async (e) => {
         else if (event.type === "error") failed = event;
         else if (event.type === "play") {
           const problem = playRange(event.first, event.last);
+          logAction("chat_plays", { first: event.first, last: event.last, problem });
           const cue = addMessage("cue", problem || cueText(event.first, event.last), "cue");
           $("messages").insertBefore(cue, bubble); // cue above the reply that is still streaming
         }
@@ -961,6 +990,7 @@ $("chat-form").addEventListener("submit", async (e) => {
     else failed = err instanceof Error ? { code: "UNREACHABLE" } : err;
   }
   chatAbort = null;
+  logAction("chat_done", { chars: reply.length, stopped, failed: failed?.code || null, guarded, sources: sources.length, offer: offer?.label || null });
   show("stop-chat", false);
   show("send", true);
 

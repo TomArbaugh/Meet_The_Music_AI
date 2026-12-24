@@ -15,24 +15,25 @@ This is a photo of printed sheet music, taken for a music-analysis app. Report w
 (three staves per system: the solo line, then the piano's two). False otherwise.
 - clef_first_line_only: true if a clef is printed at the start of the first line of music and the lines below it start with no clef, \
 as in many jazz fake books. False if the lines each start with a clef, or if you cannot tell.
-- measures: how many bars (measures) the page has in all, counted one by one between the bar lines, across every line of music and \
-every piece on the page (a bar at the end of a line counts once). For a piano grand staff, count each bar once, not once per staff. \
-Null if you cannot tell.
 - titles: titles of the pieces on the page, in reading order. Empty if none are printed.
-- chord_symbols: the lead-sheet chord symbols printed above the staff (like Am7, EbM7, G7/D, \
-D7b5b9), each with the number of the measure it sits over. Number measures from 1 at the first \
-measure of the first system, and keep counting across systems, and through any later pieces on \
-the same page, in reading order. A pickup measure counts as measure 1. When a measure has more \
-than one chord, list them in order. Copy each symbol as printed, writing flats as b and sharps \
-as #. Leave the list empty when no chord symbols are printed. Fingering numbers, string \
-numbers, position labels and Roman numerals are not chord symbols.
-- photo_issues: always an empty list. Write no notes or comments of your own.
+- lines: every line of music on the page, from top to bottom and through every piece on it. A line is one row of music across the \
+page: a single staff, or the staves joined together when there are several (count a joined group once). For each line:
+  - bars: how many bars (measures) it has, counted between its bar lines. A bar that runs to the end of the line counts, and so does \
+a short pickup bar.
+  - chords: the lead-sheet chord symbols printed above this line (like Am7, EbM7, G7/D, D7b5b9), each with the number of the bar it \
+sits over, where 1 is the first bar of this line. When a bar has more than one chord, list them in order. Leave out bars with no \
+chord symbol printed; never repeat an earlier chord. Copy each symbol as printed, writing flats as b and sharps as #. Empty when none \
+are printed. Fingering numbers, string numbers, position labels and Roman numerals are not chord symbols.
 
 Report only what is printed. Never work out chords from the notes."""
 
 ORIENTATION_PROMPT = """\
 This is a photo of printed sheet music. Is it upside down? Look at the words and numbers on the page (title, chord names, page \
 number) and at the clefs. upside_down: true only if they are upside down in the image."""
+
+FIRST_KEY_PROMPT = """\
+This is a photo of printed sheet music. Look only at the first staff of music, between the clef and the first note (or the time \
+signature). Count the flat signs there and the sharp signs there. Flats look like a small b, sharps like #. Answer 0 when there are none."""
 
 GUARD_SYSTEM = """\
 You screen messages sent to a sheet-music tutoring chat. The user has uploaded a page of sheet \

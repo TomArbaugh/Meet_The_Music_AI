@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from . import trace
 from .notices import warn
 from .logging_setup import log_event
 from music21 import clef, converter, harmony, interval, key, meter, note, pitch, stream, tempo
@@ -255,9 +256,10 @@ def _note_text(n: note.GeneralNote) -> str:
 
 def _bar_notes(m: stream.Measure) -> list[note.GeneralNote]:
     """The notes and rests of a bar in order, including those written in separate voices. Hidden rests (fillers) are left out there."""
+    # A chord symbol counts as a chord to music21, but it is printed above the staff: it is not one of the notes.
     if not m.voices:
-        return list(m.notesAndRests)
-    found = [(float(n.getOffsetInHierarchy(m)), n) for n in m.recurse().notesAndRests if not (n.isRest and n.style.hideObjectOnPrint)]
+        return [n for n in m.notesAndRests if not isinstance(n, harmony.ChordSymbol)]
+    found = [(float(n.getOffsetInHierarchy(m)), n) for n in m.recurse().notesAndRests if not isinstance(n, harmony.ChordSymbol) and not (n.isRest and n.style.hideObjectOnPrint)]
     return [n for _, n in sorted(found, key=lambda x: x[0])]
 
 
@@ -293,6 +295,10 @@ def _key_sig_text(sharps: int) -> str:
 def normalize_chord_symbol(symbol: str) -> str:
     """Printed symbols → music21 figures: ♭/♯ glyphs, a minus sign after the root means minor (A-7 is Am7), and a flat root written 'b' → '-'."""
     s = symbol.strip().replace("♭", "b").replace("♯", "#").replace("Δ7", "maj7").replace("Δ", "maj7")
+    if m := re.fullmatch(r"([A-G])([#b]?)\([b-]5\)(?:/([A-G])([#b]?))?", s):  # C(b5): a major chord with a flat fifth. Without the brackets it would be Cb.
+        return f"{m[1]}{m[2].replace('b', '-')}b5" + (f"/{m[3]}{m[4].replace('b', '-')}" if m[3] else "")
+    s = re.sub(r"7?\(?alt\)?(?=/|$)", "7b9#9#5", s)  # C7alt: the altered dominant, with both ninths and a raised fifth
+    s = re.sub(r"(?:°|dim|(?<=[A-G#b])o)\(?maj7\)?", "mM7b5", s)  # G°maj7: a diminished chord with a major seventh
     s = re.sub(r"\((maj7|[b#+]\d+(?:[b#+]\d+)*)\)", r"\1", s, flags=re.I)  # C7(b9) → C7b9, Cm(maj7) → Cmmaj7
     s = re.sub(r"(?<=.)(?:Maj|MAJ|MA|Ma|ma(?!j))(?=\d)", "maj", s)  # CMaj7, CMA7, Cma7 → Cmaj7
     s = re.sub(r"^([A-G][#b]?)6/9", r"\g<1>6add9", s)  # not a slash bass
@@ -331,6 +337,10 @@ def jazz_roman(figure: str, cs: harmony.ChordSymbol, tonality: key.Key) -> str |
 
     head, _, bass = figure.partition("/")
     suffix = _ROOT_RE.sub("", head)
+    if suffix == "7b9#9#5":
+        suffix = "7alt"
+    elif suffix == "mM7b5":
+        numeral, suffix = numeral.lower(), "o(maj7)"
     if suffix.startswith("m7b5"):
         numeral, suffix = numeral.lower(), "ø7" + suffix[4:]
     elif suffix.startswith("dim"):
@@ -439,9 +449,12 @@ def analyze(
     rotation: int = 0,
     printed_text: list[str] | None = None,
     solo: bool = False,
+    chords_sure: bool | None = None,
+    page_sharps: int | None = None,
 ) -> tuple[Analysis, str, Playback]:
     """Analyze homr's MusicXML. Returns the analysis, MusicXML with chord symbols merged in,
-    and note timings for playback."""
+    and note timings for playback. `chords_sure`: whether every chord is known to be over the right bar (None: judge by the bar numbers).
+    `page_sharps`: the key signature Claude read from the page."""
     score = parse_musicxml(xml)
     flat = score.flatten()
     notes = list(flat.getElementsByClass(note.Note)) + list(flat.getElementsByClass("Chord"))
@@ -470,11 +483,13 @@ def analyze(
     sigs = list(flat.getElementsByClass(key.KeySignature))
     # One vote per staff (its first printed signature), so a part that repeats the signature in every bar does not outvote the others.
     firsts = [next(iter(pt.recurse().getElementsByClass(key.KeySignature)), None) for pt in (score.parts if len(score.parts) else [score])]
+    if len(firsts) == 1 and firsts[0] is not None and page_sharps is not None:  # two pieces on the page: the one Claude read the key of is the page's own
+        firsts = [min(sigs, key=lambda k: abs(k.sharps - page_sharps))]
     printed = _printed_sharps([k for k in firsts if k is not None])  # the signature most of the page prints (a solo line may print another one)
     if sigs:
         result.key_signature = _key_sig_text(printed if printed is not None else sigs[0].sharps)
         if len({s.sharps for s in sigs}) > 1:
-            warn(result.warnings, "Key signature differs between staves", "the key signature changes, or was misread, in part of the page")
+            warn(result.warnings, "Key signature differs between staves" if len(firsts) > 1 else "Key signature changes partway down the page", "the key signature changes, or was misread, in part of the page")
 
     tonality: key.Key | None = None
     if notes:
@@ -482,12 +497,17 @@ def analyze(
             tonality = score.analyze("key")
             result.estimated_key = _key_text(tonality)
             result.key_confidence = round(float(tonality.correlationCoefficient), 2)
+            by_notes, chosen_by = result.estimated_key, "statistics of the notes"
             if printed is not None:
                 fixed = _key_from_signature(printed, notes, tonality, chord_symbols)
                 if fixed is not tonality:
                     tonality = fixed
                     result.estimated_key = _key_text(fixed)
                     result.key_confidence = None  # chosen by the printed signature and the page's first chord or last note, not by a score
+                    chosen_by = "printed key signature with the first chord or last note"
+            trace.fact(key_chosen_by=chosen_by)
+            log_event("key_decided", signature=printed, by_notes=by_notes, used=result.estimated_key, chosen_by=chosen_by,
+                      first_chord=_first_chord(chord_symbols), signatures=[k.sharps if k is not None else None for k in firsts])
         except Exception:  # noqa: BLE001
             warn(result.warnings, "Key couldn't be estimated")
 
@@ -497,9 +517,10 @@ def analyze(
     unread: set[int] = set()
     if chord_symbols:
         max_measure = max((m for m, _ in chord_symbols), default=0)
-        aligned = 0 < max_measure <= len(measures) + 1
+        fits = 0 < max_measure <= len(measures) + 1
+        aligned = fits if chords_sure is None else fits and chords_sure  # placed, but not certain, on a line whose bars were counted differently
         for number, symbols in chord_symbols:
-            m = by_number.get(number) if aligned else None
+            m = by_number.get(number) if fits else None
             offsets = chord_offsets(len(symbols), m) if m is not None else []
             for i, symbol in enumerate(symbols):
                 info, cs = chord_info(symbol, number, tonality)
@@ -509,7 +530,9 @@ def analyze(
                 elif cs is None:
                     unread.add(number)
         result.chords_aligned = aligned
-        if not aligned:
+        log_event("chords_placed", lined_up=aligned, last_chord_bar=max_measure, bars=len(measures), count=len(result.chords),
+                  not_understood=[[c.measure, c.symbol] for c in result.chords if not c.pitches], no_such_bar=[n for n, _ in chord_symbols if n not in by_number])
+        if not fits:
             warn(result.warnings, "Chord symbols not lined up with the bars", "they are listed in order instead")
 
     for m in measures[:MAX_MEASURE_LINES]:
@@ -532,6 +555,13 @@ def analyze(
 
     merged_xml = GeneralObjectExporter(score).parse().decode("utf-8")
     playback = build_playback(score, solo, frozenset(unread))
+    lasts = {}
+    for start, dur, _, voice in playback.events:
+        if voice == 1:
+            lasts[round(start, 3)] = round(dur, 3)
+    log_event("playback_built", bars=len(playback.measures), length=playback.measures[-1].start + playback.measures[-1].dur if playback.measures else 0,
+              odd_bars=[[m.n, m.dur] for m in playback.measures if m.dur != playback.measures[0].dur][:40], notes=sum(e[3] == 0 for e in playback.events),
+              chords=len(lasts), silent_chords=[[c.measure, c.symbol] for c in result.chords if not c.pitches], solo_shift=playback.solo_shift)
     if playback.solo_shift:
         up, name = playback.solo_shift > 0, interval.Interval(abs(playback.solo_shift)).niceName.lower()
         result.solo_sounds = (f"The solo part sounds a {name} {'higher' if up else 'lower'} than it is printed (a transposing instrument, or a "

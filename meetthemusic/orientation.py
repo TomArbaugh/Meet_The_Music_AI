@@ -12,6 +12,8 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .logging_setup import log_event
+
 UPRIGHT_ABOVE = 1.25
 SIDEWAYS_BELOW = 0.8
 
@@ -39,11 +41,9 @@ def line_ratio(img: Image.Image, long_side: int = 1000, tiles: int = 6) -> float
 def axis_candidates(img: Image.Image) -> list[int]:
     """Rotations (CCW degrees) worth reading: [0], [90], or both when the page is ambiguous."""
     ratio = line_ratio(img)
-    if ratio >= UPRIGHT_ABOVE:
-        return [0]
-    if ratio <= SIDEWAYS_BELOW:
-        return [90]
-    return [0, 90]
+    axes = [0] if ratio >= UPRIGHT_ABOVE else [90] if ratio <= SIDEWAYS_BELOW else [0, 90]
+    log_event("page_axis", ratio=round(float(ratio), 3), rotations=axes)
+    return axes
 
 
 def rotate(img: Image.Image, degrees: int) -> Image.Image:

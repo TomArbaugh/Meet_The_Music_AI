@@ -21,7 +21,7 @@ from pydantic import BaseModel, ValidationError
 from .analysis import Analysis
 from .config import Settings
 from .errors import AppError, ErrorCode
-from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, ToolTurn, TopicVerdict, VisionReading
+from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, ToolTurn, TopicVerdict, VisionReading, answered, between_rounds
 from .logging_setup import log_event
 from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, VISION_PROMPT, guard_input
 
@@ -162,6 +162,7 @@ class OllamaLLM:
                 return
 
             messages.append({"role": "assistant", "content": "".join(text_parts), "tool_calls": calls})
+            all_ok = True
             for call in calls:
                 fn = call.get("function") or {}
                 name, args = fn.get("name"), fn.get("arguments")
@@ -171,7 +172,12 @@ class OllamaLLM:
                     except json.JSONDecodeError:
                         args = None
                 ok, text, event = turn.run(name, args)
+                all_ok = all_ok and ok
                 if event:
                     yield event
                 messages.append({"role": "tool", "tool_name": name, "content": text})
+            if answered("".join(text_parts), all_ok, may_play):
+                return
+            if gap := between_rounds("".join(text_parts)):
+                yield ("text", gap)
         yield ("text", "\n\n*(Stopped after several playback requests.)*")

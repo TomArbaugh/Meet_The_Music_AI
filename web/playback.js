@@ -151,6 +151,9 @@ class Player {
       this._raf = requestAnimationFrame(tick);
     };
     this._raf = requestAnimationFrame(tick);
+    const inRange = data.events.filter((e) => e[0] >= this._from - 1e-6 && e[0] < this._to - 1e-6);
+    logAction("play", { first, last, bpm, chords_on: chords, swing, start_fraction: startFraction, length_beats: this._to - this._from,
+      notes: inRange.filter((e) => e[3] !== 1).length, chord_notes: inRange.filter((e) => e[3] === 1).length, scheduled: this._notes.length, sound: this.ctx.state });
     return true;
   }
 
@@ -163,6 +166,7 @@ class Player {
     const was = this._opts;
     this._opts = { ...was, ...next };
     if (this._opts.chords !== was.chords) this.chordBus.gain.setTargetAtTime(this._opts.chords ? 1 : 0, this.ctx.currentTime, 0.02);
+    logAction("play_options", { bpm: this._opts.bpm, chords_on: this._opts.chords, swing: this._opts.swing });
     if (this._opts.bpm === was.bpm && this._opts.swing === was.swing) return;
     const now = this.ctx.currentTime;
     const reached = Math.max((now - this._t0) / this._secPerQ + this._from, this._from);
@@ -175,6 +179,7 @@ class Player {
     if (!this.playing) return;
     const now = this.ctx.currentTime;
     const q = this._from + Math.min(Math.max(fraction, 0), 0.999) * (this._to - this._from);
+    logAction("seek", { fraction });
     this._cancelUpcoming(now);
     this._schedule(q, now + 0.04);
   }
@@ -190,6 +195,7 @@ class Player {
     this._notes = [];
     const was = this.playing;
     this.playing = false;
+    if (was) logAction("play_ended", { finished });
     if (was && this.onEnd) this.onEnd(finished);
   }
 }

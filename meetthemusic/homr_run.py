@@ -37,7 +37,7 @@ LEFT_ZONE_UNITS = 12  # how far from the staff's left end a clef or key shape st
 
 CLEF_NAMES = {"clef_F4": "bass", "clef_G2": "treble", "clef_C3": "alto", "clef_C4": "tenor"}
 
-STATE = SimpleNamespace(page=None, printed=None, music_seen=False, held=None, sharps=None, heads=[], ink=None, boxes=[], voice_of={}, carry={}, force=None, steps=[], to_input=None, input_shape=None)
+STATE = SimpleNamespace(page=None, printed=None, guess=None, music_seen=False, held=None, sharps=None, heads=[], ink=None, boxes=[], voice_of={}, carry={}, force=None, steps=[], to_input=None, input_shape=None)
 
 _ANCHOR = "lift_token = detokenize(lift_sample, self.inv_lift_vocab)"
 _HOOK = """\
@@ -113,6 +113,8 @@ def _put_back_key(index: int, staff, symbols: list, opening: list, printed: bool
     cut_out = bool(STATE.page.get("opening"))
     if first and printed and clef in CLEF_NAMES and read is not None and not cut_out:
         STATE.printed = {"clef": CLEF_NAMES[clef], "sharps": read, "one_key": True, "opening": opening}
+    elif first and read is not None and not cut_out:
+        STATE.guess = read  # less sure: no clef shape was found beside it
     if first:
         if STATE.printed:
             STATE.sharps = read
@@ -126,7 +128,9 @@ def _put_back_key(index: int, staff, symbols: list, opening: list, printed: bool
         return symbols
     signs = scan_signs(symbols, clef, staff, STATE.heads, STATE.ink)
     out, STATE.held, put_back, restored = restore_key(symbols, signs, STATE.sharps, STATE.held)
-    eprint(f"Staff {index}: key {STATE.sharps}: {len(signs)} signs seen, key put back on {put_back} notes, {restored} naturals kept")
+    eprint(f"Staff {index}: key {STATE.sharps}: {len(signs)} signs seen, key put back on {put_back} notes, {restored} naturals kept"
+           f"; signs at {' '.join(symbols[i].pitch for i in sorted(signs)) or 'none'}"
+           f"; changed {' '.join(a.pitch + b.lift for a, b in zip(symbols, out) if a.lift != b.lift) or 'none'}")
     return out
 
 
@@ -218,16 +222,16 @@ def install() -> None:
         STATE.voice_of = {id(s): v for row in staffs for v, s in enumerate(row.staffs)}
         STATE.carry = {}
         STATE.page = json.loads(os.environ.get("MT_PAGE_LAYOUT") or "null")
-        STATE.printed, STATE.music_seen, STATE.held, STATE.sharps = None, False, None, None
+        STATE.printed, STATE.guess, STATE.music_seen, STATE.held, STATE.sharps = None, None, False, None, None
         if STATE.page and STATE.page.get("opening"):
             # A line cut out of its page: it opens with the clef and key the page's first line printed, unless it prints its own.
             STATE.carry = {0: [(tuple(ids), rhythm) for ids, rhythm in STATE.page["opening"]]}
         eprint("Staves: voices", sorted(set(STATE.voice_of.values())), "rows per voice", {v: list(STATE.voice_of.values()).count(v) for v in set(STATE.voice_of.values())})
         voices = parse_staffs(debug, staffs, *args, **kwargs)
         report = os.environ.get("MT_LAYOUT_JSON")
-        if report and STATE.printed:
+        if report and (STATE.printed or STATE.guess is not None):
             with open(report, "w", encoding="utf-8") as f:
-                json.dump(STATE.printed, f)
+                json.dump(STATE.printed or {"key_guess": STATE.guess}, f)
         eprint("Staves: homr returned", len(voices), "voice(s); systems (newlines) per voice:",
                [sum(1 for sym in voice if getattr(sym, "rhythm", "") == "newline") for voice in voices],
                "; symbols per voice:", [len(voice) for voice in voices])

@@ -27,6 +27,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from .logging_setup import log_event
+
 TERMS_PATH = Path(__file__).with_name("music_terms.txt")
 MIN_CONFIDENCE = 0.9  # the text finder's score; real words score 0.95+, while rows of notes and chords it misreads as text score 0.5-0.86
 MIN_LETTERS = 2  # a box with fewer letters than this is left alone
@@ -96,7 +98,8 @@ def printed_text(img: Image.Image) -> list[str]:
     things up in them. Returns [] if the text finder fails."""
     try:
         found = _find_text(img)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        log_event("text_finder_failed", error=f"{type(exc).__name__}: {exc}"[:200])
         return []
     words = [(float(box.min(axis=0)[1]), float(box.min(axis=0)[0]), text) for box, text, score in found if should_erase(text, float(score))]
     lines: list[str] = []
@@ -110,8 +113,10 @@ def printed_text(img: Image.Image) -> list[str]:
 def erase_words(img: Image.Image) -> Image.Image:
     try:
         found = _find_text(img)
-    except Exception:  # noqa: BLE001 - never let the text finder stop a reading
+    except Exception as exc:  # noqa: BLE001 - never let the text finder stop a reading
+        log_event("text_finder_failed", error=f"{type(exc).__name__}: {exc}"[:200])
         return img
+    log_event("words_erased", erased=[t for _, t, s in found if should_erase(t, float(s))][:80], kept=[[t, round(float(s), 2)] for _, t, s in found if not should_erase(t, float(s))][:120])
     out = np.array(img.convert("RGB"))
     height, width = out.shape[:2]
     for box, text, score in found:

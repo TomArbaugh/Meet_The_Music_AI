@@ -480,7 +480,7 @@ def _bar_count_route(monkeypatch, said, first_bars, by_systems_bars, staves_per_
         async def vision(self, jpeg):
             return reading
 
-    def fake_systems(image, settings, bar_beats=None, staves=None, clef_name=None, clef_once=False, printed=None):
+    def fake_systems(image, settings, bar_beats=None, staves=None, clef_name=None, clef_once=False, printed=None, page_lines=None):
         called["systems"] += 1
         called["beats"] = bar_beats
         if second is None:
@@ -516,6 +516,21 @@ def test_the_first_reading_is_kept_if_reading_by_systems_is_no_closer(monkeypatc
     assert "Bar count differs from the page" in r.json()["analysis"]["warnings"]
     r, _ = _bar_count_route(monkeypatch, said=8, first_bars=7, by_systems_bars=None)  # nothing could be read by systems
     assert r.json()["analysis"]["measures"] == 7 and "Bar count differs from the page" in r.json()["analysis"]["warnings"]
+
+
+def test_a_line_in_another_time_is_kept_when_every_crop_is_a_line_of_music(monkeypatch):
+    from meetthemusic import systems
+    from PIL import Image
+    made = {i: systems.Piece(tag=i, top=300 * i, musicxml=_page("c4 d e f | c4 d e f"), from_tag=i, bars=2, full_bars=0 if i == 1 else 2, notes=8) for i in (1, 2, 3)}
+    monkeypatch.setattr(systems, "prepare", lambda img: img)
+    monkeypatch.setattr(systems, "find_staves", lambda img, s: [{"min_x": 0, "max_x": 900, "min_y": 100 + 300 * i, "max_y": 160 + 300 * i} for i in range(3)])
+    monkeypatch.setattr(systems, "_read_crop", lambda crop, settings, beats=None, staves=1: made[crop.tag])
+    page = Image.new("RGB", (900, 1000), "white")
+    assert systems.read_by_systems(page, main.settings, 4, page_lines=(3, 7)).bars == 6  # line 1 is a piece in 2/4
+    assert systems.read_by_systems(page, main.settings, 4, page_lines=(2,)).bars == 4  # one crop too many: the one with no full bar isn't music
+    assert systems.read_by_systems(page, main.settings, 4).bars == 4
+    made[1].notes = 1
+    assert systems.read_by_systems(page, main.settings, 4, page_lines=(3, 7)).bars == 4
 
 
 def test_a_piano_page_is_not_read_by_systems(monkeypatch):
@@ -1117,6 +1132,57 @@ def test_the_clef_and_key_homr_saw_printed_are_used_over_claudes(monkeypatch):
 def test_claudes_clef_and_key_are_used_when_homr_saw_none(monkeypatch):
     analysis, _ = _printed_route(monkeypatch, 1, None)
     assert analysis["key_signature"].startswith("5 flats") and analysis["clefs"] == ["G2"]
+
+
+def _key_vote(monkeypatch, guess, again, claude=-2, staves=1):
+    """(does the key change, the key after) when the note reader read `guess` without being sure and Claude, asked again, says `again`."""
+    import asyncio
+    from types import SimpleNamespace
+    from PIL import Image
+
+    asked = []
+
+    class Seer:
+        async def first_key(self, jpeg):
+            asked.append(1)
+            if again == "fails":
+                raise main.AppError(main.ErrorCode.MODEL_UNAVAILABLE, "no answer")
+            return again
+
+    monkeypatch.setattr(main, "get_llm", lambda: Seer())
+    reading = VisionReading(is_sheet_music=True, upside_down=False, titles=[], key_sharps=claude, staves_per_system=staves)
+    changed = asyncio.run(main._settle_key(reading, SimpleNamespace(key_guess=guess, upright_image=Image.new("RGB", (50, 50)))))
+    return changed, reading.key_sharps, len(asked)
+
+
+def test_two_votes_out_of_three_settle_the_key(monkeypatch):
+    assert _key_vote(monkeypatch, guess=-1, again=-1) == (True, -1, 1)
+    assert _key_vote(monkeypatch, guess=-1, again=-2) == (False, -2, 1)
+    assert _key_vote(monkeypatch, guess=-1, again=-3) == (False, -2, 1)  # three answers: the full reading stands
+    assert _key_vote(monkeypatch, guess=-1, again="fails") == (False, -2, 1)
+
+
+def test_the_key_is_only_asked_about_when_there_is_a_real_disagreement(monkeypatch):
+    assert _key_vote(monkeypatch, guess=-2, again=-1) == (False, -2, 0)
+    assert _key_vote(monkeypatch, guess=0, again=0, claude=1) == (False, 1, 0)  # it says 0 when it sees nothing
+    assert _key_vote(monkeypatch, guess=None, again=0) == (False, -2, 0)
+    assert _key_vote(monkeypatch, guess=-1, again=-1, staves=2) == (False, -2, 0)
+
+
+def test_joined_staves_on_the_photo_overrule_claudes_single_ones(monkeypatch):
+    import asyncio
+    from meetthemusic.llm import VisionLine
+
+    def after(joined, said=1):
+        monkeypatch.setattr(main, "joined_staves", lambda page: joined)
+        reading, warnings = VisionReading(is_sheet_music=True, upside_down=False, titles=[], staves_per_system=said, lines=[VisionLine(bars=b, chords=[]) for b in (7, 7, 7, 7, 6, 6, 6, 6)]), []
+        asyncio.run(main._check_joined(reading, None, warnings))
+        return reading.staves_per_system, reading.bars_per_line, reading.measures, len(warnings)
+
+    assert after(4) == (4, [7, 6], 13, 1)
+    assert after(None) == (1, [7, 7, 7, 7, 6, 6, 6, 6], 52, 0)
+    assert after(1, said=2) == (1, [7, 7, 7, 7, 6, 6, 6, 6], 52, 1)  # tablature under a staff isn't a second staff
+    assert after(None, said=2)[0] == 2 and after(2, said=3) == (3, [7, 7, 7, 7, 6, 6, 6, 6], 52, 0)
 
 
 def test_a_piano_page_is_left_out_of_the_key_fix(monkeypatch):

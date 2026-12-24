@@ -92,6 +92,7 @@ class Settings(BaseSettings):
     # --- OMR ----------------------------------------------------------------
     homr_bin: str = Field(default_factory=_default_homr_bin)
     homr_timeout_s: float = 180.0
+    check_photos: bool = True  # look the photo over first: put right what can be, ask for a new one if it can't be read (meetthemusic/pagecheck.py)
     prepare_pages: bool = True  # erase words (not music terms) before reading; never crops or resizes (meetthemusic/prepare.py)
     # If more than this share of measures have the wrong length, retry upside down.
     flip_retry_threshold: float = 0.5
@@ -120,6 +121,9 @@ class Settings(BaseSettings):
     soggy_notes_url: str = "https://soggynotes.com"
 
     log_level: str = "INFO"
+    # Development: a copy of the log is kept in this folder, and the files behind each reading next to it (.data/readings/). Empty turns
+    # both off. Production keeps no files: its log goes to CloudWatch.
+    log_dir: str = ".data/logs"
 
     @model_validator(mode="after")
     def _apply_environment(self) -> "Settings":
@@ -132,6 +136,8 @@ class Settings(BaseSettings):
             self.embeddings = "bedrock"
         if "client_ip_header" not in given:
             self.client_ip_header = "cloudfront-viewer-address"
+        if "log_dir" not in given:
+            self.log_dir = ""
         problems = []
         if self.llm_provider not in ("converse", "bedrock", "anthropic"):
             problems.append(f"MT_LLM_PROVIDER={self.llm_provider!r} is not allowed in production (use anthropic, converse or bedrock)")

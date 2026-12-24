@@ -61,6 +61,7 @@ class NormalizedImage:
     sha256: str  # of the original upload, for logs (never log the image itself)
     original_format: str
     original_size: tuple[int, int]
+    full: Image.Image | None = None  # the same picture before it was scaled down, for the photo check to crop from
 
 
 def _looks_like_image(data: bytes) -> bool:
@@ -104,7 +105,8 @@ def validate_and_normalize(data: bytes, settings: Settings) -> NormalizedImage:
             {"size": list(img.size)},
         )
 
-    img = img.convert("RGB")
+    full = img = img.convert("RGB")
+    img = img.copy()
     img.thumbnail((settings.work_long_side_px, settings.work_long_side_px), Image.Resampling.LANCZOS)
     # Re-create the image from raw pixels: drops EXIF/XMP/ICC and any trailing payload.
     clean = Image.frombytes("RGB", img.size, img.tobytes())
@@ -114,6 +116,7 @@ def validate_and_normalize(data: bytes, settings: Settings) -> NormalizedImage:
         sha256=hashlib.sha256(data).hexdigest(),
         original_format=fmt,
         original_size=original_size,
+        full=full,
     )
 
 

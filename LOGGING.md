@@ -1,0 +1,82 @@
+# Logs: how to find out why a reading is wrong
+
+Every step the app takes writes one line of JSON. All lines from one photo or one chat message share a `request_id`.
+
+## Where the logs are
+
+| | Development | Production |
+|---|---|---|
+| Log lines | On screen and in `.data/logs/meetthemusic.jsonl` (10 MB, five older files kept) | CloudWatch |
+| Files behind a reading | `.data/readings/<time>-<request id>/`, last 20 readings: the page, every crop, homr's own output, and the music after each step | Not kept |
+| What the page did (playback, saving, Soggy Notes) | In the same log, as `browser` lines. Also type `actionLog` in the browser console | Browser console only |
+
+`MT_LOG_DIR` changes the folder. Empty turns the files off. `.data/` is not in git.
+
+## Start here
+
+1. Find the photo's `request_id` in its `upload` line.
+2. Read its `reading_report` line. It has all 12 checks and every bar written out.
+3. If a bar is wrong, look through the `reading_stage` lines. Each one shows the bars a step changed, before and after, so the first one with the mistake names the step to blame.
+4. Open that step's crop and music in the readings folder.
+
+```bash
+grep <request id> .data/logs/meetthemusic.jsonl | grep reading_report | python3 -m json.tool
+```
+
+Bars are written as `C4:1 E4+G4:0.5 r:0.5`: note, then length in quarter notes. `+` joins a chord, `/` separates voices, `r` is a rest, `x` a hidden rest and `~` a note held over.
+
+## The 12 checks
+
+| Check | In `reading_report` | Other lines that explain it |
+|---|---|---|
+| 1. Number of measures | `c01_measures`: the app's count, Claude's, and each line's | `bar_count` (`second_look` says why the page was read again), `extra_bars`, `readings_compared`, `bar_count_fixed`, `systems_read`, `system` |
+| 2. Notes | `c02_notes`, `bars` | `reading_stage`, `homr_output` |
+| 3. Key | `c03_key`: used, Claude's, homr's, and what decided | `printed_layout`, `key_vote` (the note reader and Claude disagreed, and Claude was asked again), `key_decided` |
+| 4. Time signature | `c04_time`: used, Claude's, homr's | `time_signature` |
+| 5. Clefs and changes | `c05_clefs`: bar, beat and clef for each staff | `printed_layout`, `line_clef` |
+| 6. Chords | `c06_chords`: by bar, whether they line up, any not understood | `page_reading`, `chords_by_line` (which printed lines are unsure), `chords_placed`; `vision_cut_off`, `vision_partial` |
+| 7. Notes on the right staff | `c07_staves` | `omr_split`, `solo_system`, `piano_system` |
+| 8. Sharps and flats | `c08_signs`, and where the key was put back | `homr_output`, `reading_stage` |
+| 9. Bars numbered correctly | `c09_bar_numbers` | `systems_order`, `system` |
+| 10. Beats in each bar | `c10_beats`: bars that don't add up | `short_bars_reread`, `reread_band`, `bars_tidied` |
+| 11. Staves joined | `c11_staves_joined`: Claude's count and the app's | `staves_joined` (Claude's answer and what the photo shows), `staves_found`, `system_groups` |
+| 12. Rests | `c12_rests`: printed, hidden, and empty bars | `reading_stage`, `bars_tidied` |
+
+## Other problems
+
+| Problem | Lines to read |
+|---|---|
+| Bad photo: blurry, dim, tilted, glare, cut off | `page_check` (every measure, for every photo), `photo_fixed`, `photo_fault` (`insisted` means the person chose to read it anyway) |
+| Upside-down photo | `orientation`, `orientation_failed`, `page_axis`, `omr_attempt`, `omr_chosen` |
+| Slow reading | `duration_ms` on every step, every homr run (`homr_output`) and every Claude call (`llm_call`) |
+| Claude cut off or failed | `llm_call` (`stop_reason`), `vision`, `chat_error` (`error` and `cause`) |
+| Wrong or silent playback | `playback_built`, `chords_placed`, `solo_shift`; in the page `play`, `play_ended` |
+| Wrong chat answer | `chat_request`, `guard`, `bars_cited`, `library_search`, `model_output` |
+| Soggy Notes set up wrong | `model_output` with `call: guard`, `soggy_notes`, `tool_play`; in the page `soggy_opened`, `soggy_play` |
+| Song not saved | in the page `save_failed` |
+| Spending and limits | `budget`, `visitor_song_limit`, `visitor_spend_limit`, `rate_limited` |
+
+Chat questions and replies are logged in full. Visitors appear only as a short hash of their address.
+
+## Grading a set of photos
+
+```bash
+.venv/bin/python grading/run.py <name> ~/Desktop/music-for-app
+```
+```bash
+.venv/bin/python grading/grade.py <name>
+```
+```bash
+.venv/bin/python grading/steps.py <name>
+```
+```bash
+.venv/bin/python grading/bugs.py <name> --chat
+```
+
+- `run.py` reads the photos and calls Claude (under a cent a photo).
+- `grade.py` scores the 12 checks. Add a photo's name to list every wrong bar.
+- `steps.py` scores the music after each step, which shows whether a step helped or hurt.
+- `compare.py <older> <newer>` lists every grade that moved between two graded runs.
+- `bugs.py` tests the bugs in `report.md`. It needs a run with all 14 photos. `--chat` asks Claude 14 questions, three times each (about 8 cents).
+
+Results go to `.data/grading/<name>/`. The answer keys are in `grading/keys/keys.py`. That folder is not in git because some of the songs are in copyright, so it exists only on this computer.

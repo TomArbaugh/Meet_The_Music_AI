@@ -17,18 +17,22 @@ import time
 from typing import Any, AsyncIterator, Literal, Union
 
 import anthropic
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError, model_validator
+from pydantic.json_schema import SkipJsonSchema
+from pydantic_core import from_json
 
 from .analysis import Analysis
 from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, ORIENTATION_PROMPT, PLAY_TOOL, SOGGY_TOOL, VISION_PROMPT, guard_input
+from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, ORIENTATION_PROMPT, PLAY_TOOL, SOGGY_TOOL, VISION_PROMPT, guard_input
 from .soggynotes import home_major_of, part_of_bar
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOOL_ROUNDS = 4
+WHOLE_ANSWER_CHARS = 160
+ORIENTATION_TIMEOUT_S = 10.0  # the quick look takes 1 to 2 seconds; the full reading also says which way up the page is
 # ("text", str), ("play", first_measure, last_measure), ("soggy", arguments for soggynotes.build_request),
 # ("answer", str: the whole reply, written by the app) or ("cut_off",)
 ChatEvent = Union[tuple[str, str], tuple[str, int, int], tuple[str, dict], tuple[str]]
@@ -41,9 +45,27 @@ class Orientation(BaseModel):
     upside_down: bool
 
 
+MAX_LINES, MAX_BARS_IN_LINE = 40, 40
+
+
 class VisionChords(BaseModel):
     measure: int
     symbols: list[str]
+
+
+class LineChords(BaseModel):
+    bar: int  # counted from 1 at the start of the line
+    symbols: list[str]
+
+
+class FirstKey(BaseModel):
+    flats: int = Field(ge=0, le=7)
+    sharps: int = Field(ge=0, le=7)
+
+
+class VisionLine(BaseModel):
+    bars: int
+    chords: list[LineChords]
 
 
 class VisionReading(BaseModel):
@@ -56,10 +78,37 @@ class VisionReading(BaseModel):
     staves_per_system: int | None = None  # 1 for a single melody line, 2 for a piano grand staff
     solo_line: bool = False  # each system has a single-instrument staff above a piano grand staff (a solo part with piano)
     clef_first_line_only: bool = False  # the clef is printed on the first line and not repeated on the lines below (fake-book style)
-    measures: int | None = None  # how many bars (measures) the page has in all, counted between the bar lines
     titles: list[str]
-    chord_symbols: list[VisionChords]
-    photo_issues: list[str] = []  # not asked for: the model writes no comments of its own
+    lines: list[VisionLine] = []  # every line of music on the page: how many bars it has, and the chord symbols over them
+    # Worked out from `lines`, so the model isn't asked for them (they are left out of the schema it is given).
+    measures: SkipJsonSchema[int | None] = None  # how many bars (measures) the page has in all
+    chord_symbols: SkipJsonSchema[list[VisionChords]] = []  # numbered from 1 across the page, by the bars that are printed
+    photo_issues: SkipJsonSchema[list[str]] = []  # the model writes no comments of its own
+
+    @model_validator(mode="after")
+    def _number_across_the_page(self) -> "VisionReading":
+        self.lines = [line for line in self.lines if 1 <= line.bars <= MAX_BARS_IN_LINE][:MAX_LINES]
+        if self.lines and self.measures is None:
+            before, chords = 0, []
+            for line in self.lines:
+                chords += [VisionChords(measure=before + min(max(c.bar, 1), line.bars), symbols=c.symbols) for c in line.chords]
+                before += line.bars
+            self.measures, self.chord_symbols = before, chords
+        return self
+
+    @property
+    def bars_per_line(self) -> list[int]:
+        return [line.bars for line in self.lines]
+
+
+def complete_lines(text: str) -> VisionReading | None:
+    """What can be used of a page reading that was cut off: everything up to the last line that is certainly whole."""
+    try:
+        found = from_json(text, allow_partial=True)
+        found["lines"] = found["lines"][:-1]
+        return VisionReading.model_validate(found) if found["lines"] else None
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 class TopicVerdict(BaseModel):
@@ -166,7 +215,7 @@ class LLM:
         started = time.perf_counter()
         image = {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(jpeg).decode("ascii")}
         try:
-            message = await self.client.beta.messages.parse(
+            message = await self.client.with_options(timeout=ORIENTATION_TIMEOUT_S, max_retries=1).beta.messages.parse(
                 model=self.model_id(model),
                 max_tokens=2000,
                 output_config={"effort": "low"},
@@ -182,41 +231,68 @@ class LLM:
             raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude couldn't tell which way up the photo is.")
         return message.parsed_output.upside_down
 
-    async def vision(self, jpeg: bytes) -> VisionReading:
+    async def first_key(self, jpeg: bytes) -> int:
+        """Only the key signature at the start of the page (sharps, flats as negative): asked when the note reader and the full reading
+        disagree about it."""
         self.budget.check()
         model = self.s.vision_model
         started = time.perf_counter()
+        image = {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(jpeg).decode("ascii")}
         try:
-            message = await self.client.beta.messages.parse(
+            message = await self.client.with_options(timeout=ORIENTATION_TIMEOUT_S, max_retries=1).beta.messages.parse(
                 model=self.model_id(model),
-                max_tokens=16000,
-                output_config={"effort": self.s.vision_effort},
-                output_format=VisionReading,
-                messages=[
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": "image/jpeg",
-                                    "data": base64.standard_b64encode(jpeg).decode("ascii"),
-                                },
-                            },
-                            {"type": "text", "text": VISION_PROMPT},
-                        ],
-                    }
-                ],
+                max_tokens=3000,
+                output_config={"effort": "low"},
+                output_format=FirstKey,
+                messages=[{"role": "user", "content": [{"type": "image", "source": image}, {"type": "text", "text": FIRST_KEY_PROMPT}]}],
                 **self._fallback_kwargs(model),
             )
         except Exception as exc:  # noqa: BLE001
             raise map_llm_error(exc) from exc
-        self._log_usage("vision", model, message, started)
+        self._log_usage("first_key", model, message, started)
         self._check_refusal(message)
         if message.parsed_output is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude couldn't tell which key signature is printed.")
+        return message.parsed_output.sharps - message.parsed_output.flats
+
+    async def vision(self, jpeg: bytes) -> VisionReading:
+        """The page as Claude reads it. A dense page can use up the reply on thinking before any of the answer is written. It is then asked
+        again with less thinking and more room, and if that is cut off too, the lines that did arrive are used."""
+        self.budget.check()
+        model = self.s.vision_model
+        image = {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(jpeg).decode("ascii")}
+        arrived = ""
+        for effort, room in ((self.s.vision_effort, 12000), ("medium" if self.s.vision_effort in ("high", "xhigh", "max") else "low", 32000)):
+            started = time.perf_counter()
+            try:
+                async with self.client.beta.messages.stream(  # streamed: a long reading would run into the time limit of a plain call
+                    model=self.model_id(model),
+                    max_tokens=room,
+                    output_config={"effort": effort},
+                    output_format=VisionReading,
+                    messages=[{"role": "user", "content": [{"type": "image", "source": image}, {"type": "text", "text": VISION_PROMPT}]}],
+                    **self._fallback_kwargs(model),
+                ) as stream:
+                    message = await stream.get_final_message()
+            except ValueError:  # the SDK could not read a reply that stopped half-way
+                message = stream.current_message_snapshot
+            except Exception as exc:  # noqa: BLE001
+                raise map_llm_error(exc) from exc
+            self._log_usage("vision", model, message, started)
+            self._check_refusal(message)
+            text = "".join(b.text for b in message.content if b.type == "text")
+            if message.stop_reason != "max_tokens":
+                try:
+                    return VisionReading.model_validate_json(text)
+                except ValidationError:
+                    break
+            arrived = text or arrived
+            log_event("vision_cut_off", logging.WARNING, effort=effort, max_tokens=room, answer_chars=len(text))
+        partial = complete_lines(arrived)
+        if partial is None:
             raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude's reading of the photo was incomplete.")
-        return message.parsed_output
+        log_event("vision_partial", logging.WARNING, lines=len(partial.lines))
+        return partial
 
     async def guard(self, text: str, history: list | None = None) -> TopicVerdict:
         """On-topic check. Fails closed: if the classifier itself errors, the chat stops with that error and nothing reaches the chat model."""
@@ -300,9 +376,26 @@ class LLM:
                 if event:
                     yield event
                 results.append({"type": "tool_result", "tool_use_id": block.id, "is_error": not ok, "content": text})
+            if answered("".join(b.text for b in final.content if b.type == "text"), not any(r["is_error"] for r in results), may_play):
+                return
+            if gap := between_rounds("".join(b.text for b in final.content if b.type == "text")):
+                yield ("text", gap)
             messages.append({"role": "assistant", "content": final.content})
             messages.append({"role": "user", "content": results})
         yield ("text", "\n\n*(Stopped after several playback requests.)*")
+
+
+def answered(text: str, all_ok: bool, may_play: tuple[str, ...]) -> bool:
+    """Whether a round that ended in a tool call already holds the whole answer. Asked to go on, the model writes the answer a second time,
+    and the person would see both drafts. A short lead-in ("Here are bars 1 to 3.") isn't the answer yet. For something shorter than a bar, what
+    was written before the tool call is held back (main.py), so there the model always goes on. A call that failed has to be put right, except
+    when nothing may play because the app makes the offer itself: that refusal is meant, and there is nothing to put right."""
+    return (all_ok or not may_play) and len(text.strip()) >= WHOLE_ANSWER_CHARS and may_play != ("open_soggy_notes",)
+
+
+def between_rounds(text: str) -> str:
+    """What goes between the text of one round and the next, so that two sentences never run together."""
+    return "\n\n" if text and not text[-1].isspace() else ""
 
 
 # Said to the chat model whenever Soggy Notes is offered.

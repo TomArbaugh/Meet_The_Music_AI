@@ -25,8 +25,8 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, Orientation, ToolTurn, TopicVerdict, VisionReading
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, ORIENTATION_PROMPT, VISION_PROMPT, guard_input
+from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, FirstKey, Orientation, ToolTurn, TopicVerdict, VisionReading, answered, between_rounds
+from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, ORIENTATION_PROMPT, VISION_PROMPT, guard_input
 
 NAME = "The AI model"
 
@@ -151,6 +151,18 @@ class ConverseLLM:
             raise AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't tell which way up the photo is.")
         return result.upside_down  # type: ignore[attr-defined]
 
+    async def first_key(self, jpeg: bytes) -> int:
+        """Only the key signature at the start of the page (sharps, flats as negative)."""
+        self.budget.check()
+        content = [{"image": {"format": "jpeg", "source": {"bytes": jpeg}}}, {"text": FIRST_KEY_PROMPT}]
+        try:
+            result = await self._structured("first_key", self.s.converse_vision_model, None, content, FirstKey, "record_key", 1000)
+        except Exception as exc:  # noqa: BLE001
+            raise map_converse_error(exc) from exc
+        if result is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't tell which key signature is printed.")
+        return result.sharps - result.flats  # type: ignore[attr-defined]
+
     async def vision(self, jpeg: bytes) -> VisionReading:
         self.budget.check()
         model = self.s.converse_vision_model
@@ -274,6 +286,10 @@ class ConverseLLM:
                     yield event
                 results.append({"toolResult": {"toolUseId": tool["id"], "content": [{"text": text}],
                                                "status": "success" if ok else "error"}})
+            if answered("".join(text_parts), all(r["toolResult"]["status"] == "success" for r in results), may_play):
+                return
+            if gap := between_rounds("".join(text_parts)):
+                yield ("text", gap)
             messages.append({"role": "assistant", "content": assistant_content})
             messages.append({"role": "user", "content": results})
         yield ("text", "\n\n*(Stopped after several playback requests.)*")
