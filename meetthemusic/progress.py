@@ -1,0 +1,89 @@
+"""How far a photo's reading is: how long it is likely to take, and whether the person has stopped it.
+
+The page is told every few seconds (main.py, _with_progress). Those notes also keep the connection open: CloudFront gives up after 60 seconds
+without a word from the app, however long the whole answer takes.
+
+The guesses come from two graded runs of 14 photos (December 2026): 24 to 214 seconds, half of them over a minute.
+"""
+from __future__ import annotations
+
+import subprocess
+import threading
+import time
+from contextvars import ContextVar
+from typing import Any
+
+LONG_S = 60.0  # the page says a reading takes up to a minute; more than this is worth telling
+PAGE_READ_BY_S = 28.0  # a page Claude is still reading by now is a crowded one
+LOOK_EVERY_S = 0.25  # how often a running note reader is checked for a stop
+
+
+class Stopped(Exception):
+    """The person stopped the reading."""
+
+
+class Progress:
+    def __init__(self) -> None:
+        self.started = time.monotonic()
+        self.page_read = False  # Claude is done with the page
+        self.reread = False  # some of the page has to be read again, or piece by piece: the slow kind of reading
+        self.ready_at: float | None = None
+        self._stop = threading.Event()  # the note reader runs in threads, which can't be cancelled
+
+    def stop(self) -> None:
+        self._stop.set()
+
+    @property
+    def stopped(self) -> bool:
+        return self._stop.is_set()
+
+    def state(self) -> dict[str, Any]:
+        now = time.monotonic()
+        longer = (now - self.started >= LONG_S or (not self.page_read and now - self.started >= PAGE_READ_BY_S)
+                  or (self.ready_at is not None and self.ready_at - self.started > LONG_S))
+        return {"elapsed": round(now - self.started, 1), "longer": longer, "reread": self.reread}
+
+
+_progress: ContextVar[Progress | None] = ContextVar("progress", default=None)
+
+
+def begin() -> Progress:
+    now = Progress()
+    _progress.set(now)
+    return now
+
+
+def page_read() -> None:
+    if now := _progress.get():
+        now.page_read = True
+
+
+def expect(seconds: float, reread: bool = False) -> None:
+    """The reading should be ready in about this many seconds."""
+    if now := _progress.get():
+        now.ready_at = time.monotonic() + seconds
+        now.reread = now.reread or reread
+
+
+def run(command: list[str], timeout: float, **kwargs: Any) -> subprocess.CompletedProcess:
+    """subprocess.run with its output kept as text, except that it ends at once when the person stops the reading."""
+    now = _progress.get()
+    if now is None:
+        return subprocess.run(command, capture_output=True, text=True, timeout=timeout, **kwargs)
+    if now.stopped:
+        raise Stopped
+    ends = time.monotonic() + timeout
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs) as proc:
+        try:
+            while True:
+                try:
+                    out, err = proc.communicate(timeout=LOOK_EVERY_S)
+                    return subprocess.CompletedProcess(command, proc.returncode, out, err)
+                except subprocess.TimeoutExpired:
+                    if now.stopped:
+                        raise Stopped from None
+                    if time.monotonic() >= ends:
+                        raise subprocess.TimeoutExpired(command, timeout) from None
+        finally:
+            if proc.poll() is None:
+                proc.kill()

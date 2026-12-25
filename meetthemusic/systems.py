@@ -32,7 +32,7 @@ from music21 import converter, layout, stream
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 from PIL import Image, ImageOps
 
-from . import omr, trace
+from . import omr, progress, trace
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .layout import Layout, apply_layout, closing_clef
@@ -98,7 +98,7 @@ def find_staves(img: Image.Image, settings: Settings) -> list[dict]:
         env = {**os.environ, "MT_STAFF_JSON": str(sidecar), "MT_DETECT_ONLY": "1", "MT_STAVES_PER_SYSTEM": "1"}
         try:
             started = time.perf_counter()
-            proc = subprocess.run(omr._homr_command(settings, path), capture_output=True, text=True, timeout=settings.homr_timeout_s, cwd=tmp, env=env)
+            proc = progress.run(omr._homr_command(settings, path), timeout=settings.homr_timeout_s, cwd=tmp, env=env)
         except subprocess.TimeoutExpired as exc:
             raise AppError(ErrorCode.OMR_TIMEOUT, "Reading the music took too long.") from exc
         omr.log_homr("find-staves", proc.stdout + proc.stderr, proc.returncode, duration_ms=round((time.perf_counter() - started) * 1000))
@@ -174,7 +174,7 @@ def _read_crop(crop: Crop, settings: Settings, bar_beats: float | None = None, s
         env = {**os.environ, "MT_STAFF_JSON": str(sidecar), "MT_STAVES_PER_SYSTEM": str(staves), **({"MT_PAGE_LAYOUT": json.dumps(crop.layout)} if crop.layout else {})}  # 1: a single staff; 2: a grand staff is kept together
         try:
             started = time.perf_counter()
-            proc = subprocess.run(omr._homr_command(settings, path), capture_output=True, text=True, timeout=settings.homr_timeout_s, cwd=tmp, env=env)
+            proc = progress.run(omr._homr_command(settings, path), timeout=settings.homr_timeout_s, cwd=tmp, env=env)
         except subprocess.TimeoutExpired as exc:
             raise AppError(ErrorCode.OMR_TIMEOUT, "Reading the music took too long.") from exc
         omr.log_homr(f"crop-{crop.tag}", proc.stdout + proc.stderr, proc.returncode, duration_ms=round((time.perf_counter() - started) * 1000), tag=crop.tag, top=crop.top, bottom=crop.bottom, picture=trace.save(f"crop-{crop.tag}.jpg", crop.image))
@@ -292,6 +292,8 @@ def reread_bad_bars(pieces: list[Piece], crops: list[Crop], page: Image.Image, s
     by_tag = {c.tag: c for c in crops}
     left = {p.tag: list(RECUTS) for p in pieces
             if p.tag in by_tag and faults(p) != (0, 0) and (retry_unread or faults(p)[0] != float("inf"))}
+    if any(left.values()):
+        progress.expect(2 * sum(map(len, left.values())), reread=True)  # about two seconds each, several at a time
     by_piece, improved = {p.tag: p for p in pieces}, set()
     with ThreadPoolExecutor(max_workers=READS_AT_ONCE) as pool:
         while any(left.values()):

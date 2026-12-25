@@ -43,7 +43,7 @@ from .llm import LLM, ChatTurn, VisionReading, ASKS_ITSELF
 from .logging_setup import configure_logging, log_event, request_id_var, timed, why
 from .omr import OmrResult, read_music
 from .orientation import axis_candidates, rotate
-from . import lines, stock, trace
+from . import lines, progress, stock, trace
 from .layout import Layout, apply_layout, fitting_time, from_reading as layout_from_reading
 from .barfix import drop_false_endings, drop_filler, pad_short_bars
 from .pagecheck import PhotoFault
@@ -267,13 +267,57 @@ async def _read_upload(file: UploadFile, s: Settings) -> bytes:
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)
 async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of sheet music")],
-                        anyway: Annotated[bool, Form(description="Read the photo even if it should be retaken")] = False):
+                        anyway: Annotated[bool, Form(description="Read the photo even if it should be retaken")] = False,
+                        stream: Annotated[bool, Form(description="Answer in lines of JSON: how the reading is going, then the result")] = False):
     trace.begin(settings.log_dir)
     log_event("upload", content_type=image.content_type, size_bytes=image.size)
     budget.check_song()  # this visitor's songs for the day (and a pause if the totals can't be read)
     check_declared_type(image.content_type, image.filename)
     data = await _read_upload(image, settings)
+    if stream:
+        now = progress.begin()
+        return StreamingResponse(_with_progress(_read_photo(data, anyway), now), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+    return await _read_photo(data, anyway)
 
+
+PROGRESS_EVERY_S = 2.0
+LONGEST_READING_S = 180.0  # a photo that isn't read by then needs a better picture (Lambda's own limit, in deploy/template.yaml, is a little longer)
+_stopping: set[asyncio.Task] = set()  # readings that were stopped and are winding down
+
+
+async def _with_progress(reading, now: progress.Progress) -> AsyncIterator[str]:
+    """One line of JSON every two seconds while the photo is read ({"progress": ...}), then {"result": ...} or {"error": ...}. If the person
+    goes away or stops it, or it isn't done in three minutes, the reading is stopped too."""
+    task = asyncio.create_task(reading)
+    try:
+        while not task.done():
+            state = now.state()
+            yield json.dumps({"progress": {**state, "left": round(max(LONGEST_READING_S - state["elapsed"], 0), 1)}}) + "\n"
+            await asyncio.wait({task}, timeout=PROGRESS_EVERY_S)
+            if not task.done() and now.state()["elapsed"] >= LONGEST_READING_S:
+                err = AppError(ErrorCode.OMR_TIMEOUT, "This photo couldn't be read in 3 minutes. Please take a better picture: closer, flat and in even light.")
+                log_event("app_error", logging.WARNING, code=err.code.value, error_message=err.message, details=err.details)
+                yield json.dumps(err.to_dict(request_id_var.get(), PRODUCTION)) + "\n"
+                return  # the reading is stopped below
+        try:
+            yield '{"result": ' + task.result().model_dump_json() + "}\n"
+            log_event("reading_done", **now.state())
+        except AppError as err:
+            log_event("app_error", logging.WARNING, code=err.code.value, error_message=err.message, details=err.details)
+            yield json.dumps(err.to_dict(request_id_var.get(), PRODUCTION)) + "\n"
+        except Exception:  # noqa: BLE001 - the answer has already started, so the usual handler can't send this
+            logging.getLogger("meetthemusic").exception("unhandled_error", extra={"event": "unhandled_error"})
+            yield json.dumps(AppError(ErrorCode.INTERNAL, "Something went wrong on our side.").to_dict(request_id_var.get(), PRODUCTION)) + "\n"
+    finally:
+        if not task.done():
+            now.stop()
+            task.cancel()
+            _stopping.add(task)
+            task.add_done_callback(lambda t: (_stopping.discard(t), t.cancelled() or t.exception()))
+            log_event("reading_stopped", **now.state())
+
+
+async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
     with timed("validate_image") as log:
         norm = await run_in_threadpool(validate_and_normalize, data, settings)
         log.update(sha256=norm.sha256, format=norm.original_format, size=list(norm.original_size))
@@ -335,6 +379,9 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
                 warn(warnings, "Chord symbols and titles unavailable", f"the photo reading failed: {err.message}")
         if reading is not None and not reading.is_sheet_music:
             raise AppError(ErrorCode.NOT_SHEET_MUSIC, "This photo doesn't look like sheet music.")
+    progress.page_read()
+    apart = reading is not None and bool(reading.solo_line)  # the solo and the piano are read apart, one line at a time
+    progress.expect(80 if apart else 25, reread=apart)
 
     omr = None
     split = None
@@ -416,6 +463,7 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
             musicxml, read_by_line = counted, True
             await run_in_threadpool(trace.stage, "line-by-line", musicxml)
     if reading is not None and reading.staves_per_system == 1 and not reading.solo_line and not read_by_line:
+        progress.expect(25)
         try:
             with timed("short_bars"):
                 musicxml, filled = await run_in_threadpool(refill_short_bars, musicxml, page_image, settings, _bar_beats(reading), seen, gone_lines)
@@ -570,6 +618,7 @@ async def _check_bar_count(musicxml: str, reading, image, warnings: list[str], p
         if first != expected and not reading.solo_line:  # Claude's count is unreliable with a solo line above the piano
             warn(warnings, "Bar count differs from the page", f"Claude counted {expected}, the reading found {first}")
         return musicxml
+    progress.expect(60, reread=True)
     try:
         result = await run_in_threadpool(read_by_systems, image, settings, bar_beats, None, layout.clef, reading.clef_first_line_only, printed, (len(one.lines), len(reading.lines)))
     except AppError as err:

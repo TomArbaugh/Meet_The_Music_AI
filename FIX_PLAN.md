@@ -105,7 +105,7 @@ Each stage should end with a new graded run of all 14 photos, and no photo shoul
 
 ### Stage 3: before going live
 
-9. **Answer within 60 seconds.** Eight of 14 readings still take longer. Return a "still reading" answer straight away and let the page check back. Two waits can also be cut: stop the line-by-line reading early when it is clearly losing (IMG_8209), and start Claude at a lower effort on dense pages (IMG_8207).
+9. **No 60-second cutoff (built December 25, 2026).** The app sends a line every 2 seconds while it reads, so the connection stays open. The page says at 30 seconds if a reading will be long, and at 45 seconds offers "Take a better picture" if parts are being read again. Still to do: try it on AWS. Two waits can also be cut: stop the line-by-line reading early when it is clearly losing (IMG_8209), and start Claude at a lower effort on dense pages (IMG_8207).
 10. **Lock the local spending file** so two copies can't miss calls.
 11. **The two security steps** in `PLAN.md`, sections 6 and 7, and a check of perfect 4ths and 5ths on the live soggynotes.com.
 

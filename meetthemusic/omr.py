@@ -22,7 +22,7 @@ from .analysis import parse_musicxml, reading_quality
 from .prepare import prepare
 from .config import Settings
 from .errors import AppError, ErrorCode
-from . import trace
+from . import progress, trace
 from .logging_setup import log_event, timed
 from .orientation import axis_candidates, rotate
 from .validation import to_png_bytes
@@ -87,10 +87,8 @@ def run_homr(img: Image.Image, settings: Settings, staves: int | None = None, pa
         report = Path(tmp) / "layout.json"
         try:
             started = time.perf_counter()
-            proc = subprocess.run(
+            proc = progress.run(
                 _homr_command(settings, path),
-                capture_output=True,
-                text=True,
                 timeout=settings.homr_timeout_s,
                 cwd=tmp,
                 env={**os.environ, **({"MT_STAVES_PER_SYSTEM": str(staves)} if staves else {}),

@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field, ValidationError, model_validator
 from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import from_json
 
+from . import progress
 from .analysis import Analysis
 from .budget import shared_budget
 from .config import Settings
@@ -287,6 +288,7 @@ class LLM:
                 except ValidationError:
                     break
             arrived = text or arrived
+            progress.expect(120, reread=True)  # the second try, and then the notes
             log_event("vision_cut_off", logging.WARNING, effort=effort, max_tokens=room, answer_chars=len(text))
         partial = complete_lines(arrived)
         if partial is None:

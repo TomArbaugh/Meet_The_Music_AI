@@ -92,6 +92,7 @@ const errorType = (err) => ERROR_TYPES[err?.code] || "Something went wrong";
 let busyTimer = 0;
 function setBusy(text) {
   clearTimeout(busyTimer);
+  show("retake", false);
   if (!text) { show("busy", false); return; }
   $("busy-text").textContent = text;
   busyTimer = setTimeout(() => show("busy", true), 150); // a switch that takes a blink needs no pinwheel
@@ -101,7 +102,7 @@ function setError(err) {
   if (!err) { show("error", false); return; }
   logAction("error_shown", { code: err.code || null, request_id: err.request_id || null });
   const id = err.request_id ? ` (reference: ${err.request_id})` : "";
-  $("error").textContent = err.code === "RETAKE_PHOTO" ? `${errorType(err)}. ${err.message}` : `${errorType(err)}${id}`;
+  $("error").textContent = ["RETAKE_PHOTO", "OMR_TIMEOUT"].includes(err.code) ? `${errorType(err)}. ${err.message}` : `${errorType(err)}${id}`;
   if (err.retry) { // the photo check can be wrong, so it never has the last word
     const button = document.createElement("button");
     button.type = "button";
@@ -480,18 +481,82 @@ async function analyzeFile(file, keepNotice = false, anyway = false) {
   }
 }
 
+// What the person is told while a page is read. The server says every two seconds whether it will take over a minute ("longer") and whether
+// some of the page has to be read again ("reread").
+const TELL_LONGER_MS = 30000;
+const TELL_REREAD_MS = 45000;
+const waitNotice = (ms, state) => state.reread && ms >= TELL_REREAD_MS ? "reread" : state.longer && ms >= TELL_LONGER_MS ? "longer" : null;
+const WAIT_TEXT = {
+  longer: "This page will take longer than usual. I'm still reading it…",
+  reread: "This page is hard to read, so parts of it are being read again.",
+};
+// "2 more minutes and 15 more seconds": what is left of the three minutes a reading may take.
+function timeLeft(seconds) {
+  const s = Math.max(0, Math.ceil(seconds)), some = (n, unit) => `${n} more ${unit}${n === 1 ? "" : "s"}`;
+  return [Math.floor(s / 60) && some(Math.floor(s / 60), "minute"), (s % 60 || s === 0) && some(s % 60, "second")].filter(Boolean).join(" and ");
+}
+// The time now where the person is, such as "10:42 AM EST", from their own device.
+const clockTime = () => new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+let readingAbort = null;
+
+// The lines of JSON the server sends while it reads a photo: { progress } many times, then { result } or { error }.
+async function readLines(res, onProgress) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let parts = [];
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return null; // it ended without an answer
+    const pieces = decoder.decode(value, { stream: true }).split("\n");
+    for (const piece of pieces.slice(0, -1)) {
+      const line = JSON.parse(parts.join("") + piece);
+      parts = [];
+      if (!line.progress) return line;
+      onProgress(line.progress);
+    }
+    parts.push(pieces[pieces.length - 1]);
+  }
+}
+
+$("retake").addEventListener("click", () => {
+  if (!readingAbort) return;
+  readingAbort.abort();
+  if (phone.matches) $("camera").click(); // on a phone the camera opens at once
+});
+
 async function readNewSong(file, hash, anyway = false) {
   show("empty", false);
   setStatus("Reading the music. This takes 10–60 seconds…");
   setBusy("Reading the music. This takes 10–60 seconds…");
   const form = new FormData();
   form.append("image", await shrink(file));
+  form.append("stream", "true");
   if (anyway) form.append("anyway", "true");
+  const abort = new AbortController();
+  readingAbort = abort;
+  const started = performance.now();
+  let state = {}, told = null, stopped = false;
+  const timer = setInterval(() => {
+    const notice = waitNotice(performance.now() - started, state);
+    if (!notice || notice === told) return;
+    told = notice;
+    logAction("wait_notice", { notice, seconds: Math.round((performance.now() - started) / 1000) });
+    const text = notice === "reread" ? `${clockTime()}: ${WAIT_TEXT.reread} I'll try for up to ${timeLeft(state.left)}.` : WAIT_TEXT[notice];
+    setStatus(text);
+    setBusy(text);
+    show("retake", notice === "reread");
+  }, 250);
   try {
-    const res = await fetch("/api/analyze", { method: "POST", body: form });
-    const body = await res.json().catch(() => null);
-    logAction("photo_read", { status: res.status, request_id: res.headers.get("x-request-id") });
-    if (!res.ok) throw body?.error || { message: `Server error (${res.status}).` };
+    const res = await fetch("/api/analyze", { method: "POST", body: form, signal: abort.signal });
+    if (!res.ok) throw (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
+    const answer = await readLines(res, (progress) => { state = progress; });
+    logAction("photo_read", { status: res.status, request_id: res.headers.get("x-request-id"), failed: answer?.error?.code || null });
+    if (!answer) throw new Error("The connection closed before the reading was done.");
+    if (answer.error) throw answer.error;
+    const body = answer.result;
+    clearInterval(timer);
+    readingAbort = null; // it is read: too late to stop
+    show("retake", false);
     const session = {
       id: crypto.randomUUID(),
       hash,
@@ -508,11 +573,16 @@ async function readNewSong(file, hash, anyway = false) {
     await saveSession(session);
     await openSession(session);
   } catch (err) {
+    stopped = abort.signal.aborted;
+    if (stopped) { logAction("reading_stopped", { seconds: Math.round((performance.now() - started) / 1000) }); if (!current) show("empty", true); return; }
     if (err?.code === "RETAKE_PHOTO") err.retry = () => { logAction("read_anyway"); analyzeFile(file, false, true); };
     setError(err instanceof Error ? { code: "UNREACHABLE" } : err);
     if (!current) show("empty", true);
   } finally {
-    setStatus(null);
+    clearInterval(timer);
+    readingAbort = null;
+    setStatus(stopped ? "Stopped. Add a better picture when you're ready." : null);
+    if (stopped) setTimeout(() => { if (!analyzing) setStatus(null); }, 6000);
     setBusy(null);
   }
 }

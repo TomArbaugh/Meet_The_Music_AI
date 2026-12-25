@@ -58,7 +58,7 @@ Resources:
       ImageUri: !Ref ImageUri
       Architectures: [arm64]
       MemorySize: 6144        # homr needs about 6 GB; Lambda gives CPU in proportion to memory
-      Timeout: 180
+      Timeout: 200            # the app itself stops a reading at 3 minutes and says so; this leaves it time to
       EphemeralStorage: {Size: 1024}
       ReservedConcurrentExecutions: !If [CapConcurrency, !Ref ReservedConcurrency, !Ref "AWS::NoValue"]
       Environment:
@@ -142,7 +142,7 @@ Resources:
             CustomOriginConfig:
               OriginProtocolPolicy: https-only
               OriginSSLProtocols: [TLSv1.2]
-              OriginReadTimeout: 60     # the most CloudFront allows by default; reading a photo can take 20-40 seconds
+              OriginReadTimeout: 60     # the longest silence allowed, not the whole answer: a reading sends a line every 2 seconds
             OriginCustomHeaders:
               - {HeaderName: x-origin-secret, HeaderValue: !Ref OriginSecret}
         DefaultCacheBehavior:

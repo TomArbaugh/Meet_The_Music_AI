@@ -156,7 +156,7 @@ Brightening, cropping or straightening every page hurt some that were already fi
 
 **Speed and money**
 
-- 8 of 14 photos take over a minute. The live site cuts off at 60 seconds.
+- About half of the photos take over a minute. The 60-second cutoff was removed on December 25, 2026.
 - If two copies of the app run at once on the same computer, the spending count can miss calls. In a heavy test it counted 61 of 120. The hosted version is designed to use a database that avoids this.
 
 **Not tested**
@@ -220,12 +220,9 @@ On a crowded page, start Claude at the lower thinking level it ends up using any
 - **Pro:** about 50 seconds and some cost saved on IMG_8207.
 - **Con:** Claude may read chords less carefully. Compare the chord scores before keeping it.
 
-### Suggestion 8: show progress instead of making people wait
+### Suggestion 8: show progress instead of making people wait (done December 25, 2026)
 
-Even after suggestions 2 and 7, some pages will take over 60 seconds, and the live site will cut them off. The app should answer straight away with "still reading" and let the page check back.
-
-- **Pro:** needed before going live.
-- **Con:** the largest job here, because it changes both the app and the page.
+The app sends a line every 2 seconds while it reads (`meetthemusic/progress.py`), so the 60-second cutoff no longer applies. The page tells the person at 30 seconds if the reading will be long. At 45 seconds, if parts are being read again, it says how much of the 3 minutes is left and offers **Take a better picture**, which stops the reading. A reading that isn't done in 3 minutes is stopped and a better picture is asked for. It has not been tried on AWS yet.
 
 ### Suggestion 9: small chat fixes
 
