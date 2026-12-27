@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from . import best, changes, layout, recheck
 from .analysis import chord_info
+from .readings import MAX_PER_MEASURE, is_chord_name
 
 MOST_EDITS = 40
 MOST_ITEMS = 64  # notes and rests in one bar of one staff
@@ -272,6 +273,14 @@ def _add_bar(parts: list, after: int, staff: int, wanted: list[str]) -> None:
             _set_notes(new, 1, wanted)
 
 
+def _symbols(e: Edit) -> list[str]:
+    """The chord symbols of an edit. They become part of the signed analysis, so they are held to the same plain shape as those read off a photo."""
+    symbols = [s.strip() for s in e.chords if s.strip()][:MAX_PER_MEASURE]
+    if any(not is_chord_name(s) or chord_info(s, e.bar, None)[1] is None for s in symbols):
+        raise CannotEdit("I couldn't make out one of the chord symbols.")
+    return symbols
+
+
 def _shifted(chords: dict[int, list[str]], at: int, by: int) -> dict[int, list[str]]:
     return {(b + by if b >= at else b): c for b, c in chords.items()}
 
@@ -314,9 +323,7 @@ def apply(xml: str, had: dict[int, list[str]], plan: EditPlan) -> tuple[str, dic
                 short = Fraction(m.barDuration.quarterLength).limit_denominator(48) - sum(Fraction(t.split(':')[1]) for t in after[e.voice - 1])
                 said.append(line + (f". The bar is {float(short):g} beat{'' if short == 1 else 's'} short" if short > 0 else ""))
         elif e.action == "chords":
-            symbols = [s.strip()[:20] for s in e.chords if s.strip()][:8]
-            if any(chord_info(s, e.bar, None)[1] is None for s in symbols):
-                raise CannotEdit("I couldn't make out one of the chord symbols.")
+            symbols = _symbols(e)
             if chords.get(e.bar, []) != symbols:
                 chords[e.bar] = symbols
                 said.append(f"**Bar {e.bar}, chords:** {', '.join(symbols) or 'none'}")
@@ -363,7 +370,7 @@ def apply(xml: str, had: dict[int, list[str]], plan: EditPlan) -> tuple[str, dic
             _add_bar(parts, at, e.staff, e.notes)
             chords = _shifted(chords, e.bar + 1, 1)
             if e.chords:
-                chords[e.bar + 1] = [s.strip()[:20] for s in e.chords if s.strip()][:8]
+                chords[e.bar + 1] = _symbols(e)
             said.append(f"**New bar after bar {e.bar}:** {', '.join(map(_said, e.notes)) or 'a bar of rest'}")
         settled |= {"bars", "bar_numbers"}
     if any(e.action in structure for e in plan.edits):

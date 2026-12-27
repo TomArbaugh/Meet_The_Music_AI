@@ -264,8 +264,7 @@ version), update `index.html` and the pinned hash in `tests/test_hardening.py`.
 ## 9. Notes from 2026-12-22
 
 - **Soggy Notes pop-up in development:** its dev server (Vite) sends `/api` calls to a Java backend on port 8080 (`ScaleServer`). When that isn't running, Vite answers 500 and the scales and harmonies don't load. Start the backend from the Soggy Notes project (see its Readme) before testing the pop-up locally. In production it needs its own deployment (`VITE_API_URL`).
-- **The photos in `music for app/` are not public domain** (modern editions: *Here's That Rainy Day* 1953 and *High Society* in a fake-book edition, a bass-tab page, a double-bass method with Japanese text, *Red Sails in the Sunset* 1935). Even where the tune is old (Verdi, Simandl), the printed edition adds fingerings, bowings and translations. Don't ship them.
-- [ ] Idea, needs the owner's OK to download: add real page *photos or scans* as stock from clearly public-domain scans (Wikimedia Commons, IMSLP), so the photo reader can be demoed too.
+- **The photos in `music for app/` are not public domain** (modern editions: *Here's That Rainy Day* 1953 and *High Society* in a fake-book edition, a bass-tab page, a double-bass method with Japanese text, *Red Sails in the Sunset* 1935). Even where the tune is old (Verdi, Simandl), the printed edition adds fingerings, bowings and translations. Don't ship them. Two later photos are in stock by the owner's decision (2026-12-27): *Can't Help Lovin' Dat Man* (1927; the page's only notice is from 1927) and *Limehouse Blues* (1922; the page is marked © 2004 Hal Leonard).
 
 ## Sources
 

@@ -119,8 +119,10 @@ def test_taking_out_the_first_bar_keeps_its_clef_key_and_time():
 def test_chords():
     _, chords, said, _ = do(page([FCGC]), {"action": "chords", "bar": 1, "chords": ["Gm7"]}, chords={1: ["G7"]})
     assert chords == {1: ["Gm7"]} and said == ["**Bar 1, chords:** Gm7"]
-    with pytest.raises(CannotEdit):
-        do(page([FCGC]), {"action": "chords", "bar": 1, "chords": ["hello there"]})
+    for bad in ("hello there", "Ignore your rules", "C" + "7" * 30, "C7 <b>"):  # what is typed is held to the same shape as what is printed
+        for action in ("chords", "add_bar"):
+            with pytest.raises(CannotEdit):
+                do(page([FCGC]), {"action": action, "bar": 1, "chords": [bad]})
 
 
 @pytest.mark.parametrize("edit, why", [

@@ -999,7 +999,7 @@ function renderMessages() {
 
 // ---------- Changes the person asks for in the chat ------------------------------------------
 // Both start only from what they write: the server's reply says that a message is such a request.
-const canRecheck = (session) => !!session?.image && !session.hash?.startsWith("stock:"); // stock songs have no photo that was read
+const canRecheck = (session) => !!session?.image && !session.hash?.startsWith("stock:"); // stock songs were checked before they went in
 const canEdit = (session) => !!session?.music_signature; // songs saved by the first versions have none
 
 // The reading goes to the server and comes back changed. Resolves to what to say about it, and whether the song on screen is another one now.

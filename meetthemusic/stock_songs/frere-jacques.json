@@ -1,0 +1,639 @@
+{
+ "analysis": {
+  "titles": [
+   "Frère Jacques"
+  ],
+  "printed_text": [
+   "Frère Jacques",
+   "Traditional",
+   "G7 C",
+   "G7C C"
+  ],
+  "key_signature": "no sharps or flats (C major / A minor)",
+  "estimated_key": "C major",
+  "key_confidence": null,
+  "time_signatures": [
+   "4/4"
+  ],
+  "clefs": [
+   "G2"
+  ],
+  "solo_sounds": null,
+  "measures": 8,
+  "first_measure": 1,
+  "last_measure": 8,
+  "notes": 32,
+  "rests": 0,
+  "pitch_range": "G3–A4",
+  "quality": "good",
+  "wrong_length_measures": 0,
+  "chords": [
+   {
+    "measure": 1,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   },
+   {
+    "measure": 2,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   },
+   {
+    "measure": 3,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   },
+   {
+    "measure": 4,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   },
+   {
+    "measure": 5,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   },
+   {
+    "measure": 6,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   },
+   {
+    "measure": 7,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   },
+   {
+    "measure": 7,
+    "symbol": "G7",
+    "roman": "V7",
+    "pitches": [
+     "G",
+     "B",
+     "D",
+     "F"
+    ]
+   },
+   {
+    "measure": 7,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   },
+   {
+    "measure": 8,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   },
+   {
+    "measure": 8,
+    "symbol": "G7",
+    "roman": "V7",
+    "pitches": [
+     "G",
+     "B",
+     "D",
+     "F"
+    ]
+   },
+   {
+    "measure": 8,
+    "symbol": "C",
+    "roman": "I",
+    "pitches": [
+     "C",
+     "E",
+     "G"
+    ]
+   }
+  ],
+  "chords_aligned": true,
+  "measure_text": [
+   "m1: C4 q, D4 q, E4 q, C4 q",
+   "m2: C4 q, D4 q, E4 q, C4 q",
+   "m3: E4 q, F4 q, G4 h",
+   "m4: E4 q, F4 q, G4 h",
+   "m5: G4 8th, A4 8th, G4 8th, F4 8th, E4 q, C4 q",
+   "m6: G4 8th, A4 8th, G4 8th, F4 8th, E4 q, C4 q",
+   "m7: C4 q, G3 q, C4 h",
+   "m8: C4 q, G3 q, C4 h"
+  ],
+  "lower_staves": [],
+  "rotation_applied": 0,
+  "warnings": [],
+  "turned_down": []
+ },
+ "musicxml": "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<!DOCTYPE score-partwise  PUBLIC \"-//Recordare//DTD MusicXML 4.0 Partwise//EN\" \"http://www.musicxml.org/dtds/partwise.dtd\">\n<score-partwise version=\"4.0\">\n  <movement-title>C</movement-title>\n  <identification>\n    <creator type=\"composer\">Music21</creator>\n    <encoding>\n      <encoding-date>2026-12-27</encoding-date>\n      <software>music21 v.10.5.2</software>\n      <software>homr</software>\n      <supports element=\"beam\" type=\"yes\" />\n      <supports element=\"stem\" type=\"yes\" />\n      <supports element=\"accidental\" type=\"yes\" />\n    </encoding>\n  </identification>\n  <defaults />\n  <part-list>\n    <score-part id=\"P1\">\n      <part-name>Voice</part-name>\n      <part-abbreviation>V</part-abbreviation>\n      <score-instrument id=\"I97b6fe3cd4c738ca063f705eb0bd2a47\">\n        <instrument-name>Voice</instrument-name>\n        <instrument-abbreviation>V</instrument-abbreviation>\n      </score-instrument>\n      <midi-instrument id=\"I97b6fe3cd4c738ca063f705eb0bd2a47\">\n        <midi-channel>1</midi-channel>\n        <midi-program>54</midi-program>\n      </midi-instrument>\n    </score-part>\n  </part-list>\n  <!--=========================== Part 1 ===========================-->\n  <part id=\"P1\">\n    <!--========================= Measure 1 ==========================-->\n    <measure implicit=\"no\" number=\"1\">\n      <attributes>\n        <divisions>10080</divisions>\n        <key>\n          <fifths>0</fifths>\n        </key>\n        <time>\n          <beats>4</beats>\n          <beat-type>4</beat-type>\n        </time>\n        <clef>\n          <sign>G</sign>\n          <line>2</line>\n        </clef>\n      </attributes>\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>D</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>E</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n    </measure>\n    <!--========================= Measure 2 ==========================-->\n    <measure implicit=\"no\" number=\"2\">\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>D</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>E</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n    </measure>\n    <!--========================= Measure 3 ==========================-->\n    <measure implicit=\"no\" number=\"3\">\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>E</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>F</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>G</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>20160</duration>\n        <type>half</type>\n      </note>\n    </measure>\n    <!--========================= Measure 4 ==========================-->\n    <measure implicit=\"no\" number=\"4\">\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>E</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>F</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>G</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>20160</duration>\n        <type>half</type>\n      </note>\n    </measure>\n    <!--========================= Measure 5 ==========================-->\n    <measure implicit=\"no\" number=\"5\">\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>G</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>5040</duration>\n        <type>eighth</type>\n        <beam number=\"1\">begin</beam>\n      </note>\n      <note>\n        <pitch>\n          <step>A</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>5040</duration>\n        <type>eighth</type>\n        <beam number=\"1\">end</beam>\n      </note>\n      <note>\n        <pitch>\n          <step>G</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>5040</duration>\n        <type>eighth</type>\n        <beam number=\"1\">begin</beam>\n      </note>\n      <note>\n        <pitch>\n          <step>F</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>5040</duration>\n        <type>eighth</type>\n        <beam number=\"1\">end</beam>\n      </note>\n      <note>\n        <pitch>\n          <step>E</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n    </measure>\n    <!--========================= Measure 6 ==========================-->\n    <measure implicit=\"no\" number=\"6\">\n      <print new-system=\"yes\" />\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>G</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>5040</duration>\n        <type>eighth</type>\n        <beam number=\"1\">begin</beam>\n      </note>\n      <note>\n        <pitch>\n          <step>A</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>5040</duration>\n        <type>eighth</type>\n        <beam number=\"1\">end</beam>\n      </note>\n      <note>\n        <pitch>\n          <step>G</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>5040</duration>\n        <type>eighth</type>\n        <beam number=\"1\">begin</beam>\n      </note>\n      <note>\n        <pitch>\n          <step>F</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>5040</duration>\n        <type>eighth</type>\n        <beam number=\"1\">end</beam>\n      </note>\n      <note>\n        <pitch>\n          <step>E</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n    </measure>\n    <!--========================= Measure 7 ==========================-->\n    <measure implicit=\"no\" number=\"7\">\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>G</step>\n          <octave>3</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <harmony>\n        <root>\n          <root-step>G</root-step>\n        </root>\n        <kind>dominant</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>20160</duration>\n        <type>half</type>\n      </note>\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n        <offset sound=\"yes\">-10080</offset>\n      </harmony>\n    </measure>\n    <!--========================= Measure 8 ==========================-->\n    <measure implicit=\"no\" number=\"8\">\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <note>\n        <pitch>\n          <step>G</step>\n          <octave>3</octave>\n        </pitch>\n        <duration>10080</duration>\n        <type>quarter</type>\n      </note>\n      <harmony>\n        <root>\n          <root-step>G</root-step>\n        </root>\n        <kind>dominant</kind>\n      </harmony>\n      <note>\n        <pitch>\n          <step>C</step>\n          <octave>4</octave>\n        </pitch>\n        <duration>20160</duration>\n        <type>half</type>\n      </note>\n      <harmony>\n        <root>\n          <root-step>C</root-step>\n        </root>\n        <kind>major</kind>\n        <offset sound=\"yes\">-10080</offset>\n      </harmony>\n      <barline location=\"right\">\n        <bar-style>heavy-heavy</bar-style>\n      </barline>\n    </measure>\n  </part>\n</score-partwise>",
+ "playback": {
+  "tempo_bpm": 96,
+  "measures": [
+   {
+    "n": 1,
+    "start": 0.0,
+    "dur": 4.0
+   },
+   {
+    "n": 2,
+    "start": 4.0,
+    "dur": 4.0
+   },
+   {
+    "n": 3,
+    "start": 8.0,
+    "dur": 4.0
+   },
+   {
+    "n": 4,
+    "start": 12.0,
+    "dur": 4.0
+   },
+   {
+    "n": 5,
+    "start": 16.0,
+    "dur": 4.0
+   },
+   {
+    "n": 6,
+    "start": 20.0,
+    "dur": 4.0
+   },
+   {
+    "n": 7,
+    "start": 24.0,
+    "dur": 4.0
+   },
+   {
+    "n": 8,
+    "start": 28.0,
+    "dur": 4.0
+   }
+  ],
+  "events": [
+   [
+    0.0,
+    1.0,
+    60,
+    0
+   ],
+   [
+    0.0,
+    4.0,
+    48,
+    1
+   ],
+   [
+    0.0,
+    4.0,
+    52,
+    1
+   ],
+   [
+    0.0,
+    4.0,
+    55,
+    1
+   ],
+   [
+    1.0,
+    1.0,
+    62,
+    0
+   ],
+   [
+    2.0,
+    1.0,
+    64,
+    0
+   ],
+   [
+    3.0,
+    1.0,
+    60,
+    0
+   ],
+   [
+    4.0,
+    1.0,
+    60,
+    0
+   ],
+   [
+    4.0,
+    4.0,
+    48,
+    1
+   ],
+   [
+    4.0,
+    4.0,
+    52,
+    1
+   ],
+   [
+    4.0,
+    4.0,
+    55,
+    1
+   ],
+   [
+    5.0,
+    1.0,
+    62,
+    0
+   ],
+   [
+    6.0,
+    1.0,
+    64,
+    0
+   ],
+   [
+    7.0,
+    1.0,
+    60,
+    0
+   ],
+   [
+    8.0,
+    1.0,
+    64,
+    0
+   ],
+   [
+    8.0,
+    4.0,
+    48,
+    1
+   ],
+   [
+    8.0,
+    4.0,
+    52,
+    1
+   ],
+   [
+    8.0,
+    4.0,
+    55,
+    1
+   ],
+   [
+    9.0,
+    1.0,
+    65,
+    0
+   ],
+   [
+    10.0,
+    2.0,
+    67,
+    0
+   ],
+   [
+    12.0,
+    1.0,
+    64,
+    0
+   ],
+   [
+    12.0,
+    4.0,
+    48,
+    1
+   ],
+   [
+    12.0,
+    4.0,
+    52,
+    1
+   ],
+   [
+    12.0,
+    4.0,
+    55,
+    1
+   ],
+   [
+    13.0,
+    1.0,
+    65,
+    0
+   ],
+   [
+    14.0,
+    2.0,
+    67,
+    0
+   ],
+   [
+    16.0,
+    0.5,
+    67,
+    0
+   ],
+   [
+    16.0,
+    4.0,
+    48,
+    1
+   ],
+   [
+    16.0,
+    4.0,
+    52,
+    1
+   ],
+   [
+    16.0,
+    4.0,
+    55,
+    1
+   ],
+   [
+    16.5,
+    0.5,
+    69,
+    0
+   ],
+   [
+    17.0,
+    0.5,
+    67,
+    0
+   ],
+   [
+    17.5,
+    0.5,
+    65,
+    0
+   ],
+   [
+    18.0,
+    1.0,
+    64,
+    0
+   ],
+   [
+    19.0,
+    1.0,
+    60,
+    0
+   ],
+   [
+    20.0,
+    0.5,
+    67,
+    0
+   ],
+   [
+    20.0,
+    4.0,
+    48,
+    1
+   ],
+   [
+    20.0,
+    4.0,
+    52,
+    1
+   ],
+   [
+    20.0,
+    4.0,
+    55,
+    1
+   ],
+   [
+    20.5,
+    0.5,
+    69,
+    0
+   ],
+   [
+    21.0,
+    0.5,
+    67,
+    0
+   ],
+   [
+    21.5,
+    0.5,
+    65,
+    0
+   ],
+   [
+    22.0,
+    1.0,
+    64,
+    0
+   ],
+   [
+    23.0,
+    1.0,
+    60,
+    0
+   ],
+   [
+    24.0,
+    1.0,
+    60,
+    0
+   ],
+   [
+    24.0,
+    2.0,
+    48,
+    1
+   ],
+   [
+    24.0,
+    2.0,
+    52,
+    1
+   ],
+   [
+    24.0,
+    2.0,
+    55,
+    1
+   ],
+   [
+    25.0,
+    1.0,
+    55,
+    0
+   ],
+   [
+    26.0,
+    2.0,
+    60,
+    0
+   ],
+   [
+    26.0,
+    1.0,
+    55,
+    1
+   ],
+   [
+    26.0,
+    1.0,
+    59,
+    1
+   ],
+   [
+    26.0,
+    1.0,
+    62,
+    1
+   ],
+   [
+    26.0,
+    1.0,
+    65,
+    1
+   ],
+   [
+    27.0,
+    1.0,
+    48,
+    1
+   ],
+   [
+    27.0,
+    1.0,
+    52,
+    1
+   ],
+   [
+    27.0,
+    1.0,
+    55,
+    1
+   ],
+   [
+    28.0,
+    1.0,
+    60,
+    0
+   ],
+   [
+    28.0,
+    2.0,
+    48,
+    1
+   ],
+   [
+    28.0,
+    2.0,
+    52,
+    1
+   ],
+   [
+    28.0,
+    2.0,
+    55,
+    1
+   ],
+   [
+    29.0,
+    1.0,
+    55,
+    0
+   ],
+   [
+    30.0,
+    2.0,
+    60,
+    0
+   ],
+   [
+    30.0,
+    1.0,
+    55,
+    1
+   ],
+   [
+    30.0,
+    1.0,
+    59,
+    1
+   ],
+   [
+    30.0,
+    1.0,
+    62,
+    1
+   ],
+   [
+    30.0,
+    1.0,
+    65,
+    1
+   ],
+   [
+    31.0,
+    1.0,
+    48,
+    1
+   ],
+   [
+    31.0,
+    1.0,
+    52,
+    1
+   ],
+   [
+    31.0,
+    1.0,
+    55,
+    1
+   ]
+  ],
+  "solo_shift": 0
+ }
+}

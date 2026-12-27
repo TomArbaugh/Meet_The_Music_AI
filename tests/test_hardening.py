@@ -254,6 +254,17 @@ def test_stock_list_and_every_song_opens_signed_with_a_picture():
         assert body["preview_jpeg"].startswith("/9j/")  # a JPEG picture is shipped with every song
 
 
+def test_a_stock_picture_carries_nothing_about_where_it_was_taken():
+    from PIL import Image
+
+    from meetthemusic import stock
+
+    assert {p.stem for p in stock.IMAGE_DIR.glob("*.jpg")} == set(stock.BY_ID)  # and no picture without a song
+    for song in stock.STOCK:
+        with Image.open(stock.IMAGE_DIR / f"{song.id}.jpg") as im:
+            assert not im.getexif() and "xmp" not in im.info
+
+
 def test_an_unknown_stock_song_is_refused(monkeypatch):
     c = TestClient(main.app)
     r = c.get("/api/stock/not-a-song")
@@ -267,7 +278,7 @@ def test_opening_a_stock_song_never_touches_the_budget(monkeypatch):
 
     for name in ("check_song", "count_song", "check", "record", "record_counts"):
         monkeypatch.setattr(main.budget, name, boom, raising=False)
-    assert TestClient(main.app).get("/api/stock/twinkle").status_code == 200
+    assert TestClient(main.app).get("/api/stock/frere-jacques").status_code == 200
 
 
 def test_a_stock_song_can_be_chatted_about(monkeypatch):
