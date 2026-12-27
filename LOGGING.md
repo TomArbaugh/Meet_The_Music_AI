@@ -56,6 +56,28 @@ Bars are written as `C4:1 E4+G4:0.5 r:0.5`: note, then length in quarter notes. 
 | Song not saved | in the page `save_failed` |
 | Spending and limits | `budget`, `visitor_song_limit`, `visitor_spend_limit`, `rate_limited` |
 
+### The two readings of a page, and a page with a solo line above a piano
+
+These lines say why one such page reads well and another doesn't:
+
+- `best_of_each`: for every row, which reading was taken (`page` or `row`) and what each held, and `agree`, the share of notes the two have in common (0 to 1).
+- `score`: the app's own estimate of the reading, 0 to 100, what it comes from, and whether it passed. Under `MT_MIN_SCORE` (90) the picture is turned down. Set it to 0 to grade a set of photos without losing any.
+
+### A double check
+
+- `double_check_offered`: what the person named, and the clef if they said which one it is.
+- `double_check`: what was ticked. `double_check_looks`: what each of the three looks at the lines' beginnings said, and what they agree on. `double_check_look_failed`: Claude didn't answer.
+- `double_check_compared`: for every row, whether the old or the new reading was kept.
+- `double_check_done`: what the person was told for each box.
+- `cut_paths`: the paths the page was cut along, with the share of each that crosses ink. A clean cut is near 0.02, because it crosses the line that joins the staves.
+- `solo_line_found`: Claude saw no solo line, but a staff stands above every piano.
+- `rows_skipped`, `retries_stopped_by_time`: the three minutes were nearly up.
+- `bands_cut`: where every system was cut, and whether the note reader saw its solo staff.
+- `band_read`: one line for each reading of each band, the retries included: the staves seen in it, the beats and notes of every bar, the wrong bars written out, and `ink_on_edges` (near 0 when the cut runs through white paper, more when it goes through notes).
+- `reread_band`: `refused` says why a retry wasn't used.
+- `retries_summary`: how each band ended (fixed, no better, never tried) and how many of that part's 10 retries are left.
+- `solo_and_piano_compared`: the bars of the solo and the piano, system by system.
+
 Chat questions and replies are logged in full. Visitors appear only as a short hash of their address.
 
 ## Grading a set of photos

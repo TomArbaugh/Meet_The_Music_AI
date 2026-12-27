@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from music21 import clef, converter, key, meter, stream
+from music21 import clef, converter, key, meter, pitch, stream
 from music21 import layout as music21_layout
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 
@@ -192,3 +192,80 @@ def apply_layout(xml: str, layout: Layout) -> tuple[str, list[str]]:
                 notes_made.append(f"key signature: the note reader had {' and '.join(_key_text(s) for s in sorted(old_sigs)) or 'none'}, "
                                   f"the page has {' and then '.join(_key_text(s) for _, s in keys)}")
     return GeneralObjectExporter(score).parse().decode("utf-8"), notes_made
+
+
+# --- Used by the double check (recheck.py), one staff at a time ---------------------------------------------------------------------
+
+
+def _starts_line(c: clef.Clef) -> bool:
+    m = c.getContextByClass(stream.Measure)
+    return m is not None and c.getOffsetInHierarchy(m) == 0 and any(x.isNew for x in m.getElementsByClass(music21_layout.SystemLayout))
+
+
+def set_opening_clef(part: stream.Part, name: str, every_line: bool = False) -> bool:
+    """Replaces the clef a staff opens with and moves the notes under it to match. A clef change printed later stays. `every_line` (a page with one
+    staff to a row): the same wrong clef at the start of any later line goes too."""
+    want = CLEFS[name]()
+    opening = min(part.recurse().getElementsByClass(clef.Clef), key=lambda c: c.getOffsetInHierarchy(part), default=None)
+    if opening is None:
+        first = next(iter(part.getElementsByClass(stream.Measure)), None)
+        if first is not None:
+            first.insert(0, want)
+        return first is not None
+    was = _clef_name(opening)
+    if was == name:
+        return False
+    # A clef repeated at the start of a later line is the same misreading, up to the first real change (or on every line).
+    wrong, changed = [], False
+    for c in sorted(part.recurse().getElementsByClass(clef.Clef), key=lambda c: c.getOffsetInHierarchy(part)):
+        if _clef_name(c) != was:
+            changed = True
+        elif not changed or (every_line and _starts_line(c)):
+            wrong.append(c)
+    under = [n for n in part.recurse().notes if any(n.getContextByClass(clef.Clef) is c for c in wrong)]
+    for n in under:
+        for p in n.pitches:
+            _move(p, want.lowestLine - opening.lowestLine)
+    for c in wrong:
+        c.activeSite.replace(c, CLEFS[name]())
+    return True
+
+
+def _altered(sharps: int) -> dict[str, int]:
+    return dict.fromkeys("FCGDAEB"[:sharps], 1) if sharps > 0 else dict.fromkeys("BEADGCF"[:-sharps], -1) if sharps < 0 else {}
+
+
+def set_key(part: stream.Part, sharps: int) -> bool:
+    """One key signature for the whole staff. A note that only had what the old signature gave it gets what the new one gives; a note with a
+    sharp, flat or natural of its own keeps it."""
+    signs = list(part.recurse().getElementsByClass(key.KeySignature))
+    if signs and all(k.sharps == sharps for k in signs):
+        return False
+    now = _altered(sharps)
+    changes = []
+    for n in part.recurse().notes:
+        sign = n.getContextByClass(key.KeySignature)
+        was = _altered(sign.sharps if sign is not None else 0)
+        for p in n.pitches:
+            before, after = was.get(p.step, 0), now.get(p.step, 0)
+            alter = p.accidental.alter if p.accidental is not None else 0
+            own = alter == 0 and p.accidental is not None and p.accidental.displayStatus is True  # a printed natural
+            if before != after and alter == before and not own:
+                changes.append((p, after))
+    for p, after in changes:
+        p.accidental = pitch.Accidental(after) if after else None
+    for k in signs:
+        k.activeSite.remove(k)
+    first = next(iter(part.getElementsByClass(stream.Measure)), None)
+    if first is not None:
+        first.insert(0, key.KeySignature(sharps))
+    return True
+
+
+def set_time(part: stream.Part, time: tuple[int, int]) -> None:
+    """One time signature for the whole staff. The note lengths are not touched."""
+    for t in list(part.recurse().getElementsByClass(meter.TimeSignature)):
+        t.activeSite.remove(t)
+    first = next(iter(part.getElementsByClass(stream.Measure)), None)
+    if first is not None:
+        first.insert(0, meter.TimeSignature(f"{time[0]}/{time[1]}"))

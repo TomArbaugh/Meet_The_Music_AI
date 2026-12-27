@@ -189,16 +189,15 @@ def fit(xml: str, clef: str | None = None) -> Fit:
 
 
 def needs_second_look(first: Fit, printed: list[int], expected: int) -> str:
-    """Why the page should be read again line by line, or "" when the first reading can stand. That second reading takes a minute or more."""
+    """Why the page should be cut into its lines and read again, or "" when there is nothing the second reading could do better: every bar adds up
+    and there are as many as Claude counted."""
     if first.clef_changes:
         return "part of the page came out under another clef"
-    if first.bars == expected:
-        return ""
-    if counts_agree(first.lines, printed):
-        return "the bar counts differ by a bar on some lines"
-    if first.share >= 0.9 and first.bars >= 0.95 * expected:
-        return ""  # nearly every bar adds up and no line is missing: the count is what's wrong
-    return "the bar counts differ and too many bars don't add up"
+    if first.bad:
+        return f"{first.bad} bars don't add up"
+    if first.bars != expected:
+        return "the bar counts differ by a bar on some lines" if counts_agree(first.lines, printed) else "the bar counts differ"
+    return ""
 
 
 MOST_NOTES = 0.85

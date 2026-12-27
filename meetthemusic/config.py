@@ -96,6 +96,15 @@ class Settings(BaseSettings):
     prepare_pages: bool = True  # erase words (not music terms) before reading; never crops or resizes (meetthemusic/prepare.py)
     # If more than this share of measures have the wrong length, retry upside down.
     flip_retry_threshold: float = 0.5
+    # Most re-reads for each part of a song (the piano, the solo, or a page's single line): a row whose bars don't add up is read again (meetthemusic/retries.py).
+    # The first readings of every line are never limited, only the re-reads. Once used up, the reading keeps what it has.
+    max_retries: int = 10
+    max_retries_total: int = 30  # and for all parts of a photo together
+    # The least a reading must score, 0 to 100, or the picture is turned down. The app can't grade a new photo, so this is its own estimate (best.score).
+    min_score: float = 90.0
+    # Look at the photo before the full reading: if it holds more than one song, read only the first (meetthemusic/songs.py).
+    # Claude answers where the second song starts, and the photo is cut there. Off reads the whole page, as before.
+    first_song_only: bool = True
 
     # --- Chat limits --------------------------------------------------------
     max_message_chars: int = 2000

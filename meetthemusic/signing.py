@@ -26,3 +26,12 @@ def sign(analysis: Analysis, secret: str) -> str:
 
 def verify(analysis: Analysis, signature: str, secret: str) -> bool:
     return hmac.compare_digest(sign(analysis, secret), signature)
+
+
+def sign_music(musicxml: str, analysis_signature: str, secret: str) -> str:
+    """Proves the music is the server's own, and belongs to that analysis: a double check starts from the copy the browser kept."""
+    return hmac.new(secret.encode(), f"music:{analysis_signature}:".encode() + musicxml.encode(), hashlib.sha256).hexdigest()
+
+
+def verify_music(musicxml: str, analysis_signature: str, signature: str, secret: str) -> bool:
+    return hmac.compare_digest(sign_music(musicxml, analysis_signature, secret), signature)

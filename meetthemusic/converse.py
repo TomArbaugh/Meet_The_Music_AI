@@ -25,8 +25,8 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, FirstKey, Orientation, ToolTurn, TopicVerdict, VisionReading, answered, between_rounds
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, ORIENTATION_PROMPT, VISION_PROMPT, guard_input
+from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, FirstKey, FirstSong, LineStart, LineStarts, Orientation, ToolTurn, TopicVerdict, VisionReading, answered, between_rounds
+from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, FIRST_SONG_PROMPT, LINE_STARTS_PROMPT, ORIENTATION_PROMPT, VISION_PROMPT, guard_input
 
 NAME = "The AI model"
 
@@ -162,6 +162,30 @@ class ConverseLLM:
         if result is None:
             raise AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't tell which key signature is printed.")
         return result.sharps - result.flats  # type: ignore[attr-defined]
+
+    async def first_song(self, jpeg: bytes) -> FirstSong:
+        """The numbered picture of the page: on which line a second song starts, if any."""
+        self.budget.check()
+        content = [{"image": {"format": "jpeg", "source": {"bytes": jpeg}}}, {"text": FIRST_SONG_PROMPT}]
+        try:
+            result = await self._structured("first_song", self.s.converse_vision_model, None, content, FirstSong, "record_song", 1000)
+        except Exception as exc:  # noqa: BLE001
+            raise map_converse_error(exc) from exc
+        if result is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't tell whether the page holds more than one song.")
+        return result  # type: ignore[return-value]
+
+    async def line_starts(self, jpegs: list[bytes]) -> list[LineStart]:
+        """The clef, key and time signature printed at the start of every line (a double check)."""
+        self.budget.check()
+        content = [*({"image": {"format": "jpeg", "source": {"bytes": j}}} for j in jpegs), {"text": LINE_STARTS_PROMPT}]
+        try:
+            result = await self._structured("line_starts", self.s.converse_vision_model, None, content, LineStarts, "record_lines", 4000)
+        except Exception as exc:  # noqa: BLE001
+            raise map_converse_error(exc) from exc
+        if result is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't read the beginnings of the lines.")
+        return result.lines  # type: ignore[attr-defined]
 
     async def vision(self, jpeg: bytes) -> VisionReading:
         self.budget.check()

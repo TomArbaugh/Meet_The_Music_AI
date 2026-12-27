@@ -39,8 +39,9 @@ def main() -> None:
 
     def read(photo: Path) -> str:
         started = time.time()
-        r = client.post("/api/analyze", files={"image": (photo.name, photo.read_bytes(), "image/heic" if photo.suffix.lower() == ".heic" else None)})
-        body = r.json()
+        r = client.post("/api/analyze", data={"stream": "true"}, files={"image": (photo.name, photo.read_bytes(), "image/heic" if photo.suffix.lower() == ".heic" else None)})
+        body = json.loads(r.text.strip().splitlines()[-1])  # as the page asks for it: progress lines, then the answer, within three minutes
+        body = body.get("result", body)
         body.pop("preview_jpeg", None)
         body["grading"] = {"photo": photo.name, "status": r.status_code, "seconds": round(time.time() - started, 1)}
         (out / f"{slug(photo)}.json").write_text(json.dumps(body), encoding="utf-8")

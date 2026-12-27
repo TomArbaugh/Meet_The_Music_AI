@@ -2,6 +2,7 @@
 
     .venv/bin/python grading/grade.py 2026-12-23a            # table of all photos
     .venv/bin/python grading/grade.py 2026-12-23a Dragon_3   # and every wrong bar of that photo
+    .venv/bin/python grading/grade.py --first-song NAME      # pages with more than one song are graded on their first song only
 
 Reads .data/grading/<run>/<Photo>.json (made by run.py) and writes grades.json and grades.md beside them.
 The keys live in grading/keys/keys.py, which stays out of git because some of the songs are in copyright.
@@ -146,10 +147,14 @@ def app_chords(result):
     return out
 
 
-def grade(name, result, detail=False):
-    from keys import CHORDS, K, PAGE
+def grade(name, result, first_song=False):
+    from keys import CHORDS, FIRST_SONG, K, PAGE
 
     page, score = PAGE[name], converter.parse(result["musicxml"])
+    if first_song and name in FIRST_SONG:  # the same checks, against the bars of the first song
+        page = FIRST_SONG[name]
+        K = {k: v for k, v in K.items() if k != name} | ({} if "notes" in page else {name: [(staff, sharps, "|".join(text.split("|")[:page["bars"]])) for staff, sharps, text in K[name]]})
+        CHORDS = {**CHORDS, name: CHORDS[name][:page["bars"]]}
     parts = list(score.parts)
     read = [app_bars(p) for p in parts]
     out, why = {}, {}
@@ -248,8 +253,9 @@ def grade(name, result, detail=False):
         out[CHECKS[1]] = max(0.0, round(100 * (1 - abs(count - page["notes"]) / page["notes"]), 1))
         why[CHECKS[1]] = f"count only: {count} read, {page['notes']} printed"
         lengths = [b["length"] for p in read for b in p]
-        full = sum(abs(x - 4) < 0.03 for x in lengths)
-        out[CHECKS[9]] = share(full, max(len(lengths), page["bars"])); why[CHECKS[9]] = f"{full} of {len(lengths)} bars read hold 4 beats"
+        printed_lengths = page.get("lengths") or [4] * max(len(lengths), page["bars"])  # in quarter notes
+        full = common(printed_lengths, lengths, lambda x, y: abs(x - y) < 0.03)
+        out[CHECKS[9]] = share(full, max(len(lengths), page["bars"])); why[CHECKS[9]] = f"{full} of {len(lengths)} bars read hold as many beats as printed"
         for c in (6, 7, 8, 11): out[CHECKS[c]] = None
         wrong, extra = [], {}
     hits = sum(common(w, g, lambda x, y: x == y) for w, g in zip(page["clefs"], clefs))
@@ -276,8 +282,10 @@ def short(bar):
 
 
 if __name__ == "__main__":
-    folder = ROOT / ".data" / "grading" / sys.argv[1]
-    results, show = {}, sys.argv[2:]
+    first_song = "--first-song" in sys.argv
+    args = [a for a in sys.argv[1:] if a != "--first-song"]
+    folder = ROOT / ".data" / "grading" / args[0]
+    results, show = {}, args[1:]
     for file in sorted(folder.glob("*.json")):
         if file.stem in ("grades", "bugs", "chat"):
             continue
@@ -285,7 +293,7 @@ if __name__ == "__main__":
         if "musicxml" not in data:
             results[file.stem] = {"failed": str(data.get("detail") or data)[:300], "status": data.get("grading", {}).get("status")}
             continue
-        result, wrong = grade(file.stem, data)
+        result, wrong = grade(file.stem, data, first_song)
         results[file.stem] = {**result, "seconds": data.get("grading", {}).get("seconds")}
         if file.stem in show:
             for staff, bar, at, want, got in wrong:

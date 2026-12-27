@@ -27,13 +27,14 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, ORIENTATION_PROMPT, PLAY_TOOL, SOGGY_TOOL, VISION_PROMPT, guard_input
+from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, FIRST_SONG_PROMPT, LINE_STARTS_PROMPT, ORIENTATION_PROMPT, PLAY_TOOL, SOGGY_TOOL, VISION_PROMPT, guard_input
 from .soggynotes import home_major_of, part_of_bar
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOOL_ROUNDS = 4
 WHOLE_ANSWER_CHARS = 160
 ORIENTATION_TIMEOUT_S = 10.0  # the quick look takes 1 to 2 seconds; the full reading also says which way up the page is
+LINE_STARTS_TIMEOUT_S = 30.0
 # ("text", str), ("play", first_measure, last_measure), ("soggy", arguments for soggynotes.build_request),
 # ("answer", str: the whole reply, written by the app) or ("cut_off",)
 ChatEvent = Union[tuple[str, str], tuple[str, int, int], tuple[str, dict], tuple[str]]
@@ -62,6 +63,23 @@ class LineChords(BaseModel):
 class FirstKey(BaseModel):
     flats: int = Field(ge=0, le=7)
     sharps: int = Field(ge=0, le=7)
+
+
+class FirstSong(BaseModel):
+    second_song_line: int  # the numbered line where a second song starts; 0 if the page holds one song
+    second_title: str = ""  # that title as printed, or "" if none is printed
+
+
+class LineStart(BaseModel):
+    line: int  # its number in the picture (recheck.start_pictures)
+    clef: Literal["treble", "bass", "alto", "tenor"] | None
+    sharps: int
+    flats: int
+    time: str | None
+
+
+class LineStarts(BaseModel):
+    lines: list[LineStart]
 
 
 class VisionLine(BaseModel):
@@ -126,6 +144,9 @@ class TopicVerdict(BaseModel):
     soggy_together: bool = False
     soggy_from_piece: bool = False  # the modes are to be found in the uploaded music, not named by the person
     part_of_bar: bool = False  # they want to hear something in the uploaded music that is shorter than a bar
+    reading_wrong: bool = False  # they say the app misread their page: a double check is offered
+    wrong_parts: list[str] = Field(default_factory=list)  # what they say is wrong, as recheck.CATEGORIES names it
+    right_clef: Literal["", "treble", "bass", "alto", "tenor"] = ""  # the clef they say the page has
 
 
 class ChatTurn(BaseModel):
@@ -255,6 +276,52 @@ class LLM:
         if message.parsed_output is None:
             raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude couldn't tell which key signature is printed.")
         return message.parsed_output.sharps - message.parsed_output.flats
+
+    async def first_song(self, jpeg: bytes) -> FirstSong:
+        """The numbered picture of the page: on which line a second song starts, if any."""
+        self.budget.check()
+        model = self.s.vision_model
+        started = time.perf_counter()
+        image = {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(jpeg).decode("ascii")}
+        try:
+            message = await self.client.with_options(timeout=ORIENTATION_TIMEOUT_S, max_retries=1).beta.messages.parse(
+                model=self.model_id(model),
+                max_tokens=3000,
+                output_config={"effort": "low"},
+                output_format=FirstSong,
+                messages=[{"role": "user", "content": [{"type": "image", "source": image}, {"type": "text", "text": FIRST_SONG_PROMPT}]}],
+                **self._fallback_kwargs(model),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise map_llm_error(exc) from exc
+        self._log_usage("first_song", model, message, started)
+        self._check_refusal(message)
+        if message.parsed_output is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude couldn't tell whether the page holds more than one song.")
+        return message.parsed_output
+
+    async def line_starts(self, jpegs: list[bytes]) -> list[LineStart]:
+        """The clef, key and time signature printed at the start of every line, from the enlarged pictures of them (a double check)."""
+        self.budget.check()
+        model = self.s.vision_model
+        started = time.perf_counter()
+        images = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(j).decode("ascii")}} for j in jpegs]
+        try:
+            message = await self.client.with_options(timeout=LINE_STARTS_TIMEOUT_S, max_retries=1).beta.messages.parse(
+                model=self.model_id(model),
+                max_tokens=6000,
+                output_config={"effort": "medium"},
+                output_format=LineStarts,
+                messages=[{"role": "user", "content": [*images, {"type": "text", "text": LINE_STARTS_PROMPT}]}],
+                **self._fallback_kwargs(model),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise map_llm_error(exc) from exc
+        self._log_usage("line_starts", model, message, started)
+        self._check_refusal(message)
+        if message.parsed_output is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude couldn't read the beginnings of the lines.")
+        return message.parsed_output.lines
 
     async def vision(self, jpeg: bytes) -> VisionReading:
         """The page as Claude reads it. A dense page can use up the reply on thinking before any of the answer is written. It is then asked

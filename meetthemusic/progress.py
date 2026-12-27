@@ -23,7 +23,9 @@ class Stopped(Exception):
 
 
 class Progress:
-    def __init__(self) -> None:
+    def __init__(self, limit: float | None = None) -> None:
+        self.limit = limit  # the most seconds the reading may take
+        self.keep_back = 0.0  # of those, what the note reader may not use up: a second reading must not cost the person the first
         self.started = time.monotonic()
         self.page_read = False  # Claude is done with the page
         self.reread = False  # some of the page has to be read again, or piece by piece: the slow kind of reading
@@ -47,10 +49,24 @@ class Progress:
 _progress: ContextVar[Progress | None] = ContextVar("progress", default=None)
 
 
-def begin() -> Progress:
-    now = Progress()
+def begin(limit: float | None = None) -> Progress:
+    now = Progress(limit)
     _progress.set(now)
     return now
+
+
+def time_left() -> float:
+    """Seconds the note reader may still use; infinite when the reading has no limit."""
+    now = _progress.get()
+    if now is None or now.limit is None:
+        return float("inf")
+    return now.limit - now.keep_back - (time.monotonic() - now.started)
+
+
+def keep_back(seconds: float) -> None:
+    """From here on the note reader stops this many seconds before the time is up, so what has been read already can still be finished and shown."""
+    if now := _progress.get():
+        now.keep_back = seconds
 
 
 def page_read() -> None:
@@ -72,6 +88,7 @@ def run(command: list[str], timeout: float, **kwargs: Any) -> subprocess.Complet
         return subprocess.run(command, capture_output=True, text=True, timeout=timeout, **kwargs)
     if now.stopped:
         raise Stopped
+    timeout = min(timeout, max(time_left(), 0.0)) if now.keep_back else timeout
     ends = time.monotonic() + timeout
     with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, **kwargs) as proc:
         try:

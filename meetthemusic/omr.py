@@ -150,15 +150,19 @@ def _run_all(img: Image.Image, rotations: list[int], settings: Settings, staves:
         return list(pool.map(lambda c, r: c.run(_attempt, rotate(img, r), r, settings, staves, page_layout), contexts, rotations))
 
 
-def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | None = None, staves: int | None = None, page_layout: dict | None = None) -> OmrResult:
+def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | None = None, staves: int | None = None, page_layout: dict | None = None,
+               axes: list[int] | None = None) -> OmrResult:
     """Fix orientation, run homr, and keep the best reading.
 
     `upside_down_hint` comes from Claude vision; None means unknown. A flipped page can still
     give plausible-looking measures (Phase 1 test: 8% vs 2% bad measures), so without a hint
     both orientations are read, in parallel, and compared. Pages whose axis is ambiguous
     (charts with many vertical lines) are also read sideways.
+    `axes`: the rotations to try, when the caller already knows the page's axis. A picture cut short
+    (the first song only) can look sideways or ambiguous to the axis check, which is then wrong.
     """
-    axes = axis_candidates(img)
+    if axes is None:
+        axes = axis_candidates(img)
     if upside_down_hint is None:
         attempts = _run_all(img, [a + flip for a in axes for flip in (0, 180)], settings, staves, page_layout)
     else:

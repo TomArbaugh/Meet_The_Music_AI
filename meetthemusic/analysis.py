@@ -200,6 +200,14 @@ class Quality:
         return "good" if r < 0.15 else "fair" if r < 0.4 else "poor"
 
 
+def write_as_is(score: stream.Score) -> str:
+    """MusicXML with every bar as it is. music21 otherwise tidies the notation on each save, which moves the beats a bar has too many into the bar after it:
+    music that is opened and saved again (a double check) would get a little worse every time."""
+    exporter = GeneralObjectExporter(score)
+    exporter.makeNotation = False
+    return exporter.parse().decode("utf-8")
+
+
 def parse_musicxml(xml: str) -> stream.Score:
     score = converter.parseData(xml, format="musicxml")
     if not isinstance(score, stream.Score):
@@ -451,10 +459,11 @@ def analyze(
     solo: bool = False,
     chords_sure: bool | None = None,
     page_sharps: int | None = None,
+    as_is: bool = False,
 ) -> tuple[Analysis, str, Playback]:
     """Analyze homr's MusicXML. Returns the analysis, MusicXML with chord symbols merged in,
     and note timings for playback. `chords_sure`: whether every chord is known to be over the right bar (None: judge by the bar numbers).
-    `page_sharps`: the key signature Claude read from the page."""
+    `page_sharps`: the key signature Claude read from the page. `as_is`: the music was saved by this function before (see write_as_is)."""
     score = parse_musicxml(xml)
     flat = score.flatten()
     notes = list(flat.getElementsByClass(note.Note)) + list(flat.getElementsByClass("Chord"))
@@ -553,7 +562,7 @@ def analyze(
     if q.label == "poor":
         warn(result.warnings, "Poor reading quality", f"{q.wrong} of {q.measures} measures don't add up to the time signature")
 
-    merged_xml = GeneralObjectExporter(score).parse().decode("utf-8")
+    merged_xml = write_as_is(score) if as_is else GeneralObjectExporter(score).parse().decode("utf-8")
     playback = build_playback(score, solo, frozenset(unread))
     lasts = {}
     for start, dur, _, voice in playback.events:
