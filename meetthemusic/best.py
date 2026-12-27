@@ -61,7 +61,7 @@ def measure(source: str, staves: list[Bars], bar_beats: float | None, home: str 
     row = Row(source, staves, bars=max(map(len, staves), default=0))
     for bars in staves:
         for m in bars:
-            want = bar_beats or (float(t.barDuration.quarterLength) if (t := m.getContextByClass(meter.TimeSignature)) is not None else 0)
+            want = bar_beats or (float(t.barDuration.quarterLength) if (t := m.timeSignature or m.getContextByClass(meter.TimeSignature)) is not None else 0)
             notes = _notes(m)
             fits = not want or abs(_length(m) - want) < 0.01
             under = _home(m.getContextByClass(clef.Clef)) if home else None

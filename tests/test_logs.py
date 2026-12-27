@@ -130,7 +130,7 @@ def test_production_keeps_no_files_and_takes_no_lines_from_the_page():
             "paths={getattr(r,'path','') for r in main.app.routes}\n"
             "print('RESULT', main.CLIENT_LOG, '/api/client-log' in paths, repr(main.settings.log_dir))")
     env = {k: v for k, v in os.environ.items() if not k.startswith("MT_")} | {
-        "MT_ENV": "production", "MT_LLM_PROVIDER": "converse", "MT_EMBEDDINGS": "off", "MT_ORIGIN_SECRET": "x" * 40, "MT_SIGNING_SECRET": "y" * 40,
+        "MT_ENV": "production", "MT_LLM_PROVIDER": "converse", "MT_EMBEDDINGS": "off", "MT_SIGNING_SECRET": "y" * 40,
         "MT_BUDGET_TABLE": "t", "MT_VISITOR_MAX_SONGS": "5", "MT_VISITOR_MAX_USD": "0.1", "MT_SOGGY_NOTES_URL": "https://soggynotes.com", "AWS_DEFAULT_REGION": "us-east-1", "AWS_ACCESS_KEY_ID": "x", "AWS_SECRET_ACCESS_KEY": "x"}
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=60)
     assert "RESULT False False ''" in r.stdout, r.stdout[-800:] + r.stderr[-800:]

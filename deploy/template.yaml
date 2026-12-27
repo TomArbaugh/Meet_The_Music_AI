@@ -8,8 +8,7 @@ Description: Meet the Music (production). A container Lambda behind CloudFront. 
 
 Parameters:
   ImageUri: {Type: String, Description: "ECR image to run."}
-  OriginSecret: {Type: String, NoEcho: true, MinLength: 24, Description: "CloudFront sends this to the app; the app refuses requests without it. (CloudFront needs the plain value for its header; the app reads its own copy from encrypted storage.)"}
-  SecretsPrefix: {Type: String, Default: /meetthemusic, Description: "Encrypted Parameter Store names that hold anthropic-api-key, signing-secret and origin-secret. deploy.sh creates them."}
+  SecretsPrefix: {Type: String, Default: /meetthemusic, Description: "Encrypted Parameter Store names that hold anthropic-api-key and signing-secret. deploy.sh creates them."}
   VisitorMaxSongs: {Type: Number, Default: 30, Description: "Photos each visitor may add per UTC day."}
   VisitorMaxUsd: {Type: Number, Default: 0.5, Description: "Model use each visitor may spend per UTC day, in dollars."}
   MaxUploadMb: {Type: Number, Default: 5, Description: "Largest photo accepted. Lambda itself refuses request bodies over 6 MB."}
@@ -64,7 +63,7 @@ Resources:
       Environment:
         Variables:
           MT_ENV: production
-          MT_SECRETS_PREFIX: !Ref SecretsPrefix   # the API key, signing secret and origin secret are read from here, encrypted
+          MT_SECRETS_PREFIX: !Ref SecretsPrefix   # the API key and signing secret are read from here, encrypted
           MT_VISITOR_MAX_SONGS: !Ref VisitorMaxSongs
           MT_VISITOR_MAX_USD: !Ref VisitorMaxUsd
           MT_MAX_UPLOAD_MB: !Ref MaxUploadMb
@@ -101,25 +100,60 @@ Resources:
                 - "arn:aws:bedrock:*::foundation-model/amazon.titan-embed-text-v2:0"
                 - !Sub "arn:aws:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${ChatModel}"
       FunctionUrlConfig:
-        AuthType: NONE        # not secret: every request must carry CloudFront's origin secret (checked in the app)
+        AuthType: AWS_IAM     # only requests signed by our CloudFront get in (UrlFromCdn, InvokeFromCdn below)
         InvokeMode: RESPONSE_STREAM
 
-  # Since late 2025 a public function URL also needs this second permission.
-  UrlInvoke:
+  # CloudFront signs every request to the function, so no shared secret is kept anywhere. For POST and PUT the browser has to send the SHA-256
+  # of the body in x-amz-content-sha256 (web/app.js, post()), because Lambda takes no unsigned bodies.
+  SignRequests:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: meetthemusic
+        OriginAccessControlOriginType: lambda
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  # New function URLs need both permissions. They hold for this distribution and nothing else.
+  UrlFromCdn:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref App
+      Action: lambda:InvokeFunctionUrl
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${Cdn}"
+      FunctionUrlAuthType: AWS_IAM
+  InvokeFromCdn:
     Type: AWS::Lambda::Permission
     Properties:
       FunctionName: !Ref App
       Action: lambda:InvokeFunction
-      Principal: "*"
+      Principal: cloudfront.amazonaws.com
+      SourceArn: !Sub "arn:aws:cloudfront::${AWS::AccountId}:distribution/${Cdn}"
       InvokedViaFunctionUrl: true
 
-  # What CloudFront tells the app about the visitor (their address, for rate limiting), and nothing else it doesn't need.
+  # The visitor's address, which the daily limits are counted by. AWS doesn't say what becomes of a CloudFront-Viewer-Address header that the visitor
+  # sends, so the app doesn't use it: this writes the address of the connection over whatever came in under our own name.
+  VisitorAddress:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: meetthemusic-visitor-address
+      AutoPublish: true
+      FunctionConfig: {Comment: "Sets x-viewer-ip to the visitor's real address", Runtime: cloudfront-js-2.0}
+      FunctionCode: |
+        function handler(event) {
+          var request = event.request;
+          request.headers['x-viewer-ip'] = { value: event.viewer.ip };
+          return request;
+        }
+
+  # What CloudFront passes on to the app: the visitor's address, the body's fingerprint for the signature, and nothing it doesn't need.
   OriginRequest:
     Type: AWS::CloudFront::OriginRequestPolicy
     Properties:
       OriginRequestPolicyConfig:
         Name: meetthemusic-origin-request
-        HeadersConfig: {HeaderBehavior: whitelist, Headers: [CloudFront-Viewer-Address, Content-Type, Accept]}
+        HeadersConfig: {HeaderBehavior: whitelist, Headers: [x-viewer-ip, x-amz-content-sha256, Content-Type, Accept]}
         CookiesConfig: {CookieBehavior: none}
         QueryStringsConfig: {QueryStringBehavior: all}
 
@@ -143,14 +177,14 @@ Resources:
               OriginProtocolPolicy: https-only
               OriginSSLProtocols: [TLSv1.2]
               OriginReadTimeout: 60     # the longest silence allowed, not the whole answer: a reading sends a line every 2 seconds
-            OriginCustomHeaders:
-              - {HeaderName: x-origin-secret, HeaderValue: !Ref OriginSecret}
+            OriginAccessControlId: !GetAtt SignRequests.Id
         DefaultCacheBehavior:
           TargetOriginId: app
           ViewerProtocolPolicy: redirect-to-https
           AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
           CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad   # AWS managed "CachingDisabled": replies are never stored
           OriginRequestPolicyId: !Ref OriginRequest
+          FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt VisitorAddress.FunctionARN}]
           Compress: false     # streamed chat replies must not be buffered for compression
         CacheBehaviors:
           # Libraries we host ourselves (the score viewer). Their file names carry the version, so CloudFront may keep them:
@@ -162,6 +196,7 @@ Resources:
             CachedMethods: [GET, HEAD]
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6   # AWS managed "CachingOptimized"
             OriginRequestPolicyId: !Ref OriginRequest
+            FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt VisitorAddress.FunctionARN}]
             Compress: true
           - PathPattern: /fonts/*      # the three fonts: same treatment
             TargetOriginId: app
@@ -170,6 +205,7 @@ Resources:
             CachedMethods: [GET, HEAD]
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
             OriginRequestPolicyId: !Ref OriginRequest
+            FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt VisitorAddress.FunctionARN}]
             Compress: true
 
   Budget:

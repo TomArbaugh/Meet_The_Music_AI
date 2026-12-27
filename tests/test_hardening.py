@@ -116,19 +116,18 @@ def test_secrets_are_read_decrypted_into_the_environment_only():
     env, client = {}, FakeSsm(values)
     loaded = load_encrypted_secrets("/meetthemusic/", client=client, environ=env)
     assert sorted(loaded) == sorted(values) and client.calls[0][1] is True
-    assert env == {"ANTHROPIC_API_KEY": "value-of-anthropic-api-key", "MT_SIGNING_SECRET": "value-of-signing-secret",
-                   "MT_ORIGIN_SECRET": "value-of-origin-secret"}
+    assert env == {"ANTHROPIC_API_KEY": "value-of-anthropic-api-key", "MT_SIGNING_SECRET": "value-of-signing-secret"}
 
 
 def test_a_variable_already_set_wins_and_is_not_fetched():
-    env, client = {"MT_SIGNING_SECRET": "mine"}, FakeSsm({"/p/anthropic-api-key": "a", "/p/origin-secret": "o"})
+    env, client = {"MT_SIGNING_SECRET": "mine"}, FakeSsm({"/p/anthropic-api-key": "a"})
     load_encrypted_secrets("/p", client=client, environ=env)
     assert env["MT_SIGNING_SECRET"] == "mine" and "/p/signing-secret" not in client.calls[0][0]
 
 
 def test_a_missing_secret_stops_start_up_without_printing_values():
     with pytest.raises(RuntimeError) as err:
-        load_encrypted_secrets("/p", client=FakeSsm({"/p/origin-secret": "TOPSECRET"}), environ={})
+        load_encrypted_secrets("/p", client=FakeSsm({"/p/anthropic-api-key": "TOPSECRET"}), environ={})
     assert "/p/signing-secret" in str(err.value) and "TOPSECRET" not in str(err.value)
 
 
@@ -492,6 +491,7 @@ def _bar_count_route(monkeypatch, said, first_bars, by_systems_bars, staves_per_
     monkeypatch.setattr(main, "read_music", lambda image, settings, hint=None, **kw: SimpleNamespace(musicxml=first, rotation=0, staffs=1, attempts=[], upright_image=img))
     monkeypatch.setattr(main, "read_by_systems", fake_systems)
     monkeypatch.setattr(main.settings, "llm_provider", "anthropic")
+    monkeypatch.setattr(main.settings, "min_score", 0)  # these bar counts are far apart on purpose, which would turn the photo down
     buf = io.BytesIO(); img.save(buf, "JPEG")
     r = TestClient(main.app).post("/api/analyze", files={"image": ("page.jpg", buf.getvalue(), "image/jpeg")})
     return r, called
@@ -1290,7 +1290,7 @@ def test_the_chat_sees_the_piano_and_older_songs_keep_their_signature():
     assert "m2 piano, right hand" in block and "m2 piano, left hand" in block and "m1 piano" not in block
     alone, _, _ = analyze(_xml(4, 4))
     assert alone.lower_staves == []
-    before = {k: v for k, v in alone.model_dump(mode="json").items() if k != "lower_staves"}
+    before = {k: v for k, v in alone.model_dump(mode="json").items() if k not in ("lower_staves", "turned_down")}
     old = hmac.new(b"s", json.dumps(before, sort_keys=True, separators=(",", ":")).encode(), hashlib.sha256).hexdigest()
     assert verify(alone, old, "s")
 

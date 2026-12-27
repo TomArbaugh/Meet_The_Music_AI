@@ -21,6 +21,7 @@ from pydantic import BaseModel, ValidationError
 from .analysis import Analysis
 from .config import Settings
 from .errors import AppError, ErrorCode
+from .edits import EditPlan
 from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, ToolTurn, TopicVerdict, VisionReading, answered, between_rounds
 from .logging_setup import log_event
 from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, VISION_PROMPT, guard_input
@@ -112,6 +113,17 @@ class OllamaLLM:
             raise err from exc  # never let a message through unchecked
         if result is None:
             return TopicVerdict(on_topic=False, reason="classifier gave no verdict")
+        return result  # type: ignore[return-value]
+
+    async def edits(self, request: str) -> EditPlan:
+        """What the person asked to have changed in the reading (edits.py)."""
+        model = self.s.ollama_chat_model
+        try:
+            result = await self._structured("edits", model, EDIT_SYSTEM, {"role": "user", "content": request}, EditPlan, 3000)
+        except Exception as exc:  # noqa: BLE001
+            raise map_ollama_error(exc, self.s, model) from exc
+        if result is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, "The model couldn't work out the change.")
         return result  # type: ignore[return-value]
 
     async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "",

@@ -95,13 +95,13 @@ def test_no_soggy_event_for_ordinary_questions(monkeypatch):
 
 # ---- production switch ----
 
-GOOD = dict(_env_file=None, env="production", signing_secret="s" * 40, origin_secret="o" * 32, visitor_max_songs=30, visitor_max_usd=0.5, budget_table="t")
+GOOD = dict(_env_file=None, env="production", signing_secret="s" * 40, visitor_max_songs=30, visitor_max_usd=0.5, budget_table="t")
 
 
 def test_production_defaults_to_bedrock_nova_and_titan(monkeypatch):
     monkeypatch.delenv("MT_EMBEDDINGS")  # conftest turns meaning search off for every other test
     s = Settings(**GOOD)
-    assert (s.llm_provider, s.embeddings, s.client_ip_header) == ("converse", "bedrock", "cloudfront-viewer-address")
+    assert (s.llm_provider, s.embeddings, s.client_ip_header) == ("converse", "bedrock", "x-viewer-ip")
     assert s.converse_chat_model == "us.amazon.nova-lite-v1:0"
 
 
@@ -112,7 +112,6 @@ def test_development_stays_permissive():
 
 @pytest.mark.parametrize("bad", [
     {"signing_secret": "short"},
-    {"origin_secret": "short"},
     {"llm_provider": "ollama"},
     {"llm_provider": "none"},
     {"embeddings": "local"},
@@ -154,14 +153,39 @@ def test_the_callers_address_comes_from_cloudfronts_header(monkeypatch):
     assert main._client_key(Req())  # no header: falls back to the connection's address
 
 
-def test_production_refuses_requests_that_skip_cloudfront(monkeypatch):
-    monkeypatch.setattr(main, "PRODUCTION", True)
-    monkeypatch.setattr(main.settings, "origin_secret", "o" * 32)
-    c = TestClient(main.app)
-    assert c.get("/api/health").status_code == 200  # the platform's own health check has no header
-    r = c.get("/", headers={"x-origin-secret": "wrong"})
-    assert r.status_code == 403 and r.json()["error"]["code"] == "FORBIDDEN"
-    assert c.get("/", headers={"x-origin-secret": "o" * 32}).status_code == 200
+def _template():
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        pass
+    Loader.add_multi_constructor("!", lambda loader, tag, node: {tag: loader.construct_scalar(node) if isinstance(node, yaml.ScalarNode)
+                                                                 else loader.construct_sequence(node, deep=True)})
+    return yaml.load((Path(__file__).parent.parent / "deploy" / "template.yaml").read_text(), Loader)["Resources"]  # noqa: S506 - our own file, a safe loader
+
+
+def test_only_cloudfront_can_reach_the_function():
+    r = _template()
+    assert r["App"]["Properties"]["FunctionUrlConfig"]["AuthType"] == "AWS_IAM"
+    allowed = [x["Properties"] for x in r.values() if x["Type"] == "AWS::Lambda::Permission"]
+    assert {p["Action"] for p in allowed} == {"lambda:InvokeFunctionUrl", "lambda:InvokeFunction"}
+    assert all(p["Principal"] == "cloudfront.amazonaws.com" and "${Cdn}" in p["SourceArn"]["Sub"] for p in allowed)
+    config = r["Cdn"]["Properties"]["DistributionConfig"]
+    assert config["Origins"][0]["OriginAccessControlId"] and "OriginCustomHeaders" not in config["Origins"][0]["CustomOriginConfig"]
+
+
+def test_the_visitors_address_is_written_by_cloudfront_on_every_request():
+    r = _template()
+    config = r["Cdn"]["Properties"]["DistributionConfig"]
+    for behavior in (config["DefaultCacheBehavior"], *config["CacheBehaviors"]):
+        assert behavior["FunctionAssociations"][0]["EventType"] == "viewer-request"
+    assert "request.headers['x-viewer-ip'] = { value: event.viewer.ip }" in r["VisitorAddress"]["Properties"]["FunctionCode"]
+    passed_on = r["OriginRequest"]["Properties"]["OriginRequestPolicyConfig"]["HeadersConfig"]["Headers"]
+    assert Settings(**GOOD).client_ip_header in passed_on and "x-amz-content-sha256" in passed_on
+
+
+def test_the_browser_sends_the_fingerprint_of_every_body():
+    js = (Path(__file__).parent.parent / "web" / "app.js").read_text()
+    assert js.count('method: "POST"') == 1 and '"x-amz-content-sha256": await sha256(bytes)' in js
 
 
 def test_notes_are_separate_unless_the_message_asks_for_together():

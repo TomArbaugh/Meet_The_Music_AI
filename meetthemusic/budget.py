@@ -10,16 +10,18 @@ Costs are counted in millionths of a dollar (a token at $1 per million tokens co
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
 import math
 import os
 import threading
 import time
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .config import Settings
 from .errors import AppError, ErrorCode
@@ -39,11 +41,20 @@ def _today() -> str:
 
 
 class FileStore:
-    """One small JSON file: {"2026-12": 1234567, "v:2026-12-21:ab12:songs": 3}. Good for one machine."""
+    """One small JSON file: {"2026-12": 1234567, "v:2026-12-21:ab12:songs": 3}. Good for one machine: a lock file next to it keeps
+    two copies of the app from writing over each other's counts."""
 
     def __init__(self, path: str):
         self.path = Path(path)
         self.lock = threading.Lock()
+
+    @contextmanager
+    def _alone(self) -> Iterator[None]:
+        """Nobody else, in this program or another, touches the file meanwhile. (The lock is on a file of its own, because the counts are replaced whole.)"""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock, open(self.path.with_suffix(".lock"), "w") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)  # let go when the file is closed, also if the app dies
+            yield
 
     def _read(self) -> dict[str, int]:
         try:
@@ -56,13 +67,12 @@ class FileStore:
             return int(self._read().get(key, 0))
 
     def add(self, key: str, amount: int, ttl_seconds: int | None = None) -> int:
-        with self.lock:
+        with self._alone():
             data = self._read()
-            if ttl_seconds:  # drop old per-visitor counters (their key holds the date)
-                oldest = (datetime.now(timezone.utc) - timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%d")
+            if ttl_seconds and key.startswith("v:"):  # drop per-visitor counters that are old by the day being counted (their key holds the date)
+                oldest = (datetime.strptime(key.split(":")[1], "%Y-%m-%d") - timedelta(seconds=ttl_seconds)).strftime("%Y-%m-%d")
                 data = {k: v for k, v in data.items() if not (k.startswith("v:") and k.split(":")[1] < oldest)}
             data[key] = int(data.get(key, 0)) + amount
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data))
             os.replace(tmp, self.path)

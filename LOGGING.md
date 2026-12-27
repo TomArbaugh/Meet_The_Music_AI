@@ -46,7 +46,7 @@ Bars are written as `C4:1 E4+G4:0.5 r:0.5`: note, then length in quarter notes. 
 
 | Problem | Lines to read |
 |---|---|
-| Bad photo: blurry, dim, tilted, glare, cut off | `page_check` (every measure, for every photo), `photo_fixed`, `photo_fault` (`insisted` means the person chose to read it anyway) |
+| Bad photo: blurry, dim, tilted, glare, cut off | `page_check` (every measure, for every photo), `photo_fixed`, `photo_fault` |
 | Upside-down photo | `orientation`, `orientation_failed`, `page_axis`, `omr_attempt`, `omr_chosen` |
 | Slow reading | `duration_ms` on every step, every homr run (`homr_output`) and every Claude call (`llm_call`) |
 | Claude cut off or failed | `llm_call` (`stop_reason`), `vision`, `chat_error` (`error` and `cause`) |
@@ -61,14 +61,23 @@ Bars are written as `C4:1 E4+G4:0.5 r:0.5`: note, then length in quarter notes. 
 These lines say why one such page reads well and another doesn't:
 
 - `best_of_each`: for every row, which reading was taken (`page` or `row`) and what each held, and `agree`, the share of notes the two have in common (0 to 1).
-- `score`: the app's own estimate of the reading, 0 to 100, what it comes from, and whether it passed. Under `MT_MIN_SCORE` (90) the picture is turned down. Set it to 0 to grade a set of photos without losing any.
+- `score`: the share of the notes that can be trusted, and what it comes from.
+- `changes_validated`: the changes of clef, key and time that the note reader detected (bars counted from 0), the lines of the photo Claude was shown, what it saw printed there, and which changes that confirms. `seen` has every look at every line: staff, place, clef, sharps, flats, time. `problem` says why Claude wasn't asked, or why a look failed. It is only there when a change was detected.
+- `signature_changes`: the key and time signatures the music ends up with (bar, signature), and the changes that were dropped because they aren't printed or the notes after them don't match.
+- `category_scores`: the app's own estimate for every category, what is under `MT_MIN_SCORE` (90) and why, what each look at the lines' beginnings said (clefs, keys, time), and the bars on each line by Claude, by the whole page and by rows. Anything under 90 turns the picture down. Set `MT_MIN_SCORE` to 0 to turn nothing down. `line_starts_failed`: the look couldn't be had, so clef, key and time weren't judged by it.
+- `open_anyway`: someone asked in the chat for a picture that was turned down.
+
+### A change asked for in the chat
+
+- `edit_asked`: the message was taken as a request to change the reading. `model_output` with `call: edits` has the edits Claude made of it.
+- `edit_made`: what changed, as the person was told. `edit_refused`: why nothing did. `edit_failed`: an error, with its trace.
 
 ### A double check
 
-- `double_check_offered`: what the person named, and the clef if they said which one it is.
-- `double_check`: what was ticked. `double_check_looks`: what each of the three looks at the lines' beginnings said, and what they agree on. `double_check_look_failed`: Claude didn't answer.
+- `double_check_asked`: what the person named, and the clef if they said which one it is.
+- `double_check`: what is checked. `double_check_looks`: what each of the three looks at the lines' beginnings said, and what they agree on. `double_check_look_failed`: Claude didn't answer.
 - `double_check_compared`: for every row, whether the old or the new reading was kept.
-- `double_check_done`: what the person was told for each box.
+- `double_check_done`: what the person was told for each thing.
 - `cut_paths`: the paths the page was cut along, with the share of each that crosses ink. A clean cut is near 0.02, because it crosses the line that joins the staves.
 - `solo_line_found`: Claude saw no solo line, but a staff stands above every piano.
 - `rows_skipped`, `retries_stopped_by_time`: the three minutes were nearly up.

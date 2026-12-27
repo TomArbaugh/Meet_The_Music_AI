@@ -7,7 +7,7 @@
 # Needs: AWS credentials for the account (`aws login`), Docker, python3 and the AWS CLI. Region is us-east-2 because
 # this account's organization policy blocks Lambda, ECR and CloudFormation elsewhere.
 #
-# Secrets (Claude API key, signing secret, origin secret) are kept encrypted in AWS Systems Manager Parameter Store as
+# Secrets (Claude API key, signing secret) are kept encrypted in AWS Systems Manager Parameter Store as
 # SecureString parameters under /meetthemusic/. They are written from files in a private temporary folder that is deleted
 # when the script ends, never put on a command line, and the function reads them itself at start-up.
 set -euo pipefail
@@ -29,7 +29,7 @@ IMAGE="$REGISTRY/$REPO:$TAG"
 
 echo "This will, in account $ACCOUNT:"
 echo "  - create the ECR repository '$REPO' in $APP_REGION (if missing), push a ~1.8 GB image and delete older ones (only the newest is kept)"
-echo "  - store the Claude API key, signing secret and origin secret encrypted under $PREFIX/ in Parameter Store (keeps ones already there)"
+echo "  - store the Claude API key and signing secret encrypted under $PREFIX/ in Parameter Store (keeps ones already there)"
 echo "  - create/update the CloudFormation stack '$STACK' in $APP_REGION: a 6 GB Lambda, a CloudFront distribution,"
 echo "    a log group, a \$${MONTHLY_BUDGET_USD:-10} monthly AWS budget alert to $ALERT_EMAIL and an error alarm"
 echo "  - create a small DynamoDB table that keeps the month's model spend (capped at \$${MODEL_BUDGET_USD:-9} a month) and each visitor's day"
@@ -38,7 +38,7 @@ echo "  - use the $LLM_PROVIDER model provider (anthropic = Claude Haiku through
 read -r -p "Continue? [y/N] " answer
 [[ "$answer" == "y" || "$answer" == "Y" ]] || { echo "Cancelled."; exit 1; }
 
-# A private folder for the two short-lived files that carry secrets. Only those files are removed when the script ends.
+# A private folder for the short-lived file that carries a secret, and the settings. Only those files are removed when the script ends.
 WORK="$(mktemp -d)"
 chmod 700 "$WORK"
 cleanup() { rm -f -- "$WORK/value" "$WORK/params.json"; rmdir "$WORK" 2>/dev/null || true; }
@@ -49,8 +49,8 @@ store_secret() {  # name, file holding the value
   aws ssm put-parameter --region "$APP_REGION" --name "$PREFIX/$1" --type SecureString --overwrite --value "file://$2" >/dev/null
 }
 
-# Signing and origin secrets are made once and kept: changing the signing secret would make every saved song ask for a new reading.
-for name in signing-secret origin-secret; do
+# The signing secret is made once and kept: changing it would make every saved song ask for a new reading.
+for name in signing-secret; do
   if ! has_secret "$name"; then
     printf %s "$(openssl rand -hex 32)" > "$WORK/value"
     store_secret "$name" "$WORK/value"
@@ -76,14 +76,13 @@ if [[ "$LLM_PROVIDER" == "anthropic" ]]; then
   fi
 fi
 
-# CloudFront needs the origin secret as plain text in its header setting, so it goes in as a hidden stack parameter, from a private file.
-ORIGIN_SECRET="$(aws ssm get-parameter --region "$APP_REGION" --name "$PREFIX/origin-secret" --with-decryption --query Parameter.Value --output text)" \
+# The stack's settings, none of them secret.
 ALERT_EMAIL="$ALERT_EMAIL" PREFIX="$PREFIX" LLM_PROVIDER="$LLM_PROVIDER" BEDROCK_REGION="$BEDROCK_REGION" IMAGE="$IMAGE" \
 python3 - "$WORK/params.json" <<'PY'
 import json, os, sys
 e = os.environ.get
 params = {
-    "ImageUri": e("IMAGE"), "OriginSecret": e("ORIGIN_SECRET"), "SecretsPrefix": e("PREFIX"), "AlertEmail": e("ALERT_EMAIL"),
+    "ImageUri": e("IMAGE"), "SecretsPrefix": e("PREFIX"), "AlertEmail": e("ALERT_EMAIL"),
     "BedrockRegion": e("BEDROCK_REGION"), "LlmProvider": e("LLM_PROVIDER"),
     "MonthlyBudgetUsd": e("MONTHLY_BUDGET_USD") or "10", "MonthlyModelBudgetUsd": e("MODEL_BUDGET_USD") or "9",
     "VisitorMaxSongs": e("VISITOR_MAX_SONGS") or "30", "VisitorMaxUsd": e("VISITOR_MAX_USD") or "0.5",
@@ -114,3 +113,4 @@ aws cloudformation describe-stacks --region "$APP_REGION" --stack-name "$STACK" 
   --query "Stacks[0].Outputs[].[OutputKey,OutputValue]" --output text
 echo
 echo "Next: add the SiteUrl above to Soggy Notes' VITE_ALLOWED_PARENT_ORIGINS so the pop-up can play."
+echo "Then check it: python3 deploy/check_live.py <SiteUrl>"

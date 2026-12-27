@@ -25,8 +25,9 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, FirstKey, FirstSong, LineStart, LineStarts, Orientation, ToolTurn, TopicVerdict, VisionReading, answered, between_rounds
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, FIRST_SONG_PROMPT, LINE_STARTS_PROMPT, ORIENTATION_PROMPT, VISION_PROMPT, guard_input
+from .edits import EditPlan
+from .llm import CHAT_TOOLS, MAX_TOOL_ROUNDS, ChatEvent, ChatTurn, FirstKey, FirstSong, LineStart, LineStarts, RowSigns, RowsSigns, Orientation, ToolTurn, TopicVerdict, VisionReading, answered, between_rounds
+from .prompts import CHAT_SYSTEM, EDIT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, FIRST_SONG_PROMPT, LINE_STARTS_PROMPT, ROW_SIGNS_PROMPT, ORIENTATION_PROMPT, VISION_PROMPT, guard_input
 
 NAME = "The AI model"
 
@@ -187,6 +188,19 @@ class ConverseLLM:
             raise AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't read the beginnings of the lines.")
         return result.lines  # type: ignore[attr-defined]
 
+    async def row_signs(self, jpegs: list[bytes], staves: int) -> list[RowSigns]:
+        """The key and time signatures printed on these lines of music, one picture each."""
+        self.budget.check()
+        text = ROW_SIGNS_PROMPT % {"staves": "one staff" if staves == 1 else f"{staves} staves"}
+        try:
+            result = await self._structured("row_signs", self.s.converse_vision_model, None,
+                                            [*({"image": {"format": "jpeg", "source": {"bytes": j}}} for j in jpegs), {"text": text}], RowsSigns, "record_signs", 4000)
+        except Exception as exc:  # noqa: BLE001
+            raise map_converse_error(exc) from exc
+        if result is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't read the signs on the lines.")
+        return result.rows  # type: ignore[attr-defined]
+
     async def vision(self, jpeg: bytes) -> VisionReading:
         self.budget.check()
         model = self.s.converse_vision_model
@@ -213,6 +227,17 @@ class ConverseLLM:
         if result is None:
             # The classifier failing to judge is treated like a decline: off topic.
             return TopicVerdict(on_topic=False, reason="classifier gave no verdict")
+        return result  # type: ignore[return-value]
+
+    async def edits(self, request: str) -> EditPlan:
+        """What the person asked to have changed in the reading (edits.py)."""
+        self.budget.check()
+        try:
+            result = await self._structured("edits", self.s.converse_chat_model, EDIT_SYSTEM, [{"text": request}], EditPlan, "record_edits", 4000)
+        except Exception as exc:  # noqa: BLE001
+            raise map_converse_error(exc) from exc
+        if result is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, f"{NAME} couldn't work out the change.")
         return result  # type: ignore[return-value]
 
     def _stream_worker(self, kwargs: dict[str, Any], loop: asyncio.AbstractEventLoop,

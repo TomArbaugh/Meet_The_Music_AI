@@ -2,6 +2,7 @@
 
     POST /api/analyze   photo → MusicXML + music21 analysis (+ signature for chat)
     POST /api/recheck   the same photo again, for the things the person says are wrong
+    POST /api/edit      changes the person asked for in the chat
     POST /api/chat      streaming tutor reply (Server-Sent Events)
     GET  /api/health
 
@@ -13,7 +14,6 @@ import asyncio
 
 import base64
 import hashlib
-import hmac
 import json
 import logging
 import re
@@ -32,7 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 
-from .analysis import Analysis, Playback, analyze
+from .analysis import Analysis, Playback, Weak, analyze
 from .config import Settings, get_settings
 from .soggynotes import ESTIMATE, named_interval, about_this_piece, asks_why, chord_modes, named_arpeggio, offer, accepts_measure, summarize_chord_modes, app_wrote, describe_chord, asked_separate, asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_named, same_notes, summarize_bar_modes, asks_for_every_mode, MODE_NAMES
 from .errors import AppError, ErrorCode
@@ -46,8 +46,8 @@ from .llm import LLM, ChatTurn, VisionReading, ASKS_ITSELF
 from .logging_setup import configure_logging, log_event, request_id_var, timed, why
 from .omr import OmrResult, read_music
 from .orientation import axis_candidates, rotate
-from . import best, lines, progress, recheck, retries, stock, trace
-from .layout import Layout, apply_layout, fitting_time, from_reading as layout_from_reading
+from . import best, changes, confidence, edits, lines, progress, recheck, retries, stock, trace
+from .layout import Layout, apply_layout, drop_unprinted_clefs, drop_unproven_changes, fitting_time, from_reading as layout_from_reading
 from .barfix import drop_false_endings, drop_filler, pad_short_bars
 from .pagecheck import PhotoFault
 from .pagecheck import check as check_photo, joined_staves
@@ -55,7 +55,7 @@ from .prepare import printed_text
 from .lines import drop_extra_bars, fit, line_bars, place_chords
 from .notices import warn
 from .systems import count_bars, read_by_systems, read_rows, refill_short_bars
-from .prompts import OFF_TOPIC_REPLY
+from .prompts import OFF_TOPIC_REPLY, TURNED_DOWN_NOTE, edit_input
 from .reply_limit import ReplyLimiter, without_notes
 from .signing import sign, sign_music, verify, verify_music
 from .songs import cut_after, lines_of, numbered, staves_on
@@ -72,6 +72,7 @@ WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 budget = shared_budget(settings)
 PHOTO_PATHS = ("/api/analyze", "/api/recheck")
+MUSIC_PATHS = ("/api/edit",)  # the whole song comes along: as big as a photo may be
 MULTIPART_OVERHEAD = 256 * 1024  # form boundaries and headers around an uploaded file
 library = Library.load(embeddings=settings.embeddings, aws_region=settings.aws_region, titan_model=settings.titan_embed_model)  # Open Music Theory passages; empty (and harmless) if kb/omt2.jsonl is missing
 log_event("library_loaded", passages=len(library.passages))
@@ -100,7 +101,7 @@ _hits: dict[str, deque[float]] = defaultdict(deque)
 def _client_key(request: Request) -> str:
     ip = request.client.host if request.client else "unknown"
     if settings.client_ip_header:
-        # CloudFront's own header ("1.2.3.4:5678" or "[2001:db8::1]:5678"); only reached by requests that passed the origin check.
+        # Set by our CloudFront function: "1.2.3.4" or "2001:db8::1" (CloudFront's own header adds a port: "1.2.3.4:5678", "[2001:db8::1]:5678").
         seen = request.headers.get(settings.client_ip_header, "").strip()
         if seen:
             ip = seen[1:].split("]")[0] if seen.startswith("[") else seen.rsplit(":", 1)[0] if seen.count(":") == 1 else seen
@@ -146,13 +147,7 @@ async def request_context(request: Request, call_next):
     visitor_token = visitor_var.set(client)
     started = time.perf_counter()
     try:
-        if PRODUCTION and request.url.path != "/api/health" and not hmac.compare_digest(
-            request.headers.get("x-origin-secret", "").encode(), settings.origin_secret.encode()
-        ):
-            err = AppError(ErrorCode.FORBIDDEN, "Not available at this address.")
-            log_event("origin_rejected", logging.WARNING, path=request.url.path[:80])
-            response = JSONResponse(err.to_dict(request_id, PRODUCTION), status_code=err.status)
-        elif (
+        if (
             request.method == "POST"
             and request.url.path.startswith("/api/")
             and request.url.path != "/api/client-log"  # its own limit, so logging never uses up a visitor's messages
@@ -411,6 +406,9 @@ async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> 
         if reading is not None and not reading.is_sheet_music:
             raise AppError(ErrorCode.NOT_SHEET_MUSIC, "This photo doesn't look like sheet music.")
     progress.page_read()
+    evidence = confidence.Evidence()
+    # What is printed at the beginnings of the lines is looked at while the notes are read: it says whether the clef and the key can be trusted.
+    start_of_lines = asyncio.create_task(_look_at_starts(upright)) if reading is not None and again is None and settings.min_score > 0 else None
     # The order of tries: the whole page at once, then cut into its rows, then the best of each. All of it within LONGEST_READING_S.
     many = reading is not None and (bool(reading.solo_line) or (reading.staves_per_system or 1) > 1)  # more than one staff to a row
     progress.expect(100 if many else 25, reread=many)
@@ -439,7 +437,7 @@ async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> 
     progress.keep_back(FINISH_S)  # the whole page is read: from here on, running out of time only ends the search for something better
     second: list[list[int]] | None = None  # the notes of the second reading, to compare with the first
     if many:
-        musicxml, second = await _best_of_rows(musicxml, reading, page_image, warnings)
+        musicxml, second = await _best_of_rows(musicxml, reading, page_image, warnings, evidence)
     # The time signature is the one the bars add up to, whichever reader (if either) named it. This runs without Claude too.
     said = layout_from_reading(reading).time if reading is not None else None
     fits = await run_in_threadpool(fitting_time, musicxml, said)
@@ -462,7 +460,7 @@ async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> 
             log_event("extra_bars", dropped=extra, printed=reading.bars_per_line)
             warn(warnings, "Extra bars left out", f"bar {', '.join(map(str, extra))} of the reading held nothing that is on the page")
             await run_in_threadpool(trace.stage, "extra-bars", musicxml, dropped=extra)
-        counted, by_lines = await _best_of_lines(musicxml, reading, page_image, warnings, seen)
+        counted, by_lines = await _best_of_lines(musicxml, reading, page_image, warnings, seen, evidence)
         second = by_lines or second
         if counted is not musicxml:
             musicxml, read_by_line = counted, True
@@ -486,15 +484,24 @@ async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> 
     printed_staves = (3 if reading.solo_line else reading.staves_per_system) if reading is not None else None
     sure, why_sure = await run_in_threadpool(best.score, musicxml, omr.musicxml, second, _bar_beats(reading) if reading is not None else None, printed_staves)
     log_event("score", score=sure, least=settings.min_score, passed=sure >= settings.min_score, **why_sure)
-    if sure < settings.min_score and again is None:
-        raise AppError(ErrorCode.CANNOT_READ, CANNOT_READ)
     layout = layout_from_reading(reading) if reading is not None else None
+    page = await _changes_printed(musicxml, layout, page_image, gone_lines, reading is not None)
     if layout is not None:
         # The layout (clef, key and time signature) is what Claude read from the photo; the note reader only supplies the notes.
-        musicxml, layout_notes = await run_in_threadpool(apply_layout, musicxml, layout)
+        musicxml, layout_notes = await run_in_threadpool(apply_layout, musicxml, layout, page)
         if layout_notes:
             warn(warnings, "Layout set from the printed page", "; ".join(layout_notes))
             await run_in_threadpool(trace.stage, "layout", musicxml, notes=layout_notes)
+    musicxml, signs = await run_in_threadpool(drop_unproven_changes, musicxml, page)
+    musicxml, clefs_dropped = await run_in_threadpool(drop_unprinted_clefs, musicxml, page)
+    signs["dropped"] += clefs_dropped
+    log_event("signature_changes", **signs)
+    if signs["dropped"]:
+        await run_in_threadpool(trace.stage, "unproven-changes-dropped", musicxml, **signs)
+    weak: list[Weak] = []
+    if again is None and settings.min_score > 0:
+        evidence.first, evidence.second = await run_in_threadpool(best.voices_of, omr.musicxml) if second else [], second or []
+        weak = await _too_weak(musicxml, evidence, start_of_lines, seen, why_sure, reading, printed_staves)
     # A bar that is too short, and could not be re-read to fit, gets a rest so the bars after it start in the right place.
     musicxml, padded, too_long = await run_in_threadpool(pad_short_bars, musicxml)
     trace.fact(bars_padded=padded, bars_long=too_long)
@@ -530,6 +537,7 @@ async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> 
         except Exception as exc:  # noqa: BLE001
             raise AppError(ErrorCode.ANALYSIS_FAILED, "The music was read but couldn't be analyzed.") from exc
         result.warnings = warnings + result.warnings
+        result.turned_down = weak
         log.update(measures=result.measures, quality=result.quality, key=result.estimated_key, key_signature=result.key_signature,
                    time_signatures=result.time_signatures, clefs=result.clefs, notes=result.notes, rests=result.rests,
                    chords=len(result.chords), warnings=len(result.warnings), warning_kinds=result.warnings)
@@ -537,7 +545,7 @@ async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> 
     await run_in_threadpool(trace.report, merged_xml, result, playback)
 
     signature = sign(result, settings.signing_secret)
-    return AnalyzeResponse(
+    answer = AnalyzeResponse(
         request_id=request_id_var.get(),
         analysis=result,
         signature=signature,
@@ -548,6 +556,90 @@ async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> 
             await run_in_threadpool(to_jpeg_bytes, omr.upright_image, 2000, 82)
         ).decode("ascii"),
     )
+    if weak:  # turned down, but the reading goes along: the person can ask the chat why, and open it anyway
+        err = AppError(ErrorCode.CANNOT_READ, CANNOT_READ)
+        err.extra = {"reading": answer.model_dump(mode="json")}
+        raise err
+    return answer
+
+
+async def _look_at_starts(page) -> tuple[list[bytes], int, list] | None:
+    """(the enlarged pictures of the lines' beginnings, how many staves the page has, what Claude sees on them). None when that can't be had: the
+    reading goes on without it."""
+    ask = getattr(get_llm(), "line_starts", None)
+    if ask is None:
+        return None
+    try:
+        found = await run_in_threadpool(recheck.start_pictures, page)
+        if found is None:
+            return None
+        jpegs = [await run_in_threadpool(to_jpeg_bytes, p, 1568, 88) for p in found[0]]
+        return jpegs, found[1], await ask(jpegs)
+    except Exception as exc:  # noqa: BLE001 - only a check: it must not stop a reading
+        log_event("line_starts_failed", logging.WARNING, error=exc.code.value if isinstance(exc, AppError) else str(exc)[:200])
+        return None
+
+
+async def _changes_printed(musicxml: str, layout, page_image, gone: list[int], ask: bool) -> changes.Page:
+    """The changes of clef, key and time that the note reader detected and that Claude, shown those lines of the photo, reads there too. Claude is only asked
+    when the note reader detected one. When it can't be asked, or the lines can't be found on the photo, no change of key or time counts; clefs stay as they
+    were read, as the notes after them were named by them."""
+    def find() -> tuple:
+        _score, parts = best.parts_of(musicxml)
+        times, keys = changes.detected(parts, layout and layout.time, layout and layout.sharps)
+        clefs = changes.detected_clefs(parts, layout and layout.clef)
+        starts = changes.line_starts(parts)
+        bars = {bar for bar, *_ in (*times, *keys, *clefs)}
+        rows = {max(i for i, s in enumerate(starts) if s <= bar) for bar in bars}
+        rows |= {r - 1 for r in rows if r and starts[r] in {bar for bar, *_ in (*times, *keys)}}  # a warning may stand at the end of the row before
+        on_page = staves_on(page_image) if rows else None
+        found = recheck.rows_on(on_page, len(starts), len(parts), gone) if on_page else None
+        wanted = sorted(rows) if found else []
+        return times, keys, clefs, starts, wanted, [j for p in recheck.row_pictures(page_image, on_page, found, wanted, len(parts)) for j in recheck.in_sizes(p)] if found else [], len(parts)
+
+    times, keys, clefs, starts, wanted, pictures, staves = await run_in_threadpool(find)
+    if not times and not keys and not clefs:
+        return changes.Page()
+    look = getattr(get_llm(), "row_signs", None) if ask else None
+    answers, why = {}, None if pictures else "the lines couldn't be found on the photo"
+    if look is None:
+        why = "Claude can't be asked"
+    elif pictures:  # one line at a time: with several in one question the signs are miscounted more often
+        looks = await asyncio.gather(*[look([p], staves) for p in pictures], return_exceptions=True)
+        for i, said in enumerate(looks):
+            if isinstance(said, AppError):
+                why = said.code.value
+            elif isinstance(said, BaseException):
+                raise said
+            else:
+                answers.setdefault(wanted[i // len(recheck.SIGN_WIDTHS)], []).append([s for a in said for s in a.signs])
+    page = recheck.printed_signs(times, keys, clefs, starts, answers)
+    log_event("changes_validated", detected_times=times, detected_keys=keys, detected_clefs=clefs, lines=[r + 1 for r in wanted], printed_times=sorted(page.times),
+              printed_keys=sorted(page.keys), printed_clefs=sorted(page.clefs or []), problem=why,
+              seen={r + 1: [[[s.staff, "start" if s.at_start else "later", s.clef, s.sharps, s.flats, s.time] for s in one] for one in said] for r, said in answers.items()})
+    return page
+
+
+async def _too_weak(musicxml: str, evidence: confidence.Evidence, start_of_lines, seen: dict | None, sure: dict, reading, staves: int | None) -> list[Weak]:
+    """The categories the app is less sure of than `min_score`."""
+    looked = await start_of_lines if start_of_lines is not None else None
+    if seen:
+        evidence.seen_clef, evidence.seen_sharps = seen["clef"], seen["sharps"]
+    if looked is not None:
+        jpegs, on_page, said = looked
+        parts = await run_in_threadpool(lambda: len(best.parts_of(musicxml)[1]))
+        evidence.looks = [recheck.printed(said, on_page, parts)]
+        if await run_in_threadpool(confidence.contradicted, musicxml, evidence.looks[0]):  # one answer isn't enough to turn a photo down
+            more = await asyncio.gather(*[get_llm().line_starts(jpegs) for _ in range(recheck.LOOKS_WANTED - 1)], return_exceptions=True)
+            evidence.looks += [recheck.printed(m, on_page, parts) for m in more if not isinstance(m, BaseException)]
+            if len(evidence.looks) < 2:
+                evidence.looks = []
+    scores = await run_in_threadpool(confidence.estimate, musicxml, sure["sure"], sure["notes"], _bar_beats(reading) if reading is not None else None,
+                                     staves, reading.bars_per_line if reading is not None else [], evidence)
+    weak = confidence.too_weak(scores, settings.min_score)
+    log_event("category_scores", least=settings.min_score, passed=not weak, scores={k: s.value for k, s in scores.items()}, why={w.category: w.why for w in weak},
+              looks=[[p.clefs, p.keys, p.time] for p in evidence.looks], lines={"claude": reading.bars_per_line if reading else [], "page": evidence.first_lines, "rows": evidence.second_lines})
+    return weak
 
 
 def _first_facts(musicxml: str, omr: OmrResult) -> None:
@@ -685,7 +777,7 @@ def _bar_beats(reading) -> float | None:
     return time[0] * 4 / time[1] if time else None
 
 
-async def _best_of_rows(musicxml: str, reading: VisionReading, image, warnings: list[str]) -> tuple[str, list[list[int]] | None]:
+async def _best_of_rows(musicxml: str, reading: VisionReading, image, warnings: list[str], evidence: confidence.Evidence) -> tuple[str, list[list[int]] | None]:
     """A page with a piano, and maybe a solo line above it, cut into its rows and read again; every row's solo and piano are then taken from the better
     reading. (the music, the notes of the second reading if there was one)"""
     if progress.time_left() < LEAST_FOR_ROWS_S:
@@ -708,6 +800,7 @@ async def _best_of_rows(musicxml: str, reading: VisionReading, image, warnings: 
     if "solo" in pieces:
         reading.solo_line = True
     trace.fact(bars_per_line=chosen.bars_per_line)
+    evidence.first_lines, evidence.second_lines = ([t["piano"].get(k, [0])[0] for t in chosen.taken] for k in ("page", "row"))
     if chosen.from_rows:
         warn(warnings, "Best of two readings", f"{chosen.from_rows} of {chosen.pieces} pieces come from the reading by rows")
         await run_in_threadpool(trace.stage, "best-of-rows", chosen.musicxml)
@@ -715,7 +808,7 @@ async def _best_of_rows(musicxml: str, reading: VisionReading, image, warnings: 
     return musicxml, chosen.second
 
 
-async def _best_of_lines(musicxml: str, reading, image, warnings: list[str], printed: dict | None = None) -> tuple[str, list[list[int]] | None]:
+async def _best_of_lines(musicxml: str, reading, image, warnings: list[str], printed: dict | None, evidence: confidence.Evidence) -> tuple[str, list[list[int]] | None]:
     """A page with one staff to a row. Unless every bar adds up and there are as many as Claude counted, the page is cut into its lines and read again, and
     every line is taken from the better reading. If the lines of the two can't be matched, the better reading is taken whole.
     (the music, the notes of the second reading if there was one)"""
@@ -747,6 +840,9 @@ async def _best_of_lines(musicxml: str, reading, image, warnings: list[str], pri
         return musicxml, None
     result.musicxml, extra = await run_in_threadpool(drop_extra_bars, result.musicxml, reading.bars_per_line)
     result.bars -= len(extra)
+    evidence.first_lines = one.lines
+    evidence.second_lines = [len(line) for line in await run_in_threadpool(line_bars, result.musicxml)]
+    evidence.first_rests, evidence.second_rests = [await run_in_threadpool(confidence.rests_in, x) for x in (musicxml, result.musicxml)]
     chosen = await run_in_threadpool(best.best_lines, musicxml, result.musicxml, reading.bars_per_line, bar_beats, layout.clef)
     if chosen is not None:
         music, second_reading = chosen.musicxml if chosen.from_rows else musicxml, chosen.second
@@ -919,11 +1015,82 @@ async def _double_check(data: bytes, song: Song, ticked: list[str], clef: str) -
     after = await run_in_threadpool(recheck.facts, merged, result)
     before = await run_in_threadpool(recheck.facts, song.musicxml, a) if song.music_signature else None
     changes = recheck.compare(ticked, before, after, unsure)
+    put_right = {c["category"] for c in changes if c["changed"]}
+    result.turned_down = [w for w in a.turned_down if w.category not in put_right]  # what is still doubtful on a page that was opened anyway
     log_event("double_check_done", changes=[[c["category"], c["changed"], c["text"]] for c in changes], rows_taken=taken, unsure=sorted(unsure))
     await run_in_threadpool(trace.stage, "shown", merged)
     signature = sign(result, settings.signing_secret)
     return RecheckResponse(request_id=request_id_var.get(), analysis=result, signature=signature, musicxml=merged,
                            music_signature=sign_music(merged, signature, settings.signing_secret), playback=playback, changes=changes, text=recheck.in_words(changes))
+
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+
+class Turn(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=settings.max_history_chars)
+
+    @field_validator("content")
+    @classmethod
+    def clean(cls, v: str) -> str:
+        return _CONTROL_CHARS.sub("", v)
+
+
+class EditRequest(Song):
+    message: str = Field(min_length=1, max_length=settings.max_message_chars)
+    history: list[Turn] = Field(default_factory=list, max_length=settings.max_history_turns * 2)
+
+
+class EditResponse(BaseModel):
+    request_id: str | None
+    changed: bool
+    text: str  # the reply in the chat
+    analysis: Analysis | None = None
+    signature: str = ""
+    musicxml: str = ""
+    music_signature: str = ""
+    playback: Playback | None = None
+
+
+@app.post("/api/edit", response_model=EditResponse)
+async def edit_song(req: EditRequest):
+    """Changes the reading the way the person asked for in the chat (edits.py). Asked for by the page when /api/chat says that the message is such a request."""
+    if not verify(req.analysis, req.signature, settings.signing_secret):
+        raise AppError(ErrorCode.INVALID_SIGNATURE, "This analysis wasn't produced by this server. Please analyze the photo again.")
+    if not req.music_signature or not verify_music(req.musicxml, req.signature, req.music_signature, settings.signing_secret):
+        raise AppError(ErrorCode.INVALID_SIGNATURE, "This music wasn't produced by this server. Please analyze the photo again.")
+    message, a = _CONTROL_CHARS.sub("", req.message).strip(), req.analysis
+    chords: dict[int, list[str]] = {}
+    for c in a.chords:
+        if c.measure is not None:
+            chords.setdefault(c.measure, []).append(c.symbol)
+    music = await run_in_threadpool(recheck.without_chords, req.musicxml)
+    history = [ChatTurn(role=t.role, content=t.content) for t in req.history]
+    with timed("edits") as log:
+        plan = await get_llm().edits(edit_input(message, await run_in_threadpool(edits.listing, music, chords), history))
+        log.update(edits=len(plan.edits), unclear=bool(plan.unclear))
+    log_event("model_output", call="edits", output=_clip(plan.model_dump_json()))
+    if plan.unclear.strip() and not plan.edits:
+        return EditResponse(request_id=request_id_var.get(), changed=False, text=plan.unclear.strip()[:300])
+    try:
+        music, chords, said, settled = await run_in_threadpool(edits.apply, music, chords, plan)
+        solo = await run_in_threadpool(lambda: len(best.parts_of(music)[1])) == 3
+        result, merged, playback = await run_in_threadpool(analyze, music, sorted(chords.items()) or None, a.titles, a.rotation_applied, a.printed_text, solo, a.chords_aligned, None, True)
+    except edits.CannotEdit as no:
+        log_event("edit_refused", why=str(no))
+        return EditResponse(request_id=request_id_var.get(), changed=False, text=f"{no}" + ("" if "nothing changed" in str(no) else " Nothing was changed."))
+    except Exception as exc:  # noqa: BLE001
+        logging.getLogger("meetthemusic").exception("edit_failed", extra={"event": "edit_failed"})
+        raise AppError(ErrorCode.ANALYSIS_FAILED, "The change couldn't be made.") from exc
+    result.warnings = list(dict.fromkeys([w for w in a.warnings if w not in recheck.ANALYSIS_WARNINGS] + result.warnings))
+    if not result.wrong_length_measures:
+        settled |= {"beats", "rests"}
+    result.turned_down = [w for w in a.turned_down if w.category not in settled]  # what is still doubtful
+    log_event("edit_made", said=said, measures=result.measures, chords=len(result.chords))
+    signature = sign(result, settings.signing_secret)
+    return EditResponse(request_id=request_id_var.get(), changed=True, text=edits.in_words(said), analysis=result, signature=signature, musicxml=merged,
+                        music_signature=sign_music(merged, signature, settings.signing_secret), playback=playback)
 
 
 async def _all_or_stop(jobs: list) -> list:
@@ -952,24 +1119,12 @@ async def stock_song(song_id: str):
     return AnalyzeResponse(
         request_id=request_id_var.get(),
         analysis=analysis,
-        signature=sign(analysis, settings.signing_secret),
+        signature=(signature := sign(analysis, settings.signing_secret)),
         musicxml=musicxml,
+        music_signature=sign_music(musicxml, signature, settings.signing_secret),
         playback=playback,
         preview_jpeg=picture,
     )
-
-
-_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-
-class Turn(BaseModel):
-    role: Literal["user", "assistant"]
-    content: str = Field(min_length=1, max_length=settings.max_history_chars)
-
-    @field_validator("content")
-    @classmethod
-    def clean(cls, v: str) -> str:
-        return _CONTROL_CHARS.sub("", v)
 
 
 class ChatRequest(BaseModel):
@@ -979,7 +1134,9 @@ class ChatRequest(BaseModel):
     signature: str = Field(pattern=r"^[0-9a-f]{64}$")
     history: list[Turn] = Field(default_factory=list, max_length=settings.max_history_turns * 2)
     message: str = Field(min_length=1, max_length=settings.max_message_chars)
-    can_recheck: bool = False  # the browser has the photo of this page, so a double check can be offered
+    not_opened: bool = False  # the photo was turned down, and the person hasn't opened it anyway
+    can_recheck: bool = False  # the browser has the photo of this page, so it can be checked again
+    can_edit: bool = False  # the browser has the signed music, so it can be changed
 
     @field_validator("message")
     @classmethod
@@ -1017,6 +1174,7 @@ async def chat(req: ChatRequest):
     log_event("chat_request", chars=len(req.message), turns=len(req.history), measures=req.analysis.measures, chords_lined_up=req.analysis.chords_aligned,
               asked=None if PRODUCTION else req.message)  # in production what a visitor types is not logged
 
+    turned_down = req.analysis.turned_down if req.not_opened else []
     history = [ChatTurn(role=t.role, content=without_notes(t.content) if t.role == "assistant" else t.content) for t in req.history]
     verdict = None
     if settings.guard_enabled:
@@ -1024,16 +1182,16 @@ async def chat(req: ChatRequest):
             verdict = await llm.guard(req.message, history)
             log.update(on_topic=verdict.on_topic, reason=verdict.reason, lookup=verdict.lookup, search_query=verdict.search_query[:200])
         log_event("model_output", call="guard", output=_clip(verdict.model_dump_json()))
-        if verdict.reading_wrong and req.can_recheck:
-            parts = [c for c in recheck.CATEGORIES if c in verdict.wrong_parts]
-            log_event("double_check_offered", named=parts, clef_named=verdict.right_clef or None)
-
-            async def offer_check() -> AsyncIterator[str]:
-                yield _sse({"type": "text", "text": recheck.OFFER})
-                yield _sse({"type": "recheck", "options": [{"id": k, "label": v} for k, v in recheck.CATEGORIES.items()], "ticked": parts, "clef": verdict.right_clef})
-                yield _sse({"type": "done"})
-
-            return StreamingResponse(offer_check(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+        # Only what they ask for themselves. None of it is ever offered.
+        if verdict.edit_request:
+            log_event("edit_asked", can=req.can_edit, turned_down=bool(turned_down))
+            return _sse_reply(_one_event({"type": "edit"}) if req.can_edit else _one_event({"type": "text", "text": OLD_SONG}))
+        if turned_down and verdict.open_anyway:
+            return _sse_reply(_open_anyway(turned_down))
+        if verdict.check_again and req.can_recheck and not turned_down:
+            parts = [c for c in recheck.CATEGORIES if c in verdict.wrong_parts] or list(recheck.CATEGORIES)
+            log_event("double_check_asked", named=verdict.wrong_parts[:12], clef_named=verdict.right_clef or None)
+            return _sse_reply(_one_event({"type": "recheck", "checks": parts, "clef": verdict.right_clef}))
         if not verdict.on_topic:
             log_event("model_output", call="off_topic_reply", text=OFF_TOPIC_REPLY)
             async def redirect() -> AsyncIterator[str]:
@@ -1041,6 +1199,9 @@ async def chat(req: ChatRequest):
                 yield _sse({"type": "done", "guarded": True})
 
             return StreamingResponse(redirect(), media_type="text/event-stream")
+
+    if turned_down:
+        return _sse_reply(_talk_about_it(llm, req, turned_down, history))
 
     request_id = request_id_var.get()
 
@@ -1274,6 +1435,65 @@ async def chat(req: ChatRequest):
     return StreamingResponse(events(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
 
 
+# --- A photo that was turned down -----------------------------------------------------------
+
+
+OLD_SONG = "This song was saved by an earlier version of the app, so I can't change it. Add the photo again and I can."
+
+
+async def _one_event(event: dict[str, Any]) -> AsyncIterator[str]:
+    yield _sse(event)
+    yield _sse({"type": "done"})
+
+
+def _sse_reply(events: AsyncIterator[str]) -> StreamingResponse:
+    return StreamingResponse(events, media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+
+async def _open_anyway(weak: list[Weak]) -> AsyncIterator[str]:
+    """They asked for it all the same: it opens, with what will be wrong."""
+    log_event("open_anyway", weak={w.category: w.score for w in weak})
+    yield _sse({"type": "text", "text": f"Opening it. Expect mistakes in: {confidence.named(weak)}."})
+    yield _sse({"type": "open_anyway"})
+    yield _sse({"type": "done"})
+
+
+async def _talk_about_it(llm, req: ChatRequest, weak: list[Weak], history: list[ChatTurn]) -> AsyncIterator[str]:
+    """Why the photo was turned down, in the model's words from the app's facts. It isn't said that the page can be opened or changed unless they ask."""
+    request_id, visitor = request_id_var.get(), visitor_var.get()
+    note = TURNED_DOWN_NOTE.format(least=round(settings.min_score), weak="\n".join(f"- {w.label}: about {w.score:.0f}% sure; {w.why}" for w in weak))
+
+    async def events() -> AsyncIterator[str]:
+        tokens = request_id_var.set(request_id), visitor_var.set(visitor)  # streaming runs after the middleware returns
+        limit, said = ReplyLimiter(settings.max_reply_tokens, settings.max_sentence_tokens), []
+        try:
+            cut_off = False
+            # Only the reasons go to the model: what was read of the music is what couldn't be trusted.
+            async for event in llm.chat(Analysis(turned_down=weak), history, req.message, note, ()):
+                if event[0] == "cut_off":
+                    cut_off = True
+                elif event[0] == "text" and (text := limit.feed(event[1])):
+                    said.append(text)
+                    yield _sse({"type": "text", "text": text})
+            said.append(limit.finish(cut_off))
+            yield _sse({"type": "text", "text": said[-1]})
+            yield _sse({"type": "done"})
+            log_event("chat_complete", reply_chars=len("".join(said)), turned_down=[w.category for w in weak])
+        except AppError as err:
+            log_event("chat_error", logging.WARNING, code=err.code.value, **why(err))
+            yield _sse({"type": "error", **err.to_dict(request_id, PRODUCTION)["error"]})
+        except Exception:  # noqa: BLE001
+            logging.getLogger("meetthemusic").exception("chat_stream_failed", extra={"event": "chat_stream_failed"})
+            yield _sse({"type": "error", "code": "INTERNAL", "message": "The reply stopped unexpectedly.", "request_id": request_id})
+        finally:
+            log_event("model_output", call="chat", text=_clip("".join(said)), turned_down=True)
+            visitor_var.reset(tokens[1])
+            request_id_var.reset(tokens[0])
+
+    async for line in events():
+        yield line
+
+
 class BodyLimit:
     """Refuses a request that is bigger than it should be before any of it is read into memory: the upload cap for
     photos, `max_request_kb` for everything else under /api. Checks the declared size first and counts as it reads for
@@ -1287,7 +1507,7 @@ class BodyLimit:
         path = scope.get("path", "")
         if scope["method"] not in ("POST", "PUT", "PATCH") or not path.startswith("/api/"):
             return None
-        if path in PHOTO_PATHS:
+        if path in PHOTO_PATHS + MUSIC_PATHS:
             return int(settings.max_upload_mb * 1024 * 1024) + MULTIPART_OVERHEAD
         return settings.max_request_kb * 1024
 
@@ -1316,7 +1536,7 @@ class BodyLimit:
             if scope["path"] in PHOTO_PATHS:
                 err = AppError(ErrorCode.IMAGE_TOO_LARGE, f"The image is larger than {settings.max_upload_mb:g} MB.")
             else:
-                err = AppError(ErrorCode.REQUEST_TOO_LARGE, f"That request is larger than {settings.max_request_kb} KB.")
+                err = AppError(ErrorCode.REQUEST_TOO_LARGE, f"That request is larger than {limit // 1024} KB.")
             log_event("request_too_large", logging.WARNING, path=scope["path"], declared=declared or None)
             await JSONResponse(err.to_dict(uuid.uuid4().hex, PRODUCTION), status_code=err.status)(scope, receive, send)
 

@@ -100,7 +100,8 @@ class Settings(BaseSettings):
     # The first readings of every line are never limited, only the re-reads. Once used up, the reading keeps what it has.
     max_retries: int = 10
     max_retries_total: int = 30  # and for all parts of a photo together
-    # The least a reading must score, 0 to 100, or the picture is turned down. The app can't grade a new photo, so this is its own estimate (best.score).
+    # The least every category of a reading must score, 0 to 100, or the picture is turned down. The app can't grade a new photo, so these are its own
+    # estimates (confidence.py). Chords and notes on the right staff never turn a picture down. 0 turns nothing down.
     min_score: float = 90.0
     # Look at the photo before the full reading: if it holds more than one song, read only the first (meetthemusic/songs.py).
     # Claude answers where the second song starts, and the photo is cut there. Off reads the whole page, as before.
@@ -116,13 +117,10 @@ class Settings(BaseSettings):
     # Random per process by default: set it in .env to keep sessions valid across restarts.
     signing_secret: str = Field(default_factory=lambda: secrets.token_hex(32))
     rate_limit_per_minute: int = 30
-    # Behind CloudFront the caller's address is in a header CloudFront sets ("cloudfront-viewer-address"). Name it here to
-    # use it for rate limiting (production does). Only trusted together with origin_secret, which proves the request came
-    # through CloudFront.
+    # Behind CloudFront the caller's address is in a header our own CloudFront function sets (deploy/template.yaml), over anything the visitor
+    # sent under that name. Name it here to use it for the limits (production does). It can be trusted because nobody but CloudFront can reach
+    # the app: Lambda refuses every request that CloudFront didn't sign.
     client_ip_header: str = ""
-    # Production: CloudFront adds this value in the "x-origin-secret" header, and the app refuses everything without it,
-    # so the Lambda address can't be used directly to skip CloudFront.
-    origin_secret: str = ""
 
     # --- Soggy Notes ------------------------------------------
     # The tutor can open this page in a pop-up to play an interval or a mode. It must list this site's address
@@ -144,7 +142,7 @@ class Settings(BaseSettings):
         if "embeddings" not in given:
             self.embeddings = "bedrock"
         if "client_ip_header" not in given:
-            self.client_ip_header = "cloudfront-viewer-address"
+            self.client_ip_header = "x-viewer-ip"
         if "log_dir" not in given:
             self.log_dir = ""
         problems = []
@@ -160,8 +158,6 @@ class Settings(BaseSettings):
             problems.append("MT_BUDGET_TABLE must name a DynamoDB table in production, so every Lambda copy shares one set of visitor counts")
         if self.monthly_budget_usd > 0 and not self.budget_table:
             problems.append("MT_BUDGET_TABLE must name a DynamoDB table in production, so every Lambda copy shares one spend total")
-        if len(self.origin_secret) < 24:
-            problems.append("MT_ORIGIN_SECRET must be set to at least 24 random characters in production (CloudFront sends it)")
         if not self.guard_enabled:
             problems.append("MT_GUARD_ENABLED must stay on in production")
         if "signing_secret" not in given or len(self.signing_secret) < 32:
@@ -174,7 +170,7 @@ class Settings(BaseSettings):
 
 
 # Parameter name (under the prefix) -> the environment variable the app reads it from.
-ENCRYPTED_SECRETS = {"anthropic-api-key": "ANTHROPIC_API_KEY", "signing-secret": "MT_SIGNING_SECRET", "origin-secret": "MT_ORIGIN_SECRET"}
+ENCRYPTED_SECRETS = {"anthropic-api-key": "ANTHROPIC_API_KEY", "signing-secret": "MT_SIGNING_SECRET"}
 
 
 def load_encrypted_secrets(prefix: str, client: Any = None, environ: Any = None) -> list[str]:
@@ -201,6 +197,6 @@ def load_encrypted_secrets(prefix: str, client: Any = None, environ: Any = None)
 @lru_cache
 def get_settings() -> Settings:
     prefix = os.environ.get("MT_SECRETS_PREFIX", "")
-    if prefix:  # production: the signing key, origin key and API key come from encrypted storage, not from settings files
+    if prefix:  # production: the signing key and API key come from encrypted storage, not from settings files
         load_encrypted_secrets(prefix)
     return Settings()

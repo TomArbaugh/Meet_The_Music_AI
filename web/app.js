@@ -102,16 +102,8 @@ function setError(err) {
   if (!err) { show("error", false); return; }
   logAction("error_shown", { code: err.code || null, request_id: err.request_id || null });
   const id = err.request_id ? ` (reference: ${err.request_id})` : "";
-  if (err.code === "CANNOT_READ") $("error").textContent = err.message; // the whole message, and nothing else
+  if (err.code === "CANNOT_READ") $("error").textContent = err.message; // the whole message
   else $("error").textContent = ["RETAKE_PHOTO", "OMR_TIMEOUT"].includes(err.code) ? `${errorType(err)}. ${err.message}` : `${errorType(err)}${id}`;
-  if (err.retry) { // the photo check can be wrong, so it never has the last word
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "ghost";
-    button.textContent = "Read it anyway";
-    button.addEventListener("click", err.retry);
-    $("error").append(" ", button);
-  }
   show("error", true);
 }
 
@@ -130,7 +122,7 @@ async function refreshSessionMenu() {
   $("delete-session").disabled = !current;
   for (const s of sessions) {
     const when = new Date(s.created).toLocaleDateString();
-    menu.append(new Option(`${s.title} · ${when}`, s.id, false, current && s.id === current.id));
+    menu.append(new Option(`${s.title} · ${when}${s.not_opened ? " · turned down" : ""}`, s.id, false, current && s.id === current.id));
   }
 }
 
@@ -141,8 +133,8 @@ $("sessions").addEventListener("change", async (e) => {
 });
 
 $("delete-session").addEventListener("click", async () => {
-  recheckAbort?.abort();
   if (!current || !confirm(`Delete "${current.title}" from this browser?`)) return;
+  chatAbort?.abort();
   await deleteSession(current.id);
   logAction("song_deleted", { title: current.title });
   current = null;
@@ -433,8 +425,7 @@ async function pasteFromClipboard() {
 // A fingerprint of the file's bytes: the same page photographed once and uploaded twice is the same song.
 async function fileHash(file) {
   try {
-    const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-    return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return await sha256(await file.arrayBuffer());
   } catch { return null; }
 }
 
@@ -455,7 +446,19 @@ async function shrink(file) {
   } catch { return file; }
 }
 
-async function analyzeFile(file, keepNotice = false, anyway = false) {
+// Every message to the server goes out with the SHA-256 of its body: CloudFront signs requests to the function with it, and Lambda refuses one without.
+async function post(url, body, signal) {
+  const packed = new Response(body); // a form becomes the bytes that are sent, with the boundary in its type
+  const bytes = await packed.arrayBuffer();
+  const type = body instanceof FormData ? packed.headers.get("Content-Type") : "application/json";
+  return fetch(url, { method: "POST", signal, body: bytes, headers: { "Content-Type": type, "x-amz-content-sha256": await sha256(bytes) } });
+}
+
+async function sha256(bytes) {
+  return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function analyzeFile(file, keepNotice = false) {
   if (analyzing) return;
   if (!keepNotice) setError(null);
   const problem = validateFile(file);
@@ -476,7 +479,7 @@ async function analyzeFile(file, keepNotice = false, anyway = false) {
       analyzing = false;
       return;
     }
-    await readNewSong(file, hash, anyway);
+    await readNewSong(file, hash);
   } finally {
     analyzing = false;
     setBusy(null);
@@ -526,14 +529,13 @@ $("retake").addEventListener("click", () => {
   if (phone.matches) $("camera").click(); // on a phone the camera opens at once
 });
 
-async function readNewSong(file, hash, anyway = false) {
+async function readNewSong(file, hash) {
   show("empty", false);
   setStatus("Reading the music. This takes 10–60 seconds…");
   setBusy("Reading the music. This takes 10–60 seconds…");
   const form = new FormData();
   form.append("image", await shrink(file));
   form.append("stream", "true");
-  if (anyway) form.append("anyway", "true");
   const abort = new AbortController();
   readingAbort = abort;
   const started = performance.now();
@@ -549,13 +551,13 @@ async function readNewSong(file, hash, anyway = false) {
     show("retake", notice === "reread");
   }, 250);
   try {
-    const res = await fetch("/api/analyze", { method: "POST", body: form, signal: abort.signal });
+    const res = await post("/api/analyze", form, abort.signal);
     if (!res.ok) throw (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
     const answer = await readLines(res, (progress) => { state = progress; });
     logAction("photo_read", { status: res.status, request_id: res.headers.get("x-request-id"), failed: answer?.error?.code || null });
     if (!answer) throw new Error("The connection closed before the reading was done.");
-    if (answer.error) throw answer.error;
-    const body = answer.result;
+    if (answer.error && !answer.reading) throw answer.error;
+    const body = answer.result || answer.reading; // a picture that is turned down comes with its reading, which stays closed until they ask for it anyway
     clearInterval(timer);
     readingAbort = null; // it is read: too late to stop
     show("retake", false);
@@ -572,13 +574,13 @@ async function readNewSong(file, hash, anyway = false) {
       music_signature: body.music_signature,
       playback: body.playback,
       history: [],
+      ...(answer.reading ? { not_opened: true } : {}),
     };
     await saveSession(session);
     await openSession(session);
   } catch (err) {
     stopped = abort.signal.aborted;
     if (stopped) { logAction("reading_stopped", { seconds: Math.round((performance.now() - started) / 1000) }); if (!current) show("empty", true); return; }
-    if (err?.code === "RETAKE_PHOTO") err.retry = () => { logAction("read_anyway"); analyzeFile(file, false, true); };
     setError(err instanceof Error ? { code: "UNREACHABLE" } : err);
     if (!current) show("empty", true);
   } finally {
@@ -657,15 +659,26 @@ $("stock-close").addEventListener("click", closeStock);
 $("stock-modal").addEventListener("pointerdown", (e) => { if (e.target === $("stock-modal")) closeStock(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("stock-modal").classList.contains("hidden")) closeStock(); });
 
+// ---------- A picture that was turned down ------------------------------------------------
+const CANNOT_READ = "I'm sorry, this picture cannot be read";
+
+// They know it will be wrong, and want it all the same. The reading is already here, so nothing is sent or read again.
+async function openAnyway(session) {
+  if (!session.not_opened) return;
+  logAction("opened_anyway", { title: session.title, weak: session.analysis.turned_down.map((w) => w.category).join(",") });
+  delete session.not_opened;
+  await saveSession(session);
+  if (current?.id === session.id) await openSession(session);
+}
+
 // ---------- Rendering --------------------------------------------------------------------
 async function openSession(session) {
-  recheckAbort?.abort(); // a double check belongs to the song on screen
   current = session;
   logAction("song_opened", { title: session.title, measures: session.analysis.measures, chords: session.analysis.chords.length, has_playback: !!session.playback,
     chord_events: (session.playback?.events || []).filter((e) => e[3] === 1).length, turns: session.history.length });
   setError(null);
   show("empty", false);
-  show("result", true);
+  show("result", !session.not_opened);
 
   if (photoUrl) URL.revokeObjectURL(photoUrl);
   photoUrl = URL.createObjectURL(session.image);
@@ -675,6 +688,16 @@ async function openSession(session) {
   show("view-switch", true);
   setView("music");
 
+  if (session.not_opened) { // turned down: only the apology and the chat
+    player.stop();
+    show("now-playing", false);
+    setError({ code: "CANNOT_READ", message: CANNOT_READ });
+    renderMessages();
+    updateSwitch();
+    enableChat(true);
+    await refreshSessionMenu();
+    return;
+  }
   renderFacts(session.analysis);
   renderMessages();
   updateSwitch();
@@ -712,6 +735,8 @@ function renderFacts(a) {
   dl.append(dt, dd);
 
   const ul = $("warnings");
+  const doubts = (a.turned_down || []).map((w) => w.label.toLowerCase());
+  if (doubts.length) a.warnings = [`Opened anyway: expect mistakes in ${doubts.join(", ")}`, ...a.warnings];
   ul.replaceChildren(...a.warnings.map((w) => { const li = document.createElement("li"); li.textContent = w; return li; }));
   // Two or more warnings take one line, with a Details / Hide switch for the list; a single warning shows as it is.
   const many = a.warnings.length > 1;
@@ -961,7 +986,7 @@ function addSources(bubble, sources) {
 function renderMessages() {
   $("messages").replaceChildren();
   if (!current.history.length) {
-    addMessage("assistant", "I've read your page. Ask me anything about it: the key, the chord progression, a tricky passage, or how to practice it.");
+    addMessage("assistant", current.not_opened ? `${CANNOT_READ}.` : "I've read your page. Ask me anything about it: the key, the chord progression, a tricky passage, or how to practice it.");
   }
   for (const t of current.history) {
     const div = addMessage(t.role, t.content);
@@ -970,118 +995,42 @@ function renderMessages() {
   }
   const offered = current.history.at(-1)?.soggy;
   if (offered) loadSoggy(offered);
-  const last = current.history.at(-1);
-  if (last?.recheck) addRecheckBox($("messages").lastElementChild, last.recheck); // still unanswered
 }
 
-// ---------- Double check -----------------------------------------------------------------
-// The person says the reading is wrong; the server's reply asks whether to check the page again and sends the boxes to tick.
+// ---------- Changes the person asks for in the chat ------------------------------------------
+// Both start only from what they write: the server's reply says that a message is such a request.
 const canRecheck = (session) => !!session?.image && !session.hash?.startsWith("stock:"); // stock songs have no photo that was read
-let recheckAbort = null;
+const canEdit = (session) => !!session?.music_signature; // songs saved by the first versions have none
 
-function addRecheckBox(bubble, offer) {
-  const session = current;
-  const box = document.createElement("form");
-  box.className = "recheck";
-  const set = document.createElement("fieldset");
-  const legend = document.createElement("legend");
-  legend.textContent = "What should I double check?";
-  const list = document.createElement("div");
-  list.className = "recheck-options";
-  for (const { id, label } of offer.options) {
-    const row = document.createElement("label");
-    const tick = Object.assign(document.createElement("input"), { type: "checkbox", name: "check", value: id, checked: offer.ticked.includes(id) });
-    row.append(tick, ` ${label}`);
-    list.append(row);
+// The reading goes to the server and comes back changed. Resolves to what to say about it, and whether the song on screen is another one now.
+async function changeSong(session, url, body, signal, lines) {
+  const res = await post(url, body, signal);
+  if (!res.ok) throw (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
+  const answer = lines ? await readLines(res, () => {}) : { result: await res.json() };
+  if (!answer) throw new Error("The connection closed before the change was done.");
+  if (answer.error) throw answer.error;
+  const { analysis, signature, musicxml, music_signature, playback, text, changed = true } = answer.result;
+  if (changed) {
+    Object.assign(session, { analysis, signature, musicxml, music_signature, playback });
+    delete session.not_opened; // a picture that was turned down opens with the change they asked for
   }
-  set.append(legend, list);
-  const foot = document.createElement("div");
-  foot.className = "recheck-foot";
-  const start = Object.assign(document.createElement("button"), { type: "submit", textContent: "Double check" });
-  const no = Object.assign(document.createElement("button"), { type: "button", className: "ghost", textContent: "No thanks" });
-  const note = document.createElement("span");
-  note.setAttribute("role", "status");
-  foot.append(start, no, note);
-  box.append(set, foot);
-  const ticked = () => [...box.querySelectorAll("input:checked")].map((i) => i.value);
-  const update = () => { start.disabled = !ticked().length; };
-  box.addEventListener("change", update);
-  update();
-  no.addEventListener("click", async () => {
-    if (recheckAbort) { recheckAbort.abort(); return; } // the button says Stop while a check runs
-    logAction("double_check_declined");
-    box.remove();
-    delete session.history.at(-1).recheck;
-    await saveSession(session);
-    $("chat-input").focus();
-  });
-  box.addEventListener("submit", (e) => {
-    e.preventDefault();
-    if (!recheckAbort && ticked().length) runRecheck(session, box, ticked(), offer);
-  });
-  bubble.append(box);
-  bubble.scrollIntoView({ block: "end" });
+  return { text, changed };
 }
 
-async function runRecheck(session, box, checks, offer) {
-  const [start, no] = box.querySelectorAll("button");
-  const note = box.querySelector("[role=status]");
-  const abort = new AbortController();
-  recheckAbort = abort;
-  logAction("double_check_started", { checks: checks.join(",") });
-  box.querySelector("fieldset").disabled = true;
-  start.disabled = true;
-  no.textContent = "Stop";
-  enableChat(false);
-  const started = performance.now();
-  const tell = () => { note.textContent = `Checking the page… ${Math.round((performance.now() - started) / 1000)} s`; };
-  tell();
-  const timer = setInterval(tell, 1000);
-  let failed = null;
-  try {
-    const { analysis, signature, musicxml, music_signature = "" } = session;
-    const form = new FormData();
-    form.append("image", session.image, "page.jpg");
-    form.append("song", new Blob([JSON.stringify({ analysis, signature, musicxml, music_signature })], { type: "application/json" }), "song.json");
-    form.append("checks", checks.join(","));
-    if (offer.clef) form.append("clef", offer.clef);
-    const res = await fetch("/api/recheck", { method: "POST", body: form, signal: abort.signal });
-    if (!res.ok) throw (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
-    const answer = await readLines(res, () => {});
-    if (!answer) throw new Error("The connection closed before the check was done.");
-    if (answer.error) throw answer.error;
-    const body = answer.result;
-    delete session.history.at(-1).recheck;
-    // The reading before the check stays in the conversation, so the tutor knows that what it said earlier may no longer hold.
-    const labels = offer.options.filter((o) => checks.includes(o.id)).map((o) => o.label.toLowerCase());
-    session.history.push({ role: "user", content: `Double check: ${labels.join(", ")}` }, { role: "assistant", content: body.text });
-    Object.assign(session, { analysis: body.analysis, signature: body.signature, musicxml: body.musicxml, music_signature: body.music_signature, playback: body.playback });
-    logAction("double_check_done", { seconds: Math.round((performance.now() - started) / 1000), changed: body.changes.filter((c) => c.changed).length });
-    await saveSession(session);
-    if (current?.id === session.id) { // the person may have opened another song meanwhile
-      current = session;
-      player.stop();
-      renderFacts(session.analysis);
-      renderMessages();
-      setupNowPlaying(session);
-      await renderScore(session.musicxml);
-      if (document.body.dataset.view === "music" && phone.matches) $("view-switch").classList.add("unread");
-      updateSwitch();
-    }
-  } catch (err) {
-    failed = err?.name === "AbortError" ? "Stopped. Nothing was changed." : `${errorType(err instanceof Error ? { code: "UNREACHABLE" } : err)}. Nothing was changed.`;
-    logAction("double_check_failed", { code: err?.code || err?.name || null });
-  } finally {
-    clearInterval(timer);
-    recheckAbort = null;
-    if (failed) {
-      note.textContent = failed;
-      box.querySelector("fieldset").disabled = false;
-      start.disabled = false;
-      no.textContent = "No thanks";
-    }
-    if (current?.id === session.id) enableChat(true);
-  }
+const songOf = ({ analysis, signature, musicxml, music_signature = "" }) => ({ analysis, signature, musicxml, music_signature });
+
+function runEdit(session, message, signal) {
+  const history = session.history.slice(-6).map(({ role, content }) => ({ role, content }));
+  return changeSong(session, "/api/edit", JSON.stringify({ ...songOf(session), message, history }), signal, false);
+}
+
+function runRecheck(session, { checks, clef }, signal) {
+  const form = new FormData();
+  form.append("image", session.image, "page.jpg");
+  form.append("song", new Blob([JSON.stringify(songOf(session))], { type: "application/json" }), "song.json");
+  form.append("checks", checks.join(","));
+  if (clef) form.append("clef", clef);
+  return changeSong(session, "/api/recheck", form, signal, true);
 }
 
 $("chat-input").addEventListener("keydown", (e) => {
@@ -1105,14 +1054,7 @@ $("chat-form").addEventListener("submit", async (e) => {
     await saveSession(current);
     return;
   }
-  const box = $("messages").querySelector(".recheck");
-  if (box && YES.test(message)) { // yes to the double check: the boxes already say what
-    $("chat-input").value = "";
-    if (box.querySelector("input:checked")) box.requestSubmit();
-    else box.querySelector("input").focus();
-    return;
-  }
-  const command = parsePlayCommand(message);
+  const command = current.not_opened ? null : parsePlayCommand(message);
   if (command) {
     logAction("typed_play_command", command === "all" ? { all: true } : command);
     addMessage("user", message);
@@ -1123,7 +1065,6 @@ $("chat-form").addEventListener("submit", async (e) => {
     return;
   }
   enableChat(false);
-  $("messages").querySelector(".recheck")?.remove(); // they went on instead of answering the offer of a double check
   addMessage("user", message);
   const bubble = addMessage("assistant", "…");
   const abort = new AbortController();
@@ -1136,21 +1077,21 @@ $("chat-form").addEventListener("submit", async (e) => {
   let guarded = false;
   let sources = [];
   let offer = null; // Soggy Notes, if the reply ends by asking to open it
-  let recheck = null; // the boxes of a double check, if the reply asks for one
+  let openNow = false; // a picture that was turned down: they asked for it all the same, and know what will be wrong
+  let change = null; // they asked for a change, or to have the page checked again
+  let changed = false;
+  const session = current;
 
   try {
-    const res = await fetch("/api/chat", {
-      method: "POST",
-      signal: abort.signal,
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
+    const res = await post("/api/chat", JSON.stringify({
         analysis: current.analysis,
         signature: current.signature,
         history: current.history.slice(-40).map(({ role, content }) => ({ role, content })), // last 20 exchanges
         message,
+        not_opened: !!current.not_opened,
         can_recheck: canRecheck(current),
-      }),
-    });
+        can_edit: canEdit(current),
+      }), abort.signal);
     if (!res.ok) {
       const body = await res.json().catch(() => null);
       throw body?.error || { message: `Server error (${res.status}).` };
@@ -1171,7 +1112,8 @@ $("chat-form").addEventListener("submit", async (e) => {
         if (event.type === "text") { reply += event.text; bubble.innerHTML = renderMarkdown(dropOctaves(reply)); }
         else if (event.type === "sources") sources = event.sources || [];
         else if (event.type === "soggy") { offer = { url: event.url, origin: event.origin, config: event.config, label: event.label }; loadSoggy(offer); }
-        else if (event.type === "recheck") recheck = { options: event.options, ticked: event.ticked, clef: event.clef };
+        else if (event.type === "edit" || event.type === "recheck") change = event;
+        else if (event.type === "open_anyway") openNow = true;
         else if (event.type === "error") failed = event;
         else if (event.type === "play") {
           const problem = playRange(event.first, event.last);
@@ -1182,22 +1124,37 @@ $("chat-form").addEventListener("submit", async (e) => {
         else if (event.type === "done") guarded = !!event.guarded;
       }
     }
+    if (change) {
+      const started = performance.now(), doing = change.type === "edit" ? "Changing the reading…" : "Checking the page…";
+      const tell = () => { bubble.textContent = `${doing} ${Math.round((performance.now() - started) / 1000)} s`; };
+      tell();
+      const timer = setInterval(tell, 1000);
+      try {
+        const done = change.type === "edit" ? await runEdit(session, message, abort.signal) : await runRecheck(session, change, abort.signal);
+        reply = done.text;
+        changed = done.changed;
+        bubble.innerHTML = renderMarkdown(reply);
+      } finally { clearInterval(timer); }
+      logAction(change.type === "edit" ? "edit_done" : "double_check_done", { seconds: Math.round((performance.now() - started) / 1000), changed });
+    }
   } catch (err) {
     if (err?.name === "AbortError") stopped = true; // the person pressed Stop
     else failed = err instanceof Error ? { code: "UNREACHABLE" } : err;
   }
   chatAbort = null;
   logAction("chat_done", { chars: reply.length, stopped, failed: failed?.code || null, guarded, sources: sources.length, offer: offer?.label || null });
+  const deleted = !current;
   show("stop-chat", false);
   show("send", true);
 
+  if (deleted) return; // the song was deleted while the reply came in
   if (stopped) {
     if (!reply) { bubble.remove(); }
     else {
       bubble.classList.add("stopped");
       bubble.append(Object.assign(document.createElement("div"), { className: "stopped-note", textContent: "Stopped." }));
-      current.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply) });
-      await saveSession(current);
+      session.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply) });
+      await saveSession(session);
     }
   } else if (failed) {
     if (!reply) bubble.remove();
@@ -1208,10 +1165,14 @@ $("chat-form").addEventListener("submit", async (e) => {
   } else {
     addSources(bubble, sources);
     addSoggyOffer(bubble, offer);
-    if (current.history.at(-1)?.recheck) delete current.history.at(-1).recheck;
-    current.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply), ...(sources.length ? { sources } : {}), ...(offer ? { soggy: offer } : {}), ...(recheck ? { recheck } : {}) });
-    if (recheck) addRecheckBox(bubble, recheck);
-    await saveSession(current);
+    session.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply), ...(sources.length ? { sources } : {}), ...(offer ? { soggy: offer } : {}) });
+    await saveSession(session);
+    if (openNow) await openAnyway(session);
+    if (changed && current?.id === session.id) { // they may have opened another song meanwhile
+      const view = document.body.dataset.view;
+      await openSession(session); // draws the new notes, facts and playback
+      if (phone.matches && view) setView(view);
+    }
   }
   enableChat(true);
   if (document.body.dataset.view === "music" && phone.matches) $("view-switch").classList.add("unread"); // answered while you were looking at the music
