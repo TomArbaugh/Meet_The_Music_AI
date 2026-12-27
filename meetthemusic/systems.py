@@ -28,11 +28,12 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import numpy as np
 from music21 import converter, layout, stream
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 from PIL import Image, ImageOps
 
-from . import omr, progress, trace
+from . import cuts, omr, pagecheck, progress, retries, trace
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .layout import Layout, apply_layout, closing_clef
@@ -50,6 +51,8 @@ class Crop:
     inside: tuple[float, float] | None = None  # the rows of `image` that belong to this band; a staff centred outside them is a neighbour's
     edges: tuple[float, float, float, float] | None = None  # the band's upper edge and lower edge, each as its y at the page's left and right sides
     layout: dict | None = None  # for a line of a single-line page: the clef and key it opens with, unless it prints its own
+    path: tuple[np.ndarray, np.ndarray, tuple[float, float]] | None = None  # cut along paths that go round the notes (cuts.py): over it, under it, and its slant
+    kind: str = "line"  # what the band holds, for the log: "line", "solo" or "piano"
 
 
 @dataclass
@@ -151,7 +154,8 @@ def cut_band(page: Image.Image, edges: tuple[float, float, float, float]) -> Ima
     return ImageOps.expand(strip, border=(0, PAD_PX, 0, PAD_PX), fill=(255, 255, 255))
 
 
-def make_band_crop(page: Image.Image, tag: int, edges: tuple[float, float, float, float], d_top: float = 0, d_bottom: float = 0) -> Crop | None:
+def make_band_crop(page: Image.Image, tag: int, edges: tuple[float, float, float, float], d_top: float = 0, d_bottom: float = 0,
+                   kind: str = "line") -> Crop | None:
     """The band between `edges`, cut with its upper and lower edge moved by `d_top` and `d_bottom`."""
     up0, upw, lo0, low = edges
     image = cut_band(page, (up0 + d_top, upw + d_top, lo0 + d_bottom, low + d_bottom))
@@ -159,7 +163,88 @@ def make_band_crop(page: Image.Image, tag: int, edges: tuple[float, float, float
         return None
     top, bottom = (up0 + upw) / 2, (lo0 + low) / 2
     cut_top = max(top + d_top, 0)
-    return Crop(tag=tag, top=int(cut_top), bottom=int(bottom + d_bottom), image=image, edges=edges, inside=(PAD_PX + top - cut_top, PAD_PX + bottom - cut_top))
+    return Crop(tag=tag, top=int(cut_top), bottom=int(bottom + d_bottom), image=image, edges=edges, inside=(PAD_PX + top - cut_top, PAD_PX + bottom - cut_top), kind=kind)
+
+
+# How a band cut along a path is shown again. Moving the cut would slice notes, so the picture stays whole: more paper is put above or below
+# it, or it is made a little larger or smaller, which is enough to make the note reader look afresh. (above, below, size)
+SHOWN_AGAIN = ((60, 0, 1.0), (0, 60, 1.0), (0, 0, 1.15), (0, 0, 0.87), (90, 90, 1.0), (30, 30, 1.3))
+
+
+def make_path_crop(page: Image.Image, tag: int, path: tuple[np.ndarray, np.ndarray, tuple[float, float]], kind: str, above: int = 0, below: int = 0, size: float = 1.0) -> Crop:
+    """A band cut along the paths over and under it, so every note that belongs to it is whole and none of a neighbour's is in it."""
+    image, top = cuts.strip(page, *path)
+    if size != 1.0:
+        image = image.resize((round(image.width * size), round(image.height * size)), Image.Resampling.LANCZOS)
+    image = ImageOps.expand(image, border=(0, PAD_PX + above, 0, PAD_PX + below), fill=(255, 255, 255))
+    return Crop(tag=tag, top=top, bottom=int(path[1].max()), image=image, path=path, kind=kind)
+
+
+def band_paths(page: Image.Image, staves: list[dict], with_solo: bool = True) -> tuple[list, list] | None:
+    """Where the solo and the piano of every system are cut, as paths between the staves: ([solo], [piano]), or None when a system's solo staff
+    can't be seen, and the straight cuts have to do. Without `with_solo` only the piano is cut, unless a staff is seen above every piano: Claude
+    misses a solo line now and then."""
+    groups = [g for g in system_groups(staves) if len(g) >= 2]
+    if not groups:
+        return None
+    width, height = page.size
+    ink = cuts.Ink(page, float(np.median([st["unit"] for st in staves])))
+    room = 12 * ink.unit
+    solos = []
+    for i, g in enumerate(groups):
+        rh = g[-2]
+        lo = _edge(rh, "top", width, -0.6 * rh["unit"])
+        up = _edge(groups[i - 1][-1], "bottom", width, 0.5 * rh["unit"]) if i else (max(0.0, lo[0] - 16 * rh["unit"]), max(0.0, lo[1] - 16 * rh["unit"]))
+        solos.append(cuts.staff_between(ink, up, lo, rh["min_x"], rh["max_x"]))
+    if not with_solo and any(s is None for s in solos):
+        tops, lows = [_edge(g[0], "top", width) for g in groups], [_edge(g[-1], "bottom", width) for g in groups]
+        between = [cuts.path_between(ink, tuple(max(0.0, y - room) for y in tops[0]), tops[0]),
+                   *[cuts.path_between(ink, low, top) for low, top in zip(lows, tops[1:])],
+                   cuts.path_between(ink, lows[-1], tuple(min(height - 1.0, y + room) for y in lows[-1]))]
+        log_event("cut_paths", outcome="ok", ink_crossed=[cuts.crossed(ink, path) for path in between])
+        return [], [(over, under, low) for over, under, low in zip(between, between[1:], lows)]
+    if any(s is None for s in solos):
+        log_event("cut_paths", outcome="no solo staff seen", systems=[i + 1 for i, s in enumerate(solos) if s is None])
+        return None
+    solo, piano, said = [], [], []
+    over = cuts.path_between(ink, tuple(max(0.0, y - room) for y in solos[0][0]), solos[0][0])
+    for i, g in enumerate(groups):
+        between = cuts.path_between(ink, solos[i][1], _edge(g[-2], "top", width))
+        low = _edge(g[-1], "bottom", width)
+        under = cuts.path_between(ink, low, solos[i + 1][0] if i + 1 < len(groups) else tuple(min(height - 1.0, y + room) for y in low))
+        solo.append((over, between, solos[i][1]))
+        piano.append((between, under, low))
+        said.append({"tag": i + 1, "ink_crossed_above": cuts.crossed(ink, over), "ink_crossed_between": cuts.crossed(ink, between), "ink_crossed_below": cuts.crossed(ink, under),
+                     "solo_highest": int(over.min()), "between_highest": int(between.min()), "between_lowest": int(between.max()), "piano_lowest": int(under.max())})
+        over = under
+    log_event("cut_paths", outcome="ok", systems=said)
+    return solo, piano
+
+
+def ink_on_edges(image: Image.Image) -> dict[str, float]:
+    """The share of a band's upper and lower edge that is ink: near 0 when the cut runs through white paper, more when it goes through notes,
+    beams or words."""
+    gray = np.asarray(image.convert("L"))[PAD_PX:-PAD_PX]
+    if gray.shape[0] < 20:
+        return {}
+    ink = pagecheck.ink_of(gray)
+    return {"top": round(float(ink[:4].max(axis=0).mean()), 3), "bottom": round(float(ink[-4:].max(axis=0).mean()), 3)}
+
+
+def _log_band(crop: Crop, piece: Piece, found: list[dict], bar_beats: float | None) -> None:
+    """Everything one reading of one band gave, bar by bar, so two readings of a band, or the bands of two pages, can be compared."""
+    try:
+        staves = trace.outline(piece.musicxml) if piece.musicxml else []
+        log_event(
+            "band_read", kind=crop.kind, tag=crop.tag, top=crop.top, bottom=crop.bottom, height=crop.image.height - 2 * PAD_PX, ink_on_edges=ink_on_edges(crop.image),
+            staves_seen=[{"y": round((b["min_y"] + b["max_y"]) / 2) - PAD_PX, "height": round(b["max_y"] - b["min_y"]), "clef": b.get("clef")} for b in found],
+            strayed=piece.strayed, bars=piece.bars, full_bars=piece.full_bars, judged_by="the page's time signature" if bar_beats else "the note reader's own, band by band",
+            staves=[{"clefs": st["clefs"], "keys": st["keys"], "times": st["times"], "beats": [[b["have"], b["want"]] for b in st["bars"]],
+                     "notes": [sum(len(e["names"]) for v in b["voices"] for e in v if e["names"][0] not in ("r", "x")) for b in st["bars"]],
+                     "wrong_bars": {b["n"]: trace.bar_text(b) for b in st["bars"] if (bar_beats or b["want"]) and abs(b["have"] - (bar_beats or b["want"])) > 0.01}} for st in staves],
+        )
+    except Exception as exc:  # noqa: BLE001 - a log must not stop a reading
+        log_event("trace_failed", step="band-read", error=str(exc)[:200])
 
 
 _PROCESSING = re.compile(r"Processing\s+\S*system-(\d+)\.png")
@@ -176,6 +261,8 @@ def _read_crop(crop: Crop, settings: Settings, bar_beats: float | None = None, s
             started = time.perf_counter()
             proc = progress.run(omr._homr_command(settings, path), timeout=settings.homr_timeout_s, cwd=tmp, env=env)
         except subprocess.TimeoutExpired as exc:
+            if progress.time_left() < 1:  # the photo's time is up, not this row's: the rows read so far still count
+                return piece
             raise AppError(ErrorCode.OMR_TIMEOUT, "Reading the music took too long.") from exc
         omr.log_homr(f"crop-{crop.tag}", proc.stdout + proc.stderr, proc.returncode, duration_ms=round((time.perf_counter() - started) * 1000), tag=crop.tag, top=crop.top, bottom=crop.bottom, picture=trace.save(f"crop-{crop.tag}.jpg", crop.image))
         said = _PROCESSING.findall(proc.stdout + proc.stderr)
@@ -186,6 +273,7 @@ def _read_crop(crop: Crop, settings: Settings, bar_beats: float | None = None, s
             piece.strayed = any(not crop.inside[0] <= (b["min_y"] + b["max_y"]) / 2 <= crop.inside[1] for b in found)
         xml_path = path.with_suffix(".musicxml")
         if proc.returncode != 0 or not xml_path.exists():
+            _log_band(crop, piece, found, bar_beats)
             return piece
         piece.musicxml = xml_path.read_text(encoding="utf-8")
         trace.save(f"crop-{crop.tag}.musicxml", piece.musicxml)
@@ -198,6 +286,7 @@ def _read_crop(crop: Crop, settings: Settings, bar_beats: float | None = None, s
     piece.notes = len(main.recurse().notes)
     # A full bar is one that fills the time signature Claude read from the photo (or, with none, the one homr read for that crop).
     piece.full_bars = sum(1 for m in bars if abs(m.duration.quarterLength - (bar_beats or m.barDuration.quarterLength)) < 1e-6)
+    _log_band(crop, piece, found, bar_beats)
     return piece
 
 
@@ -281,29 +370,40 @@ def reread_bad_bars(pieces: list[Piece], crops: list[Crop], page: Image.Image, s
             return float("inf"), float("inf")
         return abs(p.bars - targets.get(p.tag, p.bars)), p.bars - p.full_bars
 
-    def recut(crop: Crop, d_top: int, d_bottom: int) -> Crop | None:
+    def recut(crop: Crop, d_top: int, d_bottom: int, size: float = 1.0) -> Crop | None:
+        if crop.path is not None:
+            return make_path_crop(page, crop.tag, crop.path, crop.kind, d_top, d_bottom, size)
         if crop.edges is not None:
-            return make_band_crop(page, crop.tag, crop.edges, d_top, d_bottom)
+            return make_band_crop(page, crop.tag, crop.edges, d_top, d_bottom, crop.kind)
         top, bottom = max(0, crop.top + d_top), min(page.size[1], crop.bottom + d_bottom)
         if bottom - top < 40:
             return None
-        return Crop(crop.tag, top, bottom, ImageOps.expand(page.crop((0, top, page.size[0], bottom)), border=(0, PAD_PX, 0, PAD_PX), fill=(255, 255, 255)), layout=crop.layout)
+        return Crop(crop.tag, top, bottom, ImageOps.expand(page.crop((0, top, page.size[0], bottom)), border=(0, PAD_PX, 0, PAD_PX), fill=(255, 255, 255)), layout=crop.layout, kind=crop.kind)
 
     by_tag = {c.tag: c for c in crops}
-    left = {p.tag: list(RECUTS) for p in pieces
+    left = {p.tag: list(SHOWN_AGAIN if by_tag[p.tag].path is not None else RECUTS) for p in pieces
             if p.tag in by_tag and faults(p) != (0, 0) and (retry_unread or faults(p)[0] != float("inf"))}
+    kind = crops[0].kind if crops else "line"  # each kind has retries of its own
+    wanted, tried, fixed = {t: len(cuts) for t, cuts in left.items()}, {t: 0 for t in left}, set()
     if any(left.values()):
-        progress.expect(2 * sum(map(len, left.values())), reread=True)  # about two seconds each, several at a time
-    by_piece, improved = {p.tag: p for p in pieces}, set()
+        # About two seconds each, several at a time. The estimate counts only the re-reads this photo is still allowed.
+        progress.expect(2 * min(sum(map(len, left.values())), retries.left(kind)), reread=True)
+    by_piece, improved, allowed = {p.tag: p for p in pieces}, set(), True
     with ThreadPoolExecutor(max_workers=READS_AT_ONCE) as pool:
-        while any(left.values()):
+        while any(left.values()) and allowed:
             batch: list[tuple[int, tuple[int, int], Crop]] = []
-            while len(batch) < READS_AT_ONCE and any(left.values()):  # one more cut for each band in turn
+            while len(batch) < READS_AT_ONCE and any(left.values()) and allowed:  # one more cut for each band in turn
                 for tag in [t for t, cuts in left.items() if cuts][: READS_AT_ONCE - len(batch)]:
                     move = left[tag].pop(0)
                     cut = recut(by_tag[tag], *move)
-                    if cut is not None:
-                        batch.append((tag, move, cut))
+                    if cut is None:  # nothing to read: not a retry, so the allowance is not used
+                        continue
+                    if retries.take(1, kind) == 0:  # this part's retries are all used up, or the time is: the bands keep their first readings
+                        allowed = False
+                        break
+                    batch.append((tag, move, cut))
+            if not batch:
+                break
             contexts = [contextvars.copy_context() for _ in batch]
             readings = list(pool.map(lambda c, job: c.run(_read_crop, job[2], settings, bar_beats, staves), contexts, batch))
             for (tag, move, _), again in zip(batch, readings):
@@ -311,13 +411,26 @@ def reread_bad_bars(pieces: list[Piece], crops: list[Crop], page: Image.Image, s
                 before, after = faults(p), faults(again)
                 same_bars = tag in targets or before[0] == float("inf") or again.bars == p.bars
                 used = again.from_tag == tag and not again.strayed and same_bars and after < before
-                log_event("reread_band", tag=tag, recut=list(move), bars=again.bars, full_bars=again.full_bars, target=targets.get(tag), strayed=again.strayed, used=used)
+                tried[tag] += 1
+                refused = [] if used else [why for why, so in (
+                    ("nothing could be read", again.musicxml is None or again.bars == 0), ("it took in a neighbouring staff", again.strayed),
+                    (f"{again.bars} bars instead of {targets.get(tag, p.bars)}", not same_bars or after[0] > before[0]),
+                    ("no fewer wrong bars", after >= before)) if so]
+                log_event("reread_band", kind=by_tag[tag].kind, tag=tag, recut=list(move), bars=again.bars, full_bars=again.full_bars, had_bars=p.bars, had_full_bars=p.full_bars,
+                          target=targets.get(tag), strayed=again.strayed, used=used, refused=refused)
                 if used:
                     for f in ("bars", "full_bars", "notes", "parts", "musicxml", "from_tag", "clef_printed"):
                         setattr(p, f, getattr(again, f))
                     improved.add(tag)
                     if after == (0, 0):
+                        fixed.add(tag)
                         left[tag] = []
+    if wanted:
+        allowance = retries.left(kind)
+        log_event("retries_summary", kind=kind, bands=[
+            {"tag": t, "tried": tried[t], "of": wanted[t], "result": "fixed" if t in fixed else "better, still wrong" if t in improved else "never tried: no retries left" if not tried[t]
+             else "no better, and cut short: no retries left" if left[t] else "no better after every cut"} for t in wanted],
+            tried=sum(tried.values()), helped=len(improved), left_for_part=None if allowance == float("inf") else allowance)
     return len(improved)
 
 
@@ -362,6 +475,9 @@ def refill_short_bars(xml: str, img: Image.Image, settings: Settings, bar_beats:
     if not short or len(short) > MAX_LINES_REREAD:
         log_event("short_bars_skipped", reason=f"{len(short)} lines have short bars, more than {MAX_LINES_REREAD}" if short else "no bar is short", short=numbers_short)
         return xml, []
+    if retries.ran_out():
+        log_event("short_bars_skipped", reason="no retries left for this photo", short=numbers_short)
+        return xml, []
     page = prepare(img) if settings.prepare_pages else img
     crops = make_crops(page, find_staves(page, settings))
     if without and len(crops) == len(lines) + len(without):
@@ -369,12 +485,18 @@ def refill_short_bars(xml: str, img: Image.Image, settings: Settings, bar_beats:
     if len(crops) != len(lines):
         log_event("short_bars_skipped", reason=f"the music has {len(lines)} line(s) marked and the page {len(crops)} staves, so they can't be matched", short=numbers_short)
         return xml, []  # the lines can't be matched to the page
+    # Every reading here is a retry, the uncut one included. With fewer retries than cuts, they are shared out in turn: the first cut of
+    # every short line, then the second of each, and so on, so no line gets all of them while another gets none.
+    order = [(i, move) for move in ((0, 0), *RECUTS) for i in short]
+    order = order[:retries.take(len(order))]
+    if not order:
+        log_event("short_bars_skipped", reason="no retries left for this photo", short=numbers_short)
+        return xml, []
     jobs = []
-    for i in short:
-        for d_top, d_bottom in ((0, 0), *RECUTS):
-            top, bottom = max(0, crops[i].top + d_top), min(page.size[1], crops[i].bottom + d_bottom)
-            image = ImageOps.expand(page.crop((0, top, page.size[0], bottom)), border=(0, PAD_PX, 0, PAD_PX), fill=(255, 255, 255))
-            jobs.append((i, Crop(crops[i].tag, top, bottom, image, layout=printed if printed and printed["one_key"] else None)))
+    for i, (d_top, d_bottom) in order:
+        top, bottom = max(0, crops[i].top + d_top), min(page.size[1], crops[i].bottom + d_bottom)
+        image = ImageOps.expand(page.crop((0, top, page.size[0], bottom)), border=(0, PAD_PX, 0, PAD_PX), fill=(255, 255, 255))
+        jobs.append((i, Crop(crops[i].tag, top, bottom, image, layout=printed if printed and printed["one_key"] else None)))
     contexts = [contextvars.copy_context() for _ in jobs]
     with ThreadPoolExecutor(max_workers=READS_AT_ONCE) as pool:
         readings = list(pool.map(lambda c, job: c.run(_read_crop, job[1], settings, bar_beats), contexts, jobs))
@@ -474,123 +596,58 @@ def piano_bands(staves: list[dict], width: float) -> list[tuple[float, float, fl
     return bands
 
 
-def read_solo_line(img: Image.Image, settings: Settings, clef_name: str = "bass", bar_beats: float | None = None) -> tuple[str, int] | None:
-    """The solo line of a solo-and-piano page, read on its own: each system's solo band is cut out, read by homr as a single
-    staff, and the bands are put back in order into one part with the clef Claude read from the page. (musicxml, bars) or None."""
-    page = prepare(img) if settings.prepare_pages else img
-    bands = solo_bands(find_staves(page, settings), page.size[0])
-    return _read_solo_bands(page, bands, settings, clef_name, bar_beats) if bands else None
-
-
-def _read_solo_bands(page: Image.Image, bands: list[tuple[float, float, float, float]], settings: Settings, clef_name: str,
-                     bar_beats: float | None = None, targets: dict[int, int] | None = None) -> tuple[str, int] | None:
-    """`targets` is the number of bars the piano has in each system ({system: bars}). With it, every system of the solo line must come
-    out with as many: the same total is not enough, since one system too long and another too short would pass."""
-    crops = [c for i, e in enumerate(bands) if (c := make_band_crop(page, i + 1, e)) is not None]
-    if not crops:
-        return None
+def _read_bands(crops: list[Crop], page: Image.Image, settings: Settings, bar_beats: float | None, staves: int, targets: dict[int, int] | None = None) -> list[Piece]:
+    """Every band read on its own, then the bad ones again."""
+    kind = crops[0].kind
     contexts = [contextvars.copy_context() for _ in crops]
-    with timed("solo_read") as note, ThreadPoolExecutor(max_workers=min(len(crops), READS_AT_ONCE)) as pool:
-        pieces = list(pool.map(lambda c, crop: c.run(_read_crop, crop, settings, bar_beats), contexts, crops))
+    with timed(f"{kind}_read") as note, ThreadPoolExecutor(max_workers=min(len(crops), READS_AT_ONCE)) as pool:
+        pieces = list(pool.map(lambda c, crop: c.run(_read_crop, crop, settings, bar_beats, staves), contexts, crops))
         note["crops"] = len(pieces)
-    with timed("solo_reread"):
-        reread_bad_bars(pieces, crops, page, settings, bar_beats, targets, retry_unread=True)
-    kept = sorted((p for p in pieces if p.musicxml is not None and p.bars > 0), key=lambda p: p.tag)
+    with timed(f"{kind}_reread"):
+        reread_bad_bars(pieces, crops, page, settings, bar_beats, targets, staves=staves, retry_unread=True)
     for p in pieces:
-        log_event("solo_system", tag=p.tag, top=p.top, bars=p.bars, full_bars=p.full_bars, piano_bars=(targets or {}).get(p.tag), notes=p.notes,
-                  clef_printed=p.clef_printed, from_tag=p.from_tag, kept=p in kept)
-    if not kept or any(p.from_tag != p.tag for p in kept):
-        log_event("solo_failed", reason="no band could be read" if not kept else "a reading could not be tied to its band")
-        return None  # a reading that cannot be tied to its band is not used
-    if targets is not None and {p.tag: p.bars for p in kept} != targets:
-        log_event("solo_failed", reason="a system's solo line and piano have different numbers of bars", solo={p.tag: p.bars for p in kept}, piano=targets)
-        return None
-    continue_clefs(kept, clef_name)
-    return _stitch(kept)
+        p.kept = p.musicxml is not None and p.bars > 0 and p.from_tag == p.tag  # a reading that cannot be tied to its band is not used
+        log_event(f"{kind}_system", tag=p.tag, top=p.top, bars=p.bars, full_bars=p.full_bars, target=(targets or {}).get(p.tag), notes=p.notes, parts=p.parts,
+                  clef_printed=p.clef_printed, from_tag=p.from_tag, kept=p.kept)
+    return pieces
 
 
-def stack_parts(solo_xml: str, piano_xml: str) -> str:
-    """One score: the solo part on top, then the piano's parts."""
-    solo, piano = converter.parse(solo_xml), converter.parse(piano_xml)
-    solo_part = copy.deepcopy(solo.parts[0])
-    solo_part.partName = "Solo"
-    parts = list(piano.parts) if len(piano.parts) else [piano]
-    return GeneralObjectExporter(stream.Score([solo_part, *[copy.deepcopy(p) for p in parts]])).parse().decode("utf-8")
-
-
-def _stitch_parts(pieces: list[Piece]) -> tuple[str, int]:
-    """The piano systems put back in order, part by part (right hand, left hand), bars numbered 1..N. A part with fewer bars than its
-    sister in a system is filled out with empty bars so the systems stay lined up."""
-    from music21 import note
-
-    scores = [converter.parse(p.musicxml) for p in pieces]
-    count = max((len(sc.parts) or 1 for sc in scores), default=0)
-    outs = [stream.Part() for _ in range(count)]
-    number = 0
-    for piece, sc in zip(pieces, scores):
-        parts = list(sc.parts) if len(sc.parts) else [sc]
-        bars = [list(pt.getElementsByClass(stream.Measure)) for pt in parts]
-        width = max(len(b) for b in bars)
-        piece.first_bar = number + 1
-        for k, out in enumerate(outs):
-            mine = bars[k] if k < len(bars) else []
-            for n in range(width):
-                if n < len(mine):
-                    m = copy.deepcopy(mine[n])
-                else:
-                    m = stream.Measure()
-                    m.append(note.Rest(quarterLength=float(bars[0][min(n, len(bars[0]) - 1)].barDuration.quarterLength)))
-                m.number = number + n + 1
-                out.append(m)
-        number += width
-        piece.last_bar = number
-    return GeneralObjectExporter(stream.Score(outs)).parse().decode("utf-8"), number
-
-
-def read_solo_and_piano(img: Image.Image, settings: Settings, clef_name: str = "bass", bar_beats: float | None = None):
-    """A solo-and-piano page split from the start along clean lines. homr finds the staves and which way each is slanted; every system
-    is cut into the solo band and the piano band along lines parallel to the staff lines, and each band is straightened. The solo
-    bands are read as single staves, the piano bands as grand staves, each is put back in order, and the two are stacked.
-    Returns (musicxml, solo bars, piano bars, piano parts per band), or None if the page can't be split or a system's solo line and
-    piano don't come out with the same number of bars."""
+def read_rows(img: Image.Image, settings: Settings, clef_name: str | None = "bass", bar_beats: float | None = None, with_solo: bool = True) -> dict[str, dict[int, str]] | None:
+    """A page with a piano, and maybe a solo line above it (`with_solo`), cut into its rows. homr finds the staves; every system is cut into the solo and
+    the piano along paths that go round the notes (cuts.py), or, when a solo staff can't be seen, along lines parallel to the staff lines. The solo is
+    read as a single staff, the piano as a grand staff. Returns {"piano": {row: musicxml}, "solo": {row: musicxml}} with the rows that could be read
+    (best.py puts them together with the reading of the whole page), or None if the page can't be cut."""
     page = prepare(img) if settings.prepare_pages else img
     trace.save("page-split.jpg", page)
     staves = find_staves(page, settings)
-    solo, piano = solo_bands(staves, page.size[0]), piano_bands(staves, page.size[0])
+    groups = [g for g in system_groups(staves) if len(g) >= 2]
+    solo, piano = solo_bands(staves, page.size[0]) if with_solo else [], piano_bands(staves, page.size[0])
     log_event("system_groups", staves_per_system=[len(g) for g in system_groups(staves)], solo_bands=len(solo), piano_bands=len(piano))
-    if not solo or len(solo) != len(piano):
-        log_event("split_failed", reason="no solo line was found" if not solo else f"{len(solo)} solo bands and {len(piano)} piano bands")
+    if with_solo and len(solo) == len(piano):  # where each system was cut, and whether the note reader saw its solo staff at all (it finds most by the gap above the piano)
+        log_event("bands_cut", systems=[{"tag": i + 1, "solo_staff_seen": len(g) >= 3, "staff_space": round(g[-1]["unit"], 1), "solo_height": round(((a[2] - a[0]) + (a[3] - a[1])) / 2),
+                                         "piano_height": round(((b[2] - b[0]) + (b[3] - b[1])) / 2)} for i, (g, a, b) in enumerate(zip(groups, solo, piano))])
+    if not piano or (with_solo and len(solo) != len(piano)):
+        log_event("split_failed", reason="no piano was found" if not piano else f"{len(solo)} solo bands and {len(piano)} piano bands")
         return None
-    crops = [c for i, e in enumerate(piano) if (c := make_band_crop(page, i + 1, e)) is not None]
-    contexts = [contextvars.copy_context() for _ in crops]
-    with timed("piano_read") as note, ThreadPoolExecutor(max_workers=min(len(crops), 4)) as pool:
-        pieces = list(pool.map(lambda c, crop: c.run(_read_crop, crop, settings, bar_beats, 2), contexts, crops))
-        note["crops"] = len(pieces)
-    with timed("piano_reread"):
-        reread_bad_bars(pieces, crops, page, settings, bar_beats, staves=2, retry_unread=True)
-    kept = sorted((p for p in pieces if p.musicxml is not None and p.bars > 0), key=lambda p: p.tag)
-    for p in pieces:
-        log_event("piano_system", tag=p.tag, top=p.top, bars=p.bars, notes=p.notes, parts=p.parts, from_tag=p.from_tag, kept=p in kept)
-    if len(kept) != len(piano) or any(p.from_tag != p.tag for p in kept):
-        log_event("split_failed", reason=f"{len(kept)} of {len(piano)} piano systems could be read")
-        return None
-    trace.fact(bars_per_line=[p.bars for p in kept])
-    piano_xml, piano_bars = _stitch_parts(kept)
-    solo_read = _read_solo_bands(page, solo, settings, clef_name, bar_beats, {p.tag: p.last_bar - p.first_bar + 1 for p in kept})
-    if solo_read is None:
-        return None
-    return stack_parts(solo_read[0], piano_xml), solo_read[1], piano_bars, [p.parts for p in kept]
+    paths = band_paths(page, staves, with_solo)
+    if paths and paths[0] and not with_solo:
+        log_event("solo_line_found", systems=len(paths[0]))
+        with_solo, clef_name = True, None  # the clef Claude named may be the piano's
 
+    def crops_of(kind: str, bands: list, along: list | None) -> list[Crop]:
+        if along:
+            return [make_path_crop(page, i + 1, path, kind) for i, path in enumerate(along)]
+        return [c for i, e in enumerate(bands) if (c := make_band_crop(page, i + 1, e, kind=kind)) is not None]
 
-def replace_solo_part(main_xml: str, solo_xml: str) -> str:
-    """The page's reading with its first part (the solo line homr read badly) swapped for the separately read solo part. If homr
-    found only the piano's two parts, the solo part is added on top."""
-    main, solo = converter.parse(main_xml), converter.parse(solo_xml)
-    parts = list(main.parts) if len(main.parts) else [main]
-    rest = parts[1:] if len(parts) >= 3 else parts
-    solo_part = copy.deepcopy(solo.parts[0])
-    solo_part.partName = "Solo"
-    return GeneralObjectExporter(stream.Score([solo_part, *[copy.deepcopy(p) for p in rest]])).parse().decode("utf-8")
+    read = {"piano": _read_bands(crops_of("piano", piano, paths and paths[1]), page, settings, bar_beats, 2)}
+    if with_solo:
+        targets = {p.tag: p.bars for p in read["piano"] if p.kept}
+        solos = _read_bands(crops_of("solo", solo, paths and paths[0]), page, settings, bar_beats, 1, targets)
+        log_event("solo_and_piano_compared", systems=[{"tag": p.tag, "solo_bars": p.bars, "piano_bars": targets.get(p.tag), "match": p.bars == targets.get(p.tag),
+                                                       "solo_wrong_bars": p.bars - p.full_bars} for p in solos])
+        continue_clefs([p for p in solos if p.kept], clef_name)
+        read["solo"] = solos
+    return {kind: {p.tag: p.musicxml for p in pieces if p.kept} for kind, pieces in read.items()}
 
 
 def _verify(pieces: list[Piece], kept: list[Piece], bars: int) -> tuple[list[str], bool]:

@@ -79,7 +79,7 @@ function setStatus(text) {
 // Errors show only their type, never the detail.
 const ERROR_TYPES = {
   INVALID_REQUEST: "Invalid request", INVALID_IMAGE: "Not a usable image", IMAGE_TOO_LARGE: "Image too large",
-  IMAGE_TOO_SMALL: "Image too small", RETAKE_PHOTO: "Please retake this photo", NOT_SHEET_MUSIC: "Not sheet music", OMR_FAILED: "Couldn't read the music",
+  IMAGE_TOO_SMALL: "Image too small", RETAKE_PHOTO: "Please retake this photo", NOT_SHEET_MUSIC: "Not sheet music", OMR_FAILED: "Couldn't read the music", CANNOT_READ: "This picture cannot be read",
   OMR_TIMEOUT: "Reading took too long", ANALYSIS_FAILED: "Analysis failed", INVALID_SIGNATURE: "Analysis expired",
   OFF_TOPIC: "Off topic", RATE_LIMITED: "Too many requests", FORBIDDEN: "Not allowed", BUDGET_REACHED: "Monthly budget reached",
   VISITOR_LIMIT: "Daily limit reached", REQUEST_TOO_LARGE: "Request too large", LLM_NOT_CONFIGURED: "Model not set up",
@@ -102,7 +102,8 @@ function setError(err) {
   if (!err) { show("error", false); return; }
   logAction("error_shown", { code: err.code || null, request_id: err.request_id || null });
   const id = err.request_id ? ` (reference: ${err.request_id})` : "";
-  $("error").textContent = ["RETAKE_PHOTO", "OMR_TIMEOUT"].includes(err.code) ? `${errorType(err)}. ${err.message}` : `${errorType(err)}${id}`;
+  if (err.code === "CANNOT_READ") $("error").textContent = err.message; // the whole message, and nothing else
+  else $("error").textContent = ["RETAKE_PHOTO", "OMR_TIMEOUT"].includes(err.code) ? `${errorType(err)}. ${err.message}` : `${errorType(err)}${id}`;
   if (err.retry) { // the photo check can be wrong, so it never has the last word
     const button = document.createElement("button");
     button.type = "button";
@@ -140,6 +141,7 @@ $("sessions").addEventListener("change", async (e) => {
 });
 
 $("delete-session").addEventListener("click", async () => {
+  recheckAbort?.abort();
   if (!current || !confirm(`Delete "${current.title}" from this browser?`)) return;
   await deleteSession(current.id);
   logAction("song_deleted", { title: current.title });
@@ -567,6 +569,7 @@ async function readNewSong(file, hash, anyway = false) {
       musicxml: body.musicxml,
       analysis: body.analysis,
       signature: body.signature,
+      music_signature: body.music_signature,
       playback: body.playback,
       history: [],
     };
@@ -656,6 +659,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("stoc
 
 // ---------- Rendering --------------------------------------------------------------------
 async function openSession(session) {
+  recheckAbort?.abort(); // a double check belongs to the song on screen
   current = session;
   logAction("song_opened", { title: session.title, measures: session.analysis.measures, chords: session.analysis.chords.length, has_playback: !!session.playback,
     chord_events: (session.playback?.events || []).filter((e) => e[3] === 1).length, turns: session.history.length });
@@ -966,6 +970,118 @@ function renderMessages() {
   }
   const offered = current.history.at(-1)?.soggy;
   if (offered) loadSoggy(offered);
+  const last = current.history.at(-1);
+  if (last?.recheck) addRecheckBox($("messages").lastElementChild, last.recheck); // still unanswered
+}
+
+// ---------- Double check -----------------------------------------------------------------
+// The person says the reading is wrong; the server's reply asks whether to check the page again and sends the boxes to tick.
+const canRecheck = (session) => !!session?.image && !session.hash?.startsWith("stock:"); // stock songs have no photo that was read
+let recheckAbort = null;
+
+function addRecheckBox(bubble, offer) {
+  const session = current;
+  const box = document.createElement("form");
+  box.className = "recheck";
+  const set = document.createElement("fieldset");
+  const legend = document.createElement("legend");
+  legend.textContent = "What should I double check?";
+  const list = document.createElement("div");
+  list.className = "recheck-options";
+  for (const { id, label } of offer.options) {
+    const row = document.createElement("label");
+    const tick = Object.assign(document.createElement("input"), { type: "checkbox", name: "check", value: id, checked: offer.ticked.includes(id) });
+    row.append(tick, ` ${label}`);
+    list.append(row);
+  }
+  set.append(legend, list);
+  const foot = document.createElement("div");
+  foot.className = "recheck-foot";
+  const start = Object.assign(document.createElement("button"), { type: "submit", textContent: "Double check" });
+  const no = Object.assign(document.createElement("button"), { type: "button", className: "ghost", textContent: "No thanks" });
+  const note = document.createElement("span");
+  note.setAttribute("role", "status");
+  foot.append(start, no, note);
+  box.append(set, foot);
+  const ticked = () => [...box.querySelectorAll("input:checked")].map((i) => i.value);
+  const update = () => { start.disabled = !ticked().length; };
+  box.addEventListener("change", update);
+  update();
+  no.addEventListener("click", async () => {
+    if (recheckAbort) { recheckAbort.abort(); return; } // the button says Stop while a check runs
+    logAction("double_check_declined");
+    box.remove();
+    delete session.history.at(-1).recheck;
+    await saveSession(session);
+    $("chat-input").focus();
+  });
+  box.addEventListener("submit", (e) => {
+    e.preventDefault();
+    if (!recheckAbort && ticked().length) runRecheck(session, box, ticked(), offer);
+  });
+  bubble.append(box);
+  bubble.scrollIntoView({ block: "end" });
+}
+
+async function runRecheck(session, box, checks, offer) {
+  const [start, no] = box.querySelectorAll("button");
+  const note = box.querySelector("[role=status]");
+  const abort = new AbortController();
+  recheckAbort = abort;
+  logAction("double_check_started", { checks: checks.join(",") });
+  box.querySelector("fieldset").disabled = true;
+  start.disabled = true;
+  no.textContent = "Stop";
+  enableChat(false);
+  const started = performance.now();
+  const tell = () => { note.textContent = `Checking the page… ${Math.round((performance.now() - started) / 1000)} s`; };
+  tell();
+  const timer = setInterval(tell, 1000);
+  let failed = null;
+  try {
+    const { analysis, signature, musicxml, music_signature = "" } = session;
+    const form = new FormData();
+    form.append("image", session.image, "page.jpg");
+    form.append("song", new Blob([JSON.stringify({ analysis, signature, musicxml, music_signature })], { type: "application/json" }), "song.json");
+    form.append("checks", checks.join(","));
+    if (offer.clef) form.append("clef", offer.clef);
+    const res = await fetch("/api/recheck", { method: "POST", body: form, signal: abort.signal });
+    if (!res.ok) throw (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
+    const answer = await readLines(res, () => {});
+    if (!answer) throw new Error("The connection closed before the check was done.");
+    if (answer.error) throw answer.error;
+    const body = answer.result;
+    delete session.history.at(-1).recheck;
+    // The reading before the check stays in the conversation, so the tutor knows that what it said earlier may no longer hold.
+    const labels = offer.options.filter((o) => checks.includes(o.id)).map((o) => o.label.toLowerCase());
+    session.history.push({ role: "user", content: `Double check: ${labels.join(", ")}` }, { role: "assistant", content: body.text });
+    Object.assign(session, { analysis: body.analysis, signature: body.signature, musicxml: body.musicxml, music_signature: body.music_signature, playback: body.playback });
+    logAction("double_check_done", { seconds: Math.round((performance.now() - started) / 1000), changed: body.changes.filter((c) => c.changed).length });
+    await saveSession(session);
+    if (current?.id === session.id) { // the person may have opened another song meanwhile
+      current = session;
+      player.stop();
+      renderFacts(session.analysis);
+      renderMessages();
+      setupNowPlaying(session);
+      await renderScore(session.musicxml);
+      if (document.body.dataset.view === "music" && phone.matches) $("view-switch").classList.add("unread");
+      updateSwitch();
+    }
+  } catch (err) {
+    failed = err?.name === "AbortError" ? "Stopped. Nothing was changed." : `${errorType(err instanceof Error ? { code: "UNREACHABLE" } : err)}. Nothing was changed.`;
+    logAction("double_check_failed", { code: err?.code || err?.name || null });
+  } finally {
+    clearInterval(timer);
+    recheckAbort = null;
+    if (failed) {
+      note.textContent = failed;
+      box.querySelector("fieldset").disabled = false;
+      start.disabled = false;
+      no.textContent = "No thanks";
+    }
+    if (current?.id === session.id) enableChat(true);
+  }
 }
 
 $("chat-input").addEventListener("keydown", (e) => {
@@ -989,6 +1105,13 @@ $("chat-form").addEventListener("submit", async (e) => {
     await saveSession(current);
     return;
   }
+  const box = $("messages").querySelector(".recheck");
+  if (box && YES.test(message)) { // yes to the double check: the boxes already say what
+    $("chat-input").value = "";
+    if (box.querySelector("input:checked")) box.requestSubmit();
+    else box.querySelector("input").focus();
+    return;
+  }
   const command = parsePlayCommand(message);
   if (command) {
     logAction("typed_play_command", command === "all" ? { all: true } : command);
@@ -1000,6 +1123,7 @@ $("chat-form").addEventListener("submit", async (e) => {
     return;
   }
   enableChat(false);
+  $("messages").querySelector(".recheck")?.remove(); // they went on instead of answering the offer of a double check
   addMessage("user", message);
   const bubble = addMessage("assistant", "…");
   const abort = new AbortController();
@@ -1012,6 +1136,7 @@ $("chat-form").addEventListener("submit", async (e) => {
   let guarded = false;
   let sources = [];
   let offer = null; // Soggy Notes, if the reply ends by asking to open it
+  let recheck = null; // the boxes of a double check, if the reply asks for one
 
   try {
     const res = await fetch("/api/chat", {
@@ -1023,6 +1148,7 @@ $("chat-form").addEventListener("submit", async (e) => {
         signature: current.signature,
         history: current.history.slice(-40).map(({ role, content }) => ({ role, content })), // last 20 exchanges
         message,
+        can_recheck: canRecheck(current),
       }),
     });
     if (!res.ok) {
@@ -1045,6 +1171,7 @@ $("chat-form").addEventListener("submit", async (e) => {
         if (event.type === "text") { reply += event.text; bubble.innerHTML = renderMarkdown(dropOctaves(reply)); }
         else if (event.type === "sources") sources = event.sources || [];
         else if (event.type === "soggy") { offer = { url: event.url, origin: event.origin, config: event.config, label: event.label }; loadSoggy(offer); }
+        else if (event.type === "recheck") recheck = { options: event.options, ticked: event.ticked, clef: event.clef };
         else if (event.type === "error") failed = event;
         else if (event.type === "play") {
           const problem = playRange(event.first, event.last);
@@ -1081,7 +1208,9 @@ $("chat-form").addEventListener("submit", async (e) => {
   } else {
     addSources(bubble, sources);
     addSoggyOffer(bubble, offer);
-    current.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply), ...(sources.length ? { sources } : {}), ...(offer ? { soggy: offer } : {}) });
+    if (current.history.at(-1)?.recheck) delete current.history.at(-1).recheck;
+    current.history.push({ role: "user", content: message }, { role: "assistant", content: dropOctaves(reply), ...(sources.length ? { sources } : {}), ...(offer ? { soggy: offer } : {}), ...(recheck ? { recheck } : {}) });
+    if (recheck) addRecheckBox(bubble, recheck);
     await saveSession(current);
   }
   enableChat(true);

@@ -534,6 +534,7 @@ def test_a_line_in_another_time_is_kept_when_every_crop_is_a_line_of_music(monke
 
 
 def test_a_piano_page_is_not_read_by_systems(monkeypatch):
+    monkeypatch.setattr(main.settings, "min_score", 0)  # the fake reading has one staff where the page has two
     r, called = _bar_count_route(monkeypatch, said=8, first_bars=5, by_systems_bars=8, staves_per_system=2)
     assert called["systems"] == 0 and "Bar count differs from the page" in r.json()["analysis"]["warnings"]
 
@@ -634,28 +635,13 @@ def test_the_cuts_follow_the_slant_of_the_staff_lines():
     assert abs((solo[3] - solo[2]) - 40) < 1  # the solo band's lower edge sits on the piano's top line, tilted the same
 
 
-def test_the_solo_part_replaces_homrs_first_part_and_keeps_the_piano():
-    from music21 import converter, stream
-    from music21.musicxml.m21ToXml import GeneralObjectExporter
-    from meetthemusic.systems import replace_solo_part
-    def score(*names):
-        parts = []
-        for n in names:
-            p = stream.Part(); p.partName = n
-            p.append(converter.parse("tinyNotation: 4/4 c4 d4 e4 f4").parts[0].getElementsByClass(stream.Measure)[0] if False else converter.parse("tinyNotation: 4/4 c4 d4 e4 f4").flatten().notes[0])
-            parts.append(p)
-        return GeneralObjectExporter(stream.Score(parts)).parse().decode()
-    out = converter.parse(replace_solo_part(score("Voice", "Piano", "Piano"), score("S")))
-    assert [p.partName for p in out.parts] == ["Solo", "Piano", "Piano"]
-
-
 def test_overlapping_staff_boxes_do_not_make_one_giant_system():
     from meetthemusic.systems import solo_bands
     staves = [_staff(257, 348), _staff(369, 464), _staff(639, 731), _staff(759, 851), _staff(999, 1067), _staff(1134, 1215), _staff(1254, 1329), _staff(1570, 1639), _staff(1680, 1766), _staff(1941, 2066), _staff(2056, 2199)]
     assert len(solo_bands(staves, 100)) == 5  # one box touches the next (a negative gap); the systems are still told apart
 
 
-def test_clef_changes_inside_the_solo_line_are_kept(monkeypatch):
+def test_clef_changes_inside_the_solo_line_are_kept():
     """homr saw bass, treble, bass in the first bars; the page's bass clef must not flatten that into one clef."""
     from music21 import clef, converter, stream, note, meter
     from music21.musicxml.m21ToXml import GeneralObjectExporter
@@ -664,12 +650,8 @@ def test_clef_changes_inside_the_solo_line_are_kept(monkeypatch):
     m.append(note.Note("C3", quarterLength=3)); m.append(clef.TrebleClef()); m.append(note.Note("C5", quarterLength=1)); p.append(m)
     xml = GeneralObjectExporter(stream.Score([p])).parse().decode()
     piece = systems.Piece(tag=1, top=0, bars=1, musicxml=xml, from_tag=1)
-    monkeypatch.setattr(systems, "prepare", lambda i: i)
-    monkeypatch.setattr(systems, "find_staves", lambda i, s: [])
-    monkeypatch.setattr(systems, "solo_bands", lambda st, w: [(0, 0, 50, 50)])
-    monkeypatch.setattr(systems, "_read_crop", lambda c, s, b=None, st=1: piece)
-    from PIL import Image
-    out, bars = systems.read_solo_line(Image.new("RGB", (100, 100), "white"), type("S", (), {"prepare_pages": False})(), "bass")
+    systems.continue_clefs([piece], "bass")
+    out = piece.musicxml
     signs = [c.sign for c in converter.parse(out).parts[0].recurse().getElementsByClass(clef.Clef)]
     assert signs == ["F", "G"]
 
@@ -830,20 +812,19 @@ def _split(monkeypatch, piano_bars, solo_bars):
     monkeypatch.setattr(systems, "prepare", lambda img: img)
     monkeypatch.setattr(systems, "find_staves", lambda img, s: staves)
     monkeypatch.setattr(systems, "_read_crop", lambda crop, s, beats=None, st=1: _read(crop.tag, (piano_bars if st == 2 else solo_bars)[crop.tag - 1]))
-    return systems.read_solo_and_piano(Image.new("RGB", (400, 500 * len(piano_bars) + 100), "white"), main.settings, "bass", 4)
+    return systems.read_rows(Image.new("RGB", (400, 500 * len(piano_bars) + 100), "white"), main.settings, "bass", 4)
 
 
-def test_the_split_page_is_put_back_together(monkeypatch):
+def test_every_row_of_a_split_page_is_read_as_solo_and_as_piano(monkeypatch):
     from music21 import converter, stream
-    xml, solo, piano, _ = _split(monkeypatch, [2, 3], [2, 3])
-    parts = converter.parse(xml).parts
-    assert (solo, piano) == (5, 5) and parts[0].partName == "Solo" and len(parts) == 2
-    assert [[m.number for m in p.getElementsByClass(stream.Measure)] for p in parts] == [[1, 2, 3, 4, 5]] * 2
+    rows = _split(monkeypatch, [2, 3], [2, 3])
+    bars = {kind: {t: len(converter.parse(x).parts[0].getElementsByClass(stream.Measure)) for t, x in read.items()} for kind, read in rows.items()}
+    assert bars == {"piano": {1: 2, 2: 3}, "solo": {1: 2, 2: 3}}
 
 
-def test_two_systems_whose_mistakes_cancel_out_do_not_pass(monkeypatch):
-    assert _split(monkeypatch, [2, 3], [3, 2]) is None  # five bars in both, but the second system would start a bar late
-    assert _split(monkeypatch, [2, 0], [2, 2]) is None  # a system of the piano that could not be read
+def test_a_row_that_could_not_be_read_is_left_out_and_the_others_stay(monkeypatch):
+    rows = _split(monkeypatch, [2, 0], [2, 2])
+    assert set(rows["piano"]) == {1} and set(rows["solo"]) == {1, 2}
 
 
 def test_the_score_shown_counts_a_bar_that_is_wrong_in_any_part():
@@ -1186,6 +1167,7 @@ def test_joined_staves_on_the_photo_overrule_claudes_single_ones(monkeypatch):
 
 
 def test_a_piano_page_is_left_out_of_the_key_fix(monkeypatch):
+    monkeypatch.setattr(main.settings, "min_score", 0)  # the fake reading has one staff where the page has two
     assert "page_layout" not in _printed_route(monkeypatch, 2, None)[1]
 
 

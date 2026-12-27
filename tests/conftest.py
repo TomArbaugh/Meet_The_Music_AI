@@ -15,3 +15,12 @@ def fresh_rate_limit():
     """All tests come from one address, so without this they share the 30 messages a minute of one visitor."""
     from meetthemusic import main
     main._hits.clear()
+
+
+@pytest.fixture(autouse=True)
+def no_retry_allowance():
+    """A photo's allowance of re-reads (meetthemusic/retries.py) set by one test must not limit the next one."""
+    from meetthemusic import retries
+    retries.end()
+    yield
+    retries.end()

@@ -1,6 +1,7 @@
 """Meet the Music: HTTP API and static web app.
 
     POST /api/analyze   photo → MusicXML + music21 analysis (+ signature for chat)
+    POST /api/recheck   the same photo again, for the things the person says are wrong
     POST /api/chat      streaming tutor reply (Server-Sent Events)
     GET  /api/health
 
@@ -19,14 +20,16 @@ import re
 import time
 import uuid
 from collections import defaultdict, deque
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Literal
 
 from fastapi import FastAPI, File, Form, Request, UploadFile
+from PIL import Image
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from starlette.concurrency import run_in_threadpool
 
 from .analysis import Analysis, Playback, analyze
@@ -43,7 +46,7 @@ from .llm import LLM, ChatTurn, VisionReading, ASKS_ITSELF
 from .logging_setup import configure_logging, log_event, request_id_var, timed, why
 from .omr import OmrResult, read_music
 from .orientation import axis_candidates, rotate
-from . import lines, progress, stock, trace
+from . import best, lines, progress, recheck, retries, stock, trace
 from .layout import Layout, apply_layout, fitting_time, from_reading as layout_from_reading
 from .barfix import drop_false_endings, drop_filler, pad_short_bars
 from .pagecheck import PhotoFault
@@ -51,10 +54,11 @@ from .pagecheck import check as check_photo, joined_staves
 from .prepare import printed_text
 from .lines import drop_extra_bars, fit, line_bars, place_chords
 from .notices import warn
-from .systems import count_bars, read_by_systems, refill_short_bars, read_solo_and_piano, read_solo_line, replace_solo_part
+from .systems import count_bars, read_by_systems, read_rows, refill_short_bars
 from .prompts import OFF_TOPIC_REPLY
 from .reply_limit import ReplyLimiter, without_notes
-from .signing import sign, verify
+from .signing import sign, sign_music, verify, verify_music
+from .songs import cut_after, lines_of, numbered, staves_on
 from .validation import check_declared_type, to_jpeg_bytes, validate_and_normalize
 
 settings = get_settings()
@@ -67,6 +71,7 @@ app = FastAPI(title="Meet the Music", version="0.1.0",
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 budget = shared_budget(settings)
+PHOTO_PATHS = ("/api/analyze", "/api/recheck")
 MULTIPART_OVERHEAD = 256 * 1024  # form boundaries and headers around an uploaded file
 library = Library.load(embeddings=settings.embeddings, aws_region=settings.aws_region, titan_model=settings.titan_embed_model)  # Open Music Theory passages; empty (and harmless) if kb/omt2.jsonl is missing
 log_event("library_loaded", passages=len(library.passages))
@@ -255,6 +260,7 @@ class AnalyzeResponse(BaseModel):
     musicxml: str
     playback: Playback
     preview_jpeg: str  # base64 JPEG of the upright page, for browsers that can't show HEIC
+    music_signature: str = ""  # proves `musicxml` is ours when it comes back for a double check
 
 
 async def _read_upload(file: UploadFile, s: Settings) -> bytes:
@@ -275,14 +281,24 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
     check_declared_type(image.content_type, image.filename)
     data = await _read_upload(image, settings)
     if stream:
-        now = progress.begin()
+        now = progress.begin(LONGEST_READING_S)
         return StreamingResponse(_with_progress(_read_photo(data, anyway), now), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
     return await _read_photo(data, anyway)
 
 
 PROGRESS_EVERY_S = 2.0
+CANNOT_READ = "I'm sorry, this picture cannot be read"
 LONGEST_READING_S = 180.0  # a photo that isn't read by then needs a better picture (Lambda's own limit, in deploy/template.yaml, is a little longer)
+FINISH_S = 12.0  # of those, kept for the analysis once the notes are read
+LEAST_FOR_ROWS_S = 30.0  # with less time than this left, the page isn't cut into rows
 _stopping: set[asyncio.Task] = set()  # readings that were stopped and are winding down
+
+
+@dataclass
+class Again:
+    """What a second reading of a photo hands back before it is analyzed, for the double check to compare with the first."""
+    musicxml: str = ""
+    reading: VisionReading | None = None
 
 
 async def _with_progress(reading, now: progress.Progress) -> AsyncIterator[str]:
@@ -317,12 +333,15 @@ async def _with_progress(reading, now: progress.Progress) -> AsyncIterator[str]:
             log_event("reading_stopped", **now.state())
 
 
-async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
+async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> AnalyzeResponse | None:
+    """`again`: a double check. The picture is the one the app stored, already checked, upright and cut to its first song, and it was accepted before,
+    so those steps and the least score are skipped. The music is put in `again` and nothing is returned."""
+    retries.begin(settings.max_retries, settings.max_retries_total)  # the re-reads this photo may have, for each part of the music
     with timed("validate_image") as log:
         norm = await run_in_threadpool(validate_and_normalize, data, settings)
         log.update(sha256=norm.sha256, format=norm.original_format, size=list(norm.original_size))
     warnings: list[str] = []
-    if settings.check_photos:
+    if settings.check_photos and again is None:
         with timed("check_photo") as log:
             try:
                 checked_photo = await run_in_threadpool(check_photo, norm.image, norm.full, anyway)
@@ -338,6 +357,9 @@ async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
 
     reading: VisionReading | None = None
     turned = False  # the page was turned over before Claude read it
+    trimmed = False  # the photo was cut to its first song; the picture now stored is upright, so nothing below finds its way up again
+    next_title = ""  # the title of the second song, which is not this song's
+    offset = 0  # degrees the photo as it came was turned before a cut; the note reader's rotation is relative to the cut picture
     flip_hint: bool | None = None  # for the note reader: is the photo upside down? None means unsure, so it reads the page both ways up
     if settings.llm_provider == "none":
         warn(warnings, "Chord symbols and titles unavailable", "no AI model is configured on this server")
@@ -345,12 +367,19 @@ async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
         warn(warnings, "Chord symbols and titles unavailable", "the local model can't see images, so only the notes were read")
     else:
         with timed("vision") as log:
-            upright = await run_in_threadpool(lambda: rotate(norm.image, axis_candidates(norm.image)[0]))
+            axis = (await run_in_threadpool(axis_candidates, norm.image))[0]
+            upright = await run_in_threadpool(rotate, norm.image, axis)
             checked = await _is_upside_down(upright)
             log_event("orientation", upside_down=checked)
             if checked:
                 turned = True
                 upright = await run_in_threadpool(rotate, upright, 180)
+            if checked is not None and again is None:  # only on a page known to be the right way up is the first song the first one
+                first = await _first_song_only(upright, warnings)
+                if first is not None:
+                    offset, trimmed, turned = axis + (180 if turned else 0), True, False
+                    norm.image = upright = first  # the cut picture is stored upright
+                    next_title = first.info.get("second_title", "")
             try:
                 reading = await get_llm().vision(await run_in_threadpool(to_jpeg_bytes, upright))
                 if checked is None:
@@ -358,6 +387,8 @@ async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
                 else:
                     flip_hint = None if reading.upside_down else turned  # the full reading disagrees with the quick check
                 log_event("model_output", call="vision", output=_clip(reading.model_dump_json()))
+                if next_title:
+                    reading.titles = [t for t in reading.titles if not _same_title(t, next_title)]
                 reading, vetted = clean_reading(reading)  # only short, plain text goes on to be treated as fact
                 trace.fact(claude_measures=reading.measures, claude_sharps=reading.key_sharps, claude_time=reading.time_signature, claude_clef=reading.clef,
                            claude_staves=reading.staves_per_system, claude_solo_line=reading.solo_line)
@@ -380,62 +411,35 @@ async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
         if reading is not None and not reading.is_sheet_music:
             raise AppError(ErrorCode.NOT_SHEET_MUSIC, "This photo doesn't look like sheet music.")
     progress.page_read()
-    apart = reading is not None and bool(reading.solo_line)  # the solo and the piano are read apart, one line at a time
-    progress.expect(80 if apart else 25, reread=apart)
+    # The order of tries: the whole page at once, then cut into its rows, then the best of each. All of it within LONGEST_READING_S.
+    many = reading is not None and (bool(reading.solo_line) or (reading.staves_per_system or 1) > 1)  # more than one staff to a row
+    progress.expect(100 if many else 25, reread=many)
 
-    omr = None
-    split = None
-    if reading is not None and reading.solo_line:
-        # A solo line above the piano: the page is cut along clean lines into the solo and the piano of every system, and each is
-        # read on its own. If the pieces don't line up (the same number of bars in both), the whole page is read the usual way.
-        turn = axis_candidates(norm.image)[0] + (180 if turned else 0)
-        upright_page = await run_in_threadpool(rotate, norm.image, turn)
-        beats = _bar_beats(reading)
-        with timed("omr_split") as log:
-            split = await run_in_threadpool(read_solo_and_piano, upright_page, settings, reading.clef or "bass", beats)
-            log.update(split=split is not None, solo_bars=split[1] if split else None, piano_bars=split[2] if split else None)
-        if split is not None and split[1] == split[2]:
-            omr = OmrResult(musicxml=split[0], rotation=turn % 360, staffs=3 * len(split[3]), upright_image=upright_page, attempts=[])
-            warn(warnings, "Solo line read separately", f"{split[1]} bars")
-        else:
-            split = None  # the full read below tries the solo line again, and reports if it can't
     with timed("omr") as log:
-        if omr is not None:
-            log.update(rotation=omr.rotation, staffs=omr.staffs, attempts=0)
         homr_args = {"staves": reading.staves_per_system} if reading and reading.staves_per_system else {}  # Claude read this from the photo
         if reading and reading.staves_per_system == 1:
             homr_args["page_layout"] = {"clef": reading.clef, "sharps": reading.key_sharps}
-        if omr is None:
-            omr = await run_in_threadpool(
-                lambda: read_music(norm.image, settings, flip_hint, **homr_args)
-            )
-            log.update(rotation=omr.rotation, staffs=omr.staffs, attempts=len(omr.attempts))
+        omr = await run_in_threadpool(lambda: read_music(norm.image, settings, flip_hint, **homr_args, **_axes_if_trimmed(trimmed)))
+        log.update(rotation=omr.rotation, staffs=omr.staffs, attempts=len(omr.attempts))
     if await _settle_key(reading, omr):  # every note that carries the key's sharps or flats depends on it
         homr_args["page_layout"] = {"clef": reading.clef, "sharps": reading.key_sharps}
         with timed("omr_again") as log:
-            omr = await run_in_threadpool(lambda: read_music(norm.image, settings, flip_hint, **homr_args))
+            omr = await run_in_threadpool(lambda: read_music(norm.image, settings, flip_hint, **homr_args, **_axes_if_trimmed(trimmed)))
             log.update(sharps=reading.key_sharps)
 
     musicxml = omr.musicxml
     await run_in_threadpool(_first_facts, musicxml, omr)
-    await run_in_threadpool(trace.stage, "first-reading", musicxml, split=split is not None)
+    await run_in_threadpool(trace.stage, "first-reading", musicxml)
     seen = getattr(omr, "printed", None)
     if seen and (seen["clef"], seen["sharps"]) != (reading.clef, reading.key_sharps):
         # homr saw the clef and key printed at the start of the music: its reading of them is used, not Claude's.
         log_event("printed_layout", clef=seen["clef"], sharps=seen["sharps"], claude_clef=reading.clef, claude_sharps=reading.key_sharps)
         reading.clef, reading.key_sharps = seen["clef"], seen["sharps"]
     page_image = omr.upright_image
-    if reading is not None and reading.solo_line and split is None:
-        # homr misses the solo staff (heavy ledger lines); each solo band is cut out, read alone and put back in order
-        expected = await run_in_threadpool(count_bars, musicxml)  # the piano's bars as read, which the solo line must match
-        solo = await run_in_threadpool(read_solo_line, page_image, settings, reading.clef or "bass", _bar_beats(reading))
-        if solo is not None and solo[1] == expected:
-            musicxml = await run_in_threadpool(replace_solo_part, musicxml, solo[0])
-            await run_in_threadpool(trace.stage, "solo-replaced", musicxml)
-            warn(warnings, "Solo line read separately", f"{solo[1]} bars")
-        else:
-            # A solo line with a different number of bars would drift away from the piano, so the first reading stays.
-            warn(warnings, "Solo line couldn't be read separately", f"separate reading had {solo[1] if solo else 'nothing'}, the page has {expected} bars")
+    progress.keep_back(FINISH_S)  # the whole page is read: from here on, running out of time only ends the search for something better
+    second: list[list[int]] | None = None  # the notes of the second reading, to compare with the first
+    if many:
+        musicxml, second = await _best_of_rows(musicxml, reading, page_image, warnings)
     # The time signature is the one the bars add up to, whichever reader (if either) named it. This runs without Claude too.
     said = layout_from_reading(reading).time if reading is not None else None
     fits = await run_in_threadpool(fitting_time, musicxml, said)
@@ -458,10 +462,11 @@ async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
             log_event("extra_bars", dropped=extra, printed=reading.bars_per_line)
             warn(warnings, "Extra bars left out", f"bar {', '.join(map(str, extra))} of the reading held nothing that is on the page")
             await run_in_threadpool(trace.stage, "extra-bars", musicxml, dropped=extra)
-        counted = await _check_bar_count(musicxml, reading, page_image, warnings, seen)
+        counted, by_lines = await _best_of_lines(musicxml, reading, page_image, warnings, seen)
+        second = by_lines or second
         if counted is not musicxml:
             musicxml, read_by_line = counted, True
-            await run_in_threadpool(trace.stage, "line-by-line", musicxml)
+            await run_in_threadpool(trace.stage, "best-of-lines", musicxml)
     if reading is not None and reading.staves_per_system == 1 and not reading.solo_line and not read_by_line:
         progress.expect(25)
         try:
@@ -478,6 +483,11 @@ async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
     log_event("bars_tidied", false_endings=endings, voices_with_filler_removed=voices)
     if endings or voices:
         await run_in_threadpool(trace.stage, "tidied", musicxml, false_endings=endings, voices=voices)
+    printed_staves = (3 if reading.solo_line else reading.staves_per_system) if reading is not None else None
+    sure, why_sure = await run_in_threadpool(best.score, musicxml, omr.musicxml, second, _bar_beats(reading) if reading is not None else None, printed_staves)
+    log_event("score", score=sure, least=settings.min_score, passed=sure >= settings.min_score, **why_sure)
+    if sure < settings.min_score and again is None:
+        raise AppError(ErrorCode.CANNOT_READ, CANNOT_READ)
     layout = layout_from_reading(reading) if reading is not None else None
     if layout is not None:
         # The layout (clef, key and time signature) is what Claude read from the photo; the note reader only supplies the notes.
@@ -495,6 +505,10 @@ async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
     if too_long:
         warn(warnings, "Some bars are too long", f"{too_long} bars are longer than the time signature")
 
+    if again is not None:
+        again.musicxml, again.reading = musicxml, reading
+        return None
+
     # The words erased from the page for the note reader are kept: the chat looks in them for the history of the piece.
     page_text = await run_in_threadpool(printed_text, page_image)
 
@@ -508,7 +522,7 @@ async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
                 warn(warnings, "Some chord symbols may be a bar off", f"line {', '.join(map(str, unsure))} of the page has a different number of bars in the reading")
         try:
             result, merged_xml, playback = await run_in_threadpool(
-                analyze, musicxml, chords, reading.titles if reading else None, omr.rotation, page_text,
+                analyze, musicxml, chords, reading.titles if reading else None, (offset + omr.rotation) % 360, page_text,
                 bool(reading and reading.solo_line), sure, reading.key_sharps if reading else None,
             )
         except AppError:
@@ -522,11 +536,13 @@ async def _read_photo(data: bytes, anyway: bool) -> AnalyzeResponse:
     await run_in_threadpool(trace.stage, "shown", merged_xml)
     await run_in_threadpool(trace.report, merged_xml, result, playback)
 
+    signature = sign(result, settings.signing_secret)
     return AnalyzeResponse(
         request_id=request_id_var.get(),
         analysis=result,
-        signature=sign(result, settings.signing_secret),
+        signature=signature,
         musicxml=merged_xml,
+        music_signature=sign_music(merged_xml, signature, settings.signing_secret),
         playback=playback,
         preview_jpeg=base64.b64encode(
             await run_in_threadpool(to_jpeg_bytes, omr.upright_image, 2000, 82)
@@ -545,6 +561,74 @@ def _first_facts(musicxml: str, omr: OmrResult) -> None:
 
 
 ORIENTATION_WAIT_S = 22.0  # two tries of 10 seconds, whichever model is used
+FIRST_SONG_TITLE_CHARS = 100  # Claude's title is untrusted text: only this much of it goes to the log, and never to the person
+
+
+def _same_title(a: str, b: str) -> bool:
+    plain = [re.sub(r"\W+", "", t).casefold() for t in (a, b)]
+    return bool(plain[0]) and plain[0] == plain[1]
+
+
+def _axes_if_trimmed(trimmed: bool) -> dict[str, list[int]]:
+    """A cut picture is stored upright: the note reader must not look for its way up again (a short crop can look sideways)."""
+    return {"axes": [0]} if trimmed else {}
+
+
+async def _first_song_only(page, warnings: list[str]) -> Image.Image | None:
+    """If the page holds a second song, the picture cut just above it (the first song only). None to read the whole page: no model that can
+    tell, the setting is off, no staves are found, fewer than two lines, Claude finds one song, or it can't answer in time.
+
+    Every line of music is numbered and Claude says on which line a second song starts. One answer can vary from run to run, so a line is
+    cut at only when two answers agree: a second ask when the first names a line, and a third when the two differ. A failed ask never
+    stops the reading."""
+    ask = getattr(get_llm(), "first_song", None)
+    if ask is None or not settings.first_song_only:
+        return None
+    try:
+        found = await run_in_threadpool(staves_on, page)
+        if found is None:
+            return None
+        lines = await run_in_threadpool(lines_of, found)
+        if len(lines) < 2:
+            return None
+        jpeg = await run_in_threadpool(lambda: to_jpeg_bytes(numbered(page, found)))
+        said: list[tuple[int, str]] = []  # (line, title) for each answer; a line outside 2..N, or without a title, counts as 0
+
+        async def ask_once() -> None:
+            answer = await asyncio.wait_for(ask(jpeg), ORIENTATION_WAIT_S)
+            named = 2 <= answer.second_song_line <= len(lines) and answer.second_title.strip()  # a song starts at a title: no title, no song
+            said.append((answer.second_song_line if named else 0, answer.second_title))
+
+        cut = None
+        failure = None
+        try:
+            await ask_once()
+            if said[0][0] >= 2:
+                await ask_once()
+                if said[1][0] == said[0][0]:
+                    cut = said[0][0]
+                else:
+                    await ask_once()
+                    if said[2][0] >= 2 and said[2][0] in (said[0][0], said[1][0]):  # two of three agree on a line
+                        cut = said[2][0]
+        except (AppError, TimeoutError) as err:
+            failure = err
+        # the title given with the line that was cut at, else the first answer's title (for the log only)
+        title = next((t for line, t in said if cut and line == cut), said[0][1] if said else "")
+        log_event("first_song", lines=len(lines), answers=[line for line, _ in said], cut_after=cut - 1 if cut else None,
+                  second_title=title[:FIRST_SONG_TITLE_CHARS])
+        if failure is not None:
+            log_event("first_song_failed", logging.WARNING, error=failure.code.value if isinstance(failure, AppError) else "took too long")
+            return None
+        if cut is None:
+            return None
+        cropped = await run_in_threadpool(cut_after, page, lines, cut - 1)
+        cropped.info["second_title"] = title  # its heading can still show at the foot of the cut picture
+    except Exception as exc:  # noqa: BLE001 - a step that only saves the second song's notes must not stop the first song's reading
+        log_event("first_song_failed", logging.WARNING, error=str(exc)[:200])
+        return None
+    warn(warnings, "Only the first song was read", f"the page has {len(lines)} lines of music; the second song starts at line {cut}")
+    return cropped
 
 
 async def _is_upside_down(page) -> bool | None:
@@ -601,10 +685,40 @@ def _bar_beats(reading) -> float | None:
     return time[0] * 4 / time[1] if time else None
 
 
-async def _check_bar_count(musicxml: str, reading, image, warnings: list[str], printed: dict | None = None) -> str:
-    """Claude counted the bars on the page. If the first reading found a different number, or changed clef part-way, the page is read again line
-    by line and put back together, unless nearly every bar of the first reading already adds up (more homr runs: a minute or more). The
-    reading with more bars that add up is kept; Claude's count only settles a near tie."""
+async def _best_of_rows(musicxml: str, reading: VisionReading, image, warnings: list[str]) -> tuple[str, list[list[int]] | None]:
+    """A page with a piano, and maybe a solo line above it, cut into its rows and read again; every row's solo and piano are then taken from the better
+    reading. (the music, the notes of the second reading if there was one)"""
+    if progress.time_left() < LEAST_FOR_ROWS_S:
+        log_event("rows_skipped", seconds_left=round(progress.time_left(), 1))
+        return musicxml, None
+    staves = await run_in_threadpool(lambda: len(best.parts_of(musicxml)[1]))
+    fits = await run_in_threadpool(fitting_time, musicxml, layout_from_reading(reading).time)
+    beats = _bar_beats(reading) or (fits[0] * 4 / fits[1] if fits else None)  # one row alone can be taken for another time signature
+    try:
+        with timed("omr_rows") as log:
+            pieces = await run_in_threadpool(read_rows, image, settings, reading.clef or "bass", beats, bool(reading.solo_line) or staves == 3)
+            log.update(read={kind: len(rows) for kind, rows in pieces.items()} if pieces else None)
+        chosen = await run_in_threadpool(best.best_of_each, musicxml, pieces, beats) if pieces else None
+    except AppError as err:  # the whole page's reading stands
+        log_event("rows_failed", logging.WARNING, error=err.code.value)
+        chosen = None
+    if chosen is None:
+        warn(warnings, "Read as a whole page only", "the page couldn't be cut into its rows")
+        return musicxml, None
+    if "solo" in pieces:
+        reading.solo_line = True
+    trace.fact(bars_per_line=chosen.bars_per_line)
+    if chosen.from_rows:
+        warn(warnings, "Best of two readings", f"{chosen.from_rows} of {chosen.pieces} pieces come from the reading by rows")
+        await run_in_threadpool(trace.stage, "best-of-rows", chosen.musicxml)
+        return chosen.musicxml, chosen.second
+    return musicxml, chosen.second
+
+
+async def _best_of_lines(musicxml: str, reading, image, warnings: list[str], printed: dict | None = None) -> tuple[str, list[list[int]] | None]:
+    """A page with one staff to a row. Unless every bar adds up and there are as many as Claude counted, the page is cut into its lines and read again, and
+    every line is taken from the better reading. If the lines of the two can't be matched, the better reading is taken whole.
+    (the music, the notes of the second reading if there was one)"""
     expected = reading.measures
     layout = layout_from_reading(reading)
     bar_beats = _bar_beats(reading)
@@ -612,39 +726,214 @@ async def _check_bar_count(musicxml: str, reading, image, warnings: list[str], p
     one_staff = reading.staves_per_system in (None, 1) and not reading.solo_line
     one = await run_in_threadpool(fit, musicxml, layout.clef)
     why = lines.needs_second_look(one, reading.bars_per_line, expected) if one_staff else ""
+    if why and progress.time_left() < LEAST_FOR_ROWS_S:
+        log_event("rows_skipped", seconds_left=round(progress.time_left(), 1))
+        why = ""
     log_event("bar_count", expected=expected, first_reading=first, printed_lines=reading.bars_per_line, first_lines=one.lines, bars_that_fit=round(one.share, 2),
               second_look=why or None)
+    differs = f"Claude counted {expected}, the reading found {first}"
     if not why:
         if first != expected and not reading.solo_line:  # Claude's count is unreliable with a solo line above the piano
-            warn(warnings, "Bar count differs from the page", f"Claude counted {expected}, the reading found {first}")
-        return musicxml
+            warn(warnings, "Bar count differs from the page", differs)
+        return musicxml, None
     progress.expect(60, reread=True)
     try:
         result = await run_in_threadpool(read_by_systems, image, settings, bar_beats, None, layout.clef, reading.clef_first_line_only, printed, (len(one.lines), len(reading.lines)))
     except AppError as err:
         log_event("systems_failed", error=err.code.value)
         result = None
-    if result is not None:
-        result.musicxml, extra = await run_in_threadpool(drop_extra_bars, result.musicxml, reading.bars_per_line)
-        result.bars -= len(extra)
+    if result is None:
+        warn(warnings, "Bar count differs from the page" if first != expected else "First reading kept", f"{differs}; the page couldn't be read line by line")
+        return musicxml, None
+    result.musicxml, extra = await run_in_threadpool(drop_extra_bars, result.musicxml, reading.bars_per_line)
+    result.bars -= len(extra)
+    chosen = await run_in_threadpool(best.best_lines, musicxml, result.musicxml, reading.bars_per_line, bar_beats, layout.clef)
+    if chosen is not None:
+        music, second_reading = chosen.musicxml if chosen.from_rows else musicxml, chosen.second
+        note = f"{chosen.from_rows} of {chosen.pieces} lines come from the reading line by line"
+    else:
         two = await run_in_threadpool(fit, result.musicxml, layout.clef)
-        kept = "second" if lines.better(one, two, expected) else "first"
-        log_event("readings_compared", kept=kept, expected=expected, extra_dropped=extra, first=[one.bars, one.good, one.bad, one.notes],
+        wins = lines.better(one, two, expected)
+        log_event("readings_compared", kept="second" if wins else "first", expected=expected, extra_dropped=extra, first=[one.bars, one.good, one.bad, one.notes],
                   second=[two.bars, two.good, two.bad, two.notes], columns="bars, good bars, wrong bars, notes")
-    if result is None or kept == "first":
-        warn(warnings, "Bar count differs from the page" if first != expected else "First reading kept",
-             f"Claude counted {expected}, the first reading found {first}; reading line by line was not better")
-        return musicxml
-    log_event("bar_count_fixed", expected=expected, first_reading=first, by_systems=result.bars, order_ok=result.order_ok)
-    note = (f"The first reading found {first} bars and Claude counted {expected} on the page ({why}), so the page was read one system at a time "
-            f"({len(result.pieces)} crops, numbered top to bottom, put back in order: {'checked' if result.order_ok else 'ORDER CHECK FAILED'}). "
-            f"That gave {result.bars} bars.")
-    if result.dropped:
-        note += f" Crop(s) {', '.join(map(str, result.dropped))} held no full bar and were left out."
-    if result.bars != expected:
-        note += f" Check the bars against your page (expected {expected})."
-    warn(warnings, "Page read system by system", note)
-    return result.musicxml
+        music = result.musicxml if wins else musicxml
+        second_reading = await run_in_threadpool(best.voices_of, result.musicxml)
+        note = "the reading line by line was better" if wins else "the reading of the whole page was better"
+    bars = await run_in_threadpool(count_bars, music)
+    log_event("best_kept", expected=expected, first_reading=first, bars=bars, order_ok=result.order_ok, note=note)
+    if music is not musicxml:
+        note += f" ({why}; {'order checked' if result.order_ok else 'ORDER CHECK FAILED'})"
+        warn(warnings, "Page read system by system", note)
+    if bars != expected:
+        warn(warnings, "Bar count differs from the page", f"Claude counted {expected}, the reading has {bars}; {note}")
+    return music, second_reading
+
+
+# --- The double check -----------------------------------------------------------------------
+
+
+class Song(BaseModel):
+    """A song as the browser keeps it."""
+    model_config = {"extra": "forbid"}
+
+    analysis: Analysis
+    signature: str = Field(pattern=r"^[0-9a-f]{64}$")
+    musicxml: str = Field(max_length=8_000_000)
+    music_signature: str = Field(default="", pattern=r"^([0-9a-f]{64})?$")  # "" on songs saved before the double check existed
+
+
+class RecheckResponse(BaseModel):
+    request_id: str | None
+    analysis: Analysis
+    signature: str
+    musicxml: str
+    music_signature: str
+    playback: Playback
+    changes: list[dict[str, Any]]  # for every ticked box: category, label, changed, text
+    text: str  # the same in words, for the chat
+
+
+@app.post("/api/recheck", response_model=RecheckResponse)
+async def recheck_photo(image: Annotated[UploadFile, File(description="The page as the app stored it")],
+                        song: Annotated[UploadFile, File(description="JSON: analysis, signature, musicxml, music_signature")],
+                        checks: Annotated[str, Form(description="What to check again, separated by commas", max_length=200)],
+                        clef: Annotated[Literal["", "treble", "bass", "alto", "tenor"], Form(description="The clef the person says is printed")] = ""):
+    """Answers in lines of JSON like a photo that is read: how it is going, then the result."""
+    trace.begin(settings.log_dir)
+    ticked = [c for c in recheck.CATEGORIES if c in {x.strip() for x in checks.split(",")}]
+    if not ticked:
+        raise AppError(ErrorCode.INVALID_REQUEST, "Choose at least one thing to check.")
+    try:
+        old = Song.model_validate_json(await song.read(BodyLimit.limit_for({"method": "POST", "path": "/api/recheck"})))
+    except ValidationError:
+        raise AppError(ErrorCode.INVALID_REQUEST, "The request is invalid.") from None
+    if not verify(old.analysis, old.signature, settings.signing_secret):
+        raise AppError(ErrorCode.INVALID_SIGNATURE, "This analysis wasn't produced by this server. Please analyze the photo again.")
+    if old.music_signature and not verify_music(old.musicxml, old.signature, old.music_signature, settings.signing_secret):
+        raise AppError(ErrorCode.INVALID_SIGNATURE, "This music wasn't produced by this server. Please analyze the photo again.")
+    get_llm()  # raises when no model is set up
+    data = await _read_upload(image, settings)
+    log_event("double_check", ticked=ticked, clef_named=clef or None, size_bytes=len(data), has_music=bool(old.music_signature))
+    if recheck.REREAD & set(ticked) or not old.music_signature:
+        budget.check_song()  # the whole photo is read again, which counts as a song
+    now = progress.begin(LONGEST_READING_S)
+    return StreamingResponse(_with_progress(_double_check(data, old, ticked, clef), now), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+
+
+async def _double_check(data: bytes, song: Song, ticked: list[str], clef: str) -> RecheckResponse:
+    want = set(ticked)
+    # Music without our signature could be anything, so it is not opened: the photo is read afresh instead.
+    old_xml = await run_in_threadpool(recheck.without_chords, song.musicxml) if song.music_signature else None
+    whole = old_xml is None or bool(want & recheck.REREAD)
+    page = (await run_in_threadpool(validate_and_normalize, data, settings)).image
+    looks: list[list] = []
+    staves = 0
+    unsure: set[str] = set()
+
+    async def look() -> None:
+        nonlocal staves
+        ask = getattr(get_llm(), "line_starts", None)
+        found = await run_in_threadpool(recheck.start_pictures, page) if ask else None
+        if found is None:
+            return
+        pictures, staves = found
+        jpegs = [await run_in_threadpool(to_jpeg_bytes, p, 1568, 88) for p in pictures]
+        answers = await asyncio.gather(*[ask(jpegs) for _ in range(recheck.LOOKS_WANTED)], return_exceptions=True)
+        for a in answers:
+            if isinstance(a, BaseException):
+                log_event("double_check_look_failed", logging.WARNING, error=a.code.value if isinstance(a, AppError) else str(a)[:200])
+            else:
+                looks.append(a)
+
+    async def chord_look() -> VisionReading | None:
+        try:
+            return clean_reading(await get_llm().vision(await run_in_threadpool(to_jpeg_bytes, page)))[0]
+        except AppError as err:
+            log_event("double_check_look_failed", logging.WARNING, error=err.code.value)
+            return None
+
+    again = Again()
+    progress.expect(100 if whole else 30, reread=whole)
+    one_staff = old_xml is not None and await run_in_threadpool(lambda: len(best.parts_of(old_xml)[1])) == 1
+    told = {"clefs"} if clef and one_staff else set()  # the person has the page in front of them: no need to ask
+    jobs = [look()] if want & recheck.LOOKS - told else []
+    n_chords = (1 if whole else 2) if "chords" in want else 0  # the photo read again brings a chord reading of its own
+    jobs += [chord_look() for _ in range(n_chords)]
+    if whole:
+        jobs.append(_read_photo(data, True, again))
+    results = await _all_or_stop(jobs)
+    readings = [r for r in results if isinstance(r, VisionReading)] + ([again.reading] if again.reading is not None else [])
+
+    # 1. What is printed at the beginnings of the lines goes on the music there is.
+    base = old_xml or again.musicxml
+    parts = await run_in_threadpool(lambda: len(best.parts_of(base)[1]))
+    if want & recheck.LOOKS:
+        said = [recheck.printed(a, staves, parts) for a in looks]
+        sure = recheck.agreed(said)
+        clefs = (clef,) if clef and parts == 1 else sure.clefs
+        keys = sure.keys if any(k is not None for k in sure.keys) else tuple(await run_in_threadpool(recheck.even_keys, base))
+        log_event("double_check_looks", staves=staves, parts=parts, said=[[s.clefs, s.keys, s.time] for s in said], agreed=[clefs, keys, sure.time])
+        use = recheck.Printed(clefs if "clefs" in want else (), keys if "key" in want else (), sure.time if "time" in want else None)
+        base = await run_in_threadpool(recheck.set_header, base, use)
+        unsure = {name for name, seen in (("clefs", any(use.clefs)), ("key", any(k is not None for k in use.keys)), ("time", bool(use.time))) if name in want and not seen}
+        await run_in_threadpool(trace.stage, "double-check-looks", base)
+
+    # 2. The notes: every row from the better of the two readings.
+    music, taken = base, 0
+    if whole and old_xml is not None:
+        new = await run_in_threadpool(recheck.lined_up, again.musicxml, base)
+        printed_staves = (3 if again.reading.solo_line else again.reading.staves_per_system) if again.reading is not None else None
+        music, taken, _rows = await run_in_threadpool(recheck.better_of, base, new, printed_staves)
+        await run_in_threadpool(trace.stage, "double-check-notes", music, rows_taken=taken)
+
+    # 3. The chords, on the bars there are now.
+    had: dict[int, list[str]] = {}
+    for c in song.analysis.chords:
+        if c.measure is not None:
+            had.setdefault(c.measure, []).append(c.symbol)
+    ours = [len(line) for line in await run_in_threadpool(line_bars, music)]
+    placed = [place_chords([(c.measure, c.symbols) for c in r.chord_symbols], r.bars_per_line, ours) for r in readings]
+    moved = sum(ours) != song.analysis.measures
+    chords, chords_sure = had, song.analysis.chords_aligned if had else None
+    if moved and placed and placed[-1][0]:  # other bars than before: the old numbers no longer say where a chord stands
+        chords, chords_sure = dict(placed[-1][0]), placed[-1][1]
+    if "chords" in want:
+        if len(placed) < 2:
+            unsure.add("chords")
+        elif placed[0][1] and placed[1][1]:
+            chords = recheck.settle_chords(chords, [dict(p[0]) for p in placed[:2]])
+            chords_sure = True
+        else:
+            unsure.add("chords")
+
+    with timed("analysis") as log:
+        a = song.analysis
+        try:
+            result, merged, playback = await run_in_threadpool(analyze, music, sorted(chords.items()) or None, a.titles, a.rotation_applied, a.printed_text,
+                                                               await run_in_threadpool(lambda: len(best.parts_of(music)[1])) == 3, chords_sure, None, True)
+        except Exception as exc:  # noqa: BLE001
+            raise AppError(ErrorCode.ANALYSIS_FAILED, "The music was read but couldn't be analyzed.") from exc
+        kept = [w for w in a.warnings if w not in recheck.ANALYSIS_WARNINGS]
+        result.warnings = list(dict.fromkeys(kept + result.warnings))
+        log.update(measures=result.measures, notes=result.notes, key_signature=result.key_signature, clefs=result.clefs, chords=len(result.chords))
+    after = await run_in_threadpool(recheck.facts, merged, result)
+    before = await run_in_threadpool(recheck.facts, song.musicxml, a) if song.music_signature else None
+    changes = recheck.compare(ticked, before, after, unsure)
+    log_event("double_check_done", changes=[[c["category"], c["changed"], c["text"]] for c in changes], rows_taken=taken, unsure=sorted(unsure))
+    await run_in_threadpool(trace.stage, "shown", merged)
+    signature = sign(result, settings.signing_secret)
+    return RecheckResponse(request_id=request_id_var.get(), analysis=result, signature=signature, musicxml=merged,
+                           music_signature=sign_music(merged, signature, settings.signing_secret), playback=playback, changes=changes, text=recheck.in_words(changes))
+
+
+async def _all_or_stop(jobs: list) -> list:
+    """Runs them side by side. When one fails, or the person stops the check, the others are stopped too."""
+    tasks = [asyncio.create_task(j) for j in jobs]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        for t in tasks:
+            t.cancel()
 
 
 @app.get("/api/stock")
@@ -690,6 +979,7 @@ class ChatRequest(BaseModel):
     signature: str = Field(pattern=r"^[0-9a-f]{64}$")
     history: list[Turn] = Field(default_factory=list, max_length=settings.max_history_turns * 2)
     message: str = Field(min_length=1, max_length=settings.max_message_chars)
+    can_recheck: bool = False  # the browser has the photo of this page, so a double check can be offered
 
     @field_validator("message")
     @classmethod
@@ -734,6 +1024,16 @@ async def chat(req: ChatRequest):
             verdict = await llm.guard(req.message, history)
             log.update(on_topic=verdict.on_topic, reason=verdict.reason, lookup=verdict.lookup, search_query=verdict.search_query[:200])
         log_event("model_output", call="guard", output=_clip(verdict.model_dump_json()))
+        if verdict.reading_wrong and req.can_recheck:
+            parts = [c for c in recheck.CATEGORIES if c in verdict.wrong_parts]
+            log_event("double_check_offered", named=parts, clef_named=verdict.right_clef or None)
+
+            async def offer_check() -> AsyncIterator[str]:
+                yield _sse({"type": "text", "text": recheck.OFFER})
+                yield _sse({"type": "recheck", "options": [{"id": k, "label": v} for k, v in recheck.CATEGORIES.items()], "ticked": parts, "clef": verdict.right_clef})
+                yield _sse({"type": "done"})
+
+            return StreamingResponse(offer_check(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
         if not verdict.on_topic:
             log_event("model_output", call="off_topic_reply", text=OFF_TOPIC_REPLY)
             async def redirect() -> AsyncIterator[str]:
@@ -987,7 +1287,7 @@ class BodyLimit:
         path = scope.get("path", "")
         if scope["method"] not in ("POST", "PUT", "PATCH") or not path.startswith("/api/"):
             return None
-        if path == "/api/analyze":
+        if path in PHOTO_PATHS:
             return int(settings.max_upload_mb * 1024 * 1024) + MULTIPART_OVERHEAD
         return settings.max_request_kb * 1024
 
@@ -1013,7 +1313,7 @@ class BodyLimit:
             return message
 
         async def refuse():
-            if scope["path"] == "/api/analyze":
+            if scope["path"] in PHOTO_PATHS:
                 err = AppError(ErrorCode.IMAGE_TOO_LARGE, f"The image is larger than {settings.max_upload_mb:g} MB.")
             else:
                 err = AppError(ErrorCode.REQUEST_TOO_LARGE, f"That request is larger than {settings.max_request_kb} KB.")

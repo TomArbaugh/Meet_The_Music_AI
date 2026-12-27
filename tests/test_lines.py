@@ -87,7 +87,7 @@ def test_the_lines_left_after_a_drop_can_still_be_matched_to_the_page():
 def test_when_the_page_is_read_again():
     good = lines.fit(page(*[FULL * 4] * 8), "bass")
     assert not lines.needs_second_look(good, [4] * 8, 32)
-    assert not lines.needs_second_look(good, [3] * 6, 18)  # every bar adds up, so it is Claude's count that is wrong
+    assert lines.needs_second_look(good, [3] * 6, 18)  # Claude's count may be the wrong one, but the lines are read too and the best of each is taken
     assert lines.needs_second_look(good, [4] * 7 + [5], 33)  # line for line they agree but for one bar
     assert lines.needs_second_look(good, [4] * 10, 40)  # two lines are missing
     assert "clef" in lines.needs_second_look(lines.fit(page(*[FULL * 4] * 8, clefs={25: "G"}), "bass"), [4] * 8, 32)
