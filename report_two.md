@@ -64,7 +64,7 @@ Percent correct. A dash means there was nothing to grade.
 
 **What you asked for (stage 1 and the photo check)**
 
-1. The photo is checked first. It is straightened, brightened or cropped if needed, or you are asked for a new one. There is a "Read it anyway" button.
+1. The photo is checked first. It is straightened, brightened or cropped if needed, or you are asked for a new one.
 2. When the page is read twice, the better reading is kept.
 3. Bars that aren't on the page are dropped, and chords are matched to their printed line.
 4. If Claude runs out of room on a long page, it is asked again.
@@ -337,7 +337,7 @@ These runs and the answer keys (`grading/keys/`) are not in git, because some of
 - After each stage, run all 14 photos. No photo should score lower than in section 2.
 - Try each fix on saved readings first, and write down its pros and cons.
 - Commit only when asked, on a branch, not on `main`.
-- Never put songs, answer keys or readings in git.
+- Never put songs, answer keys or readings in git. Exception: the stock songs, including their photos (`web/stock/`).
 
 ---
 

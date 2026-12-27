@@ -1,12 +1,12 @@
-"""The double check: a person says the reading is wrong, ticks what looks wrong, and only that is checked again.
+"""The double check: a person asks in the chat to have the page checked again, and only what they named is checked (everything, if they named nothing).
 
-Three kinds of check, from cheap to slow. Only the ones the ticked boxes need are run:
+Three kinds of check, from cheap to slow. Only the ones that are needed are run:
   LOOKS    clefs, key, time signature: Claude looks at the enlarged beginnings of the lines of music (start_pictures). Asked
            three times, and nothing changes unless all three say the same. A clef the person named themselves is taken as said.
   CHORDS   chord symbols: Claude reads the page twice more. A bar's chords change only where both new readings agree.
   REREAD   everything about the notes: the whole photo is read again, and every row is taken from the better of the old and new reading.
 
-What was not ticked stays as it was, except where a changed bar count moves the chords. Nothing here talks to a model; main.py does.
+What was not asked for stays as it was, except where a changed bar count moves the chords. Nothing here talks to a model; main.py does.
 """
 from __future__ import annotations
 
@@ -16,10 +16,11 @@ from dataclasses import dataclass, field
 from music21 import clef, converter, harmony, key, meter, note, stream
 from PIL import Image, ImageDraw, ImageOps
 
-from . import best, layout
+from . import best, changes, layout
 from .analysis import Analysis, normalize_chord_symbol, write_as_is
 from .logging_setup import log_event
-from .songs import RED, _font, staves_on
+from .songs import RED, _font, lines_of, staves_on
+from .validation import to_jpeg_bytes
 
 # The categories a reading is graded on (grading/grade.py), in the words the person sees.
 CATEGORIES = {
@@ -39,7 +40,6 @@ CATEGORIES = {
 LOOKS = {"clefs", "key", "time"}
 REREAD = set(CATEGORIES) - LOOKS - {"chords"}
 
-OFFER = "Sorry about that. Would you like me to double check the page? Tick what looks wrong, and I'll check just that."
 # Warnings analyze() works out afresh; the others say how the photo was read and stay.
 ANALYSIS_WARNINGS = {"Key signature differs between staves", "Key signature changes partway down the page", "Key couldn't be estimated", "Chord symbols not lined up with the bars",
                      "Chat sees only part of this piece", "Several pieces on one page", "Poor reading quality"}
@@ -48,6 +48,10 @@ STAFF_PX = 130  # every staff is drawn this tall, whatever its size on the photo
 LEFT_OF_STAFF, INTO_STAFF, ABOVE = 2.5, 4.0, 0.9  # what is cut out around the start of a staff, in staff heights. A page that curls into its fold starts left of the staff found
 PER_PICTURE = 6
 MOST_STARTS = 18
+TITLE = 0.6  # a "staff" narrower than this share of the others, above them, is a title
+SIGN_WIDTHS = (1250, 1480, 1800)  # a line with a detected change is looked at once in each of these widths, in pixels: Claude can miscount the sharps in a
+#                                  picture of one size every time, and count them right in the same picture a little larger or smaller
+SIGN_AGREE = 2  # this many of the looks must show the sign
 LOOKS_WANTED = 3  # how many times Claude is asked about the beginnings of the lines
 STRAY_ROWS = 0.35  # a key signature that holds for less of a staff than this is a row that was misread
 SURE = 0.7  # the share of the lines that must show the same clef or key
@@ -126,6 +130,67 @@ def printed(lines: list, staves: int, parts: int) -> Printed:
     return Printed(clefs, keys, time)
 
 
+def rows_on(page, rows: int, parts: int, gone: list[int]) -> list[list[tuple[int, int]]] | None:
+    """[row] = (top, bottom) of its staves, for music of `rows` rows of `parts` staves. None when the photo's staves can't be matched to them. A title in a ruled
+    box is found as a staff, so a narrow one on top is left out if there is one too many; so are the lines that were read but hold no music (`gone`, from 0).
+    In a row of several staves one may have been missed: then the rows are told apart by the space between them."""
+    lines = lines_of(page)
+    widths = [max(s.right for s in on) - min(s.left for s in on) for top, bottom in lines if (on := [s for s in page.staves if top <= (s.top + s.bottom) / 2 <= bottom])]
+    usual = sorted(widths)[len(widths) // 2] if widths else 0
+    while len(lines) > rows * parts and widths and widths[0] < TITLE * usual:
+        lines, widths = lines[1:], widths[1:]
+    if parts == 1:
+        if len(lines) == rows + len(gone):
+            lines = [x for i, x in enumerate(lines) if i not in gone]
+        return [[x] for x in lines] if len(lines) == rows else None
+    if len(lines) == rows * parts:
+        return [lines[i:i + parts] for i in range(0, len(lines), parts)]
+    if not rows <= len(lines) < rows * parts:
+        return None
+    middles = [(top + bottom) / 2 for top, bottom in lines]
+    breaks = sorted(sorted(range(1, len(lines)), key=lambda i: middles[i - 1] - middles[i])[:rows - 1])
+    groups = [lines[a:b] for a, b in zip([0, *breaks], [*breaks, len(lines)])]
+    return groups if all(parts - 1 <= len(g) <= parts for g in groups) else None
+
+
+def row_pictures(img: Image.Image, page, rows: list[list[tuple[int, int]]], wanted: list[int], parts: int = 1) -> list[Image.Image]:
+    """Each wanted row by itself, over the whole width of the page. A row with a staff that wasn't found reaches to the rows next to it."""
+    left, right = min(s.left for s in page.staves), max(s.right for s in page.staves)
+    out = []
+    for r in wanted:
+        heights = sorted(bottom - top for top, bottom in rows[r])
+        room = round(ABOVE * heights[len(heights) // 2])
+        top, bottom = rows[r][0][0] - room, rows[r][-1][1] + room
+        if len(rows[r]) < parts:
+            top, bottom = min(top, rows[r - 1][-1][1] if r else 0), max(bottom, rows[r + 1][0][0] if r + 1 < len(rows) else img.height)
+        box = (max(left - room, 0), max(top, 0), min(right + room, img.width), min(bottom, img.height))
+        out.append(ImageOps.autocontrast(img.crop(box).convert("L"), cutoff=1).convert("RGB"))
+    return out
+
+
+def in_sizes(row: Image.Image) -> list[bytes]:
+    """The picture of a row for each of the looks at it."""
+    return [to_jpeg_bytes(row.resize((w, round(row.height * w / row.width)), Image.Resampling.LANCZOS), 2 * max(SIGN_WIDTHS), 88) for w in SIGN_WIDTHS]
+
+
+def printed_signs(times: list, keys: list, clefs: list, starts: list[int], answers: dict[int, list[list]]) -> changes.Page:
+    """Which of the detected changes Claude read as printed. `starts`: the first bar of every row; `answers`: {row: [what is printed on it, for every look]}. A
+    sign counts when SIGN_AGREE looks at a row show it there. One at the start of a row may also stand after the last bar of the row before, as a warning."""
+    def seen(bar: int, there, inside: bool = False) -> bool:
+        row = max(i for i, s in enumerate(starts) if s <= bar)
+        at_start = bar == starts[row] and not inside
+        places = [(row, True), (row - 1, False)] if at_start else [(row, False)]
+        return any(sum(any(s.at_start == start and there(s) for s in look) for look in answers.get(r, [])) >= SIGN_AGREE for r, start in places)
+
+    looked = {r for r, looks in answers.items() if len(looks) >= SIGN_AGREE}
+    row_of = {bar: max(i for i, s in enumerate(starts) if s <= bar) for bar, *_ in clefs}
+    return changes.Page(
+        {(bar, t) for bar, t in times if seen(bar, lambda s: layout.parse_time(s.time) == t)},
+        {(bar, k, n) for bar, k, n in keys if seen(bar, lambda s: s.staff == k + 1 and s.sharps is not None and s.flats is not None and s.sharps - s.flats == n)},
+        {(bar, at, k, c) for bar, at, k, c in clefs if row_of[bar] not in looked or seen(bar, lambda s: s.staff == k + 1 and s.clef == c, at > 0)},
+    )
+
+
 def agreed(answers: list[Printed]) -> Printed:
     """What every answer says, thing by thing. The first reading already weighed two readers, so it takes more than a majority to overrule it."""
     def every(values: list) -> object | None:
@@ -180,8 +245,8 @@ def set_header(xml: str, want: Printed) -> str:
             layout.set_opening_clef(part, want.clefs[i], every_line=len(parts) == 1)
         if i < len(want.keys) and want.keys[i] is not None:
             layout.set_key(part, want.keys[i])
-        if want.time:
-            layout.set_time(part, want.time)
+    if want.time:
+        layout.set_time(parts, want.time)
     return _write(score)
 
 
@@ -191,6 +256,10 @@ def even_keys(xml: str) -> list[int | None]:
     out = []
     for part in parts:
         under = Counter(k.sharps for m in part.getElementsByClass(stream.Measure) if (k := _key_at(m)) is not None)
+        proven = changes.keys(part, None)  # a change that the notes agree with is a real one, however short
+        if len(proven) > 1 and {s for _, s in proven} == set(under):
+            out.append(None)
+            continue
         (most, count), *others = under.most_common() or [(None, 0)]
         out.append(most if others and 1 - count / sum(under.values()) < STRAY_ROWS else None)
     return out
@@ -313,7 +382,7 @@ def _listed(values: list[str]) -> str:
 
 
 def compare(ticked: list[str], old: Facts | None, new: Facts, unsure: set[str]) -> list[dict]:
-    """For every ticked box: whether it changed, and a short sentence about it. `unsure`: what couldn't be made out on the photo. `old` is None for a
+    """For everything that was checked: whether it changed, and a short sentence about it. `unsure`: what couldn't be made out on the photo. `old` is None for a
     song saved before the double check existed: its page was read afresh, and there is nothing to compare with."""
     if old is None:
         return [{**c, "changed": True, "text": c["text"].replace("still ", "now ", 1) if c["text"].startswith("still ") else "read again"} for c in compare(ticked, new, new, set())]

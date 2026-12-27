@@ -81,7 +81,7 @@ Every fix was replayed on the readings saved from earlier runs before it was kep
 
 | Fix | For | Against |
 |---|---|---|
-| Check the photo first | Tilts of 4° or more, dim light and faint pages are put right. A photo that can't be read is sent back before it costs anything. On spoiled copies of *Limehouse Blues*, a page tilted 15° went from 0% to 100% of its notes | Under a second per photo. It can be wrong, so there is a "Read it anyway" button. The fixes run only on a page with that fault, because brightening or cropping every page made some good ones worse |
+| Check the photo first | Tilts of 4° or more, dim light and faint pages are put right. A photo that can't be read is sent back before it costs anything. On spoiled copies of *Limehouse Blues*, a page tilted 15° went from 0% to 100% of its notes | Under a second per photo. The fixes run only on a page with that fault, because brightening or cropping every page made some good ones worse |
 | Keep the better reading | IMG_8213's notes 24% → 89% | IMG_8209 takes 204 seconds instead of 29, for a second reading that is then refused |
 | Drop bars that aren't on the page | *Limehouse Blues* and IMG_8208 have the right number of bars | It relies on Claude's count for each line, so it only removes a bar that is empty, or short and doesn't add up |
 | Place chords by printed line | Chords in the right bar: *Limehouse Blues* 12% → 100%, IMG_8214 12% → 79% | If a line's count is off, chords on that line can still be a bar out. The app says so |

@@ -76,7 +76,7 @@ def test_dynamo_store_adds_atomically_and_reads_back():
 
 
 def test_production_with_the_paid_api_needs_a_cap_and_a_shared_table():
-    good = dict(_env_file=None, env="production", signing_secret="s" * 40, origin_secret="o" * 32, llm_provider="anthropic", embeddings="off", visitor_max_songs=30, visitor_max_usd=0.5)
+    good = dict(_env_file=None, env="production", signing_secret="s" * 40, llm_provider="anthropic", embeddings="off", visitor_max_songs=30, visitor_max_usd=0.5)
     ok = Settings(**good, monthly_budget_usd=9.0, budget_table="t")
     assert ok.llm_provider == "anthropic"
     with pytest.raises(Exception):
@@ -174,3 +174,13 @@ def test_the_visitor_limits_count_the_bedrock_path_too(tmp_path):
             b.check()
     finally:
         visitor_var.reset(token)
+
+
+def test_two_copies_of_the_app_dont_miss_each_others_calls(tmp_path):
+    import subprocess
+    import sys
+    path = tmp_path / "s.json"
+    code = f"from meetthemusic.budget import FileStore\ns = FileStore({str(path)!r})\nfor _ in range(60): s.add('2026-12', 1)"
+    copies = [subprocess.Popen([sys.executable, "-c", code]) for _ in range(3)]
+    assert [c.wait(60) for c in copies] == [0, 0, 0]
+    assert FileStore(str(path)).get("2026-12") == 180

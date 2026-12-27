@@ -26,6 +26,14 @@ class ChordInfo(BaseModel):
     pitches: list[str] = []
 
 
+class Weak(BaseModel):
+    """A category the app was not sure enough of (confidence.py)."""
+    category: str
+    label: str
+    score: float  # the app's own estimate, 0 to 100
+    why: str = ""
+
+
 class Analysis(BaseModel):
     titles: list[str] = []
     printed_text: list[str] = []  # words printed on the page outside the music (title, composer, dates, notes), kept for history questions
@@ -49,6 +57,7 @@ class Analysis(BaseModel):
     lower_staves: list[str] = []  # the staves under the top one (the piano of a solo page, the left hand of a piano page), bar by bar with the beat of each note
     rotation_applied: int = 0
     warnings: list[str] = []
+    turned_down: list[Weak] = []  # why this picture was turned down; empty for a reading that passed. It stays when the person opens it anyway
 
 
 class PlaybackMeasure(BaseModel):

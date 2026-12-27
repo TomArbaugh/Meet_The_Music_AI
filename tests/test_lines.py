@@ -285,33 +285,6 @@ def test_altered_flat_fifth_and_diminished_major_chords():
     assert chord_info("C7alt", 1, key.Key("F"))[0].roman == "V7alt"
 
 
-def _keys_after(changes: dict[int, int], printed: int, rows: int = 5) -> list[int]:
-    """The key signatures left after the page's own (`printed`) is applied to `rows` lines of two bars; `changes`: {bar: sharps}, as homr read them."""
-    from music21 import converter, key
-    from meetthemusic.layout import Layout, apply_layout
-    xml = page(*[FULL * 2] * rows)
-    for bar, sharps in changes.items():
-        head = f'<measure number="{bar}">' + ('<print new-system="yes"/>' if bar % 2 and bar > 1 else "")
-        assert head in xml
-        xml = xml.replace(head, head + f"<attributes><key><fifths>{sharps}</fifths></key></attributes>")
-    out, _ = apply_layout('<?xml version="1.0" encoding="utf-8"?>' + xml, Layout(sharps=printed))
-    return [k.sharps for k in converter.parse(out).recurse().getElementsByClass(key.KeySignature)]
-
-
-def test_a_second_song_on_the_page_keeps_its_own_key():
-    assert _keys_after({1: 1, 5: 0}, printed=1) == [1, 0]
-    assert _keys_after({1: 0, 7: -4}, printed=-4) == [0, -4]  # Claude can name the second one's
-    assert _keys_after({1: 0, 5: 1, 7: 0, 9: -4}, printed=-5, rows=8) == [0, -4]  # one line misread, and Claude off by a flat
-
-
-def test_a_misread_key_still_gives_way_to_the_page():
-    assert _keys_after({1: 0, 3: 1}, printed=1) == [1]  # one line only
-    assert _keys_after({1: 1, 9: 0}, printed=1) == [1]  # the last line only
-    assert _keys_after({1: 1, 6: 0}, printed=1) == [1]  # not at the start of a line
-    assert _keys_after({1: 2, 5: 0}, printed=1) == [1]  # neither is what the page shows
-    assert _keys_after({1: 1, 3: 0, 5: 1}, printed=1) == [1]  # there and back
-
-
 def test_the_headline_key_is_that_of_the_piece_claude_read():
     from meetthemusic.analysis import analyze
     xml = '<?xml version="1.0" encoding="utf-8"?>' + page(*[FULL * 2] * 8)

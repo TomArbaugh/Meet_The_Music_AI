@@ -1,4 +1,4 @@
-"""The double check: the offer in the chat, what is checked for each box, and what the person is told."""
+"""The double check: started by the person in the chat, what is checked, and what they are told."""
 import json
 
 import pytest
@@ -86,35 +86,33 @@ def pitches(xml):
     return [p.nameWithOctave for p in best.parts_of(xml)[1][0].pitches]
 
 
-# --- the offer
+# --- how it starts
 
 
-def offer(monkeypatch, verdict, **extra):
+def ask(monkeypatch, verdict, **extra):
     fake = use(monkeypatch, verdict=TopicVerdict(reason="t", lookup=False, **verdict))
     s = song()
-    r = client.post("/api/chat", json={"analysis": s["analysis"], "signature": s["signature"], "message": "the clef is wrong", **extra})
+    r = client.post("/api/chat", json={"analysis": s["analysis"], "signature": s["signature"], "message": "check the clef again", **extra})
     return fake, [json.loads(x[6:]) for x in r.text.split("\n\n") if x.startswith("data: ")]
 
 
-def test_saying_the_clef_is_wrong_offers_the_boxes_with_the_clef_ticked(monkeypatch):
-    fake, events = offer(monkeypatch, {"on_topic": True, "reading_wrong": True, "wrong_parts": ["clefs", "nonsense"], "right_clef": "bass"}, can_recheck=True)
-    box = next(e for e in events if e["type"] == "recheck")
-    assert len(box["options"]) == 12 and box["ticked"] == ["clefs"] and box["clef"] == "bass"
-    assert "double check" in events[0]["text"] and events[-1] == {"type": "done"} and fake.calls == []
+def test_asking_for_a_check_starts_it_for_what_they_named(monkeypatch):
+    fake, events = ask(monkeypatch, {"on_topic": True, "check_again": True, "wrong_parts": ["clefs", "nonsense"], "right_clef": "bass"}, can_recheck=True)
+    assert events == [{"type": "recheck", "checks": ["clefs"], "clef": "bass"}, {"type": "done"}] and fake.calls == []
 
 
-def test_the_offer_comes_even_when_the_message_is_taken_for_off_topic(monkeypatch):
-    _, events = offer(monkeypatch, {"on_topic": False, "reading_wrong": True}, can_recheck=True)
-    assert [e for e in events if e["type"] == "recheck"][0]["ticked"] == []
+def test_naming_nothing_checks_everything(monkeypatch):
+    _, events = ask(monkeypatch, {"on_topic": False, "check_again": True}, can_recheck=True)
+    assert events[0]["checks"] == list(recheck.CATEGORIES)
 
 
-@pytest.mark.parametrize("wrong, can", [(True, False), (False, True)])
-def test_no_offer_without_a_photo_or_a_complaint(monkeypatch, wrong, can):
-    fake, events = offer(monkeypatch, {"on_topic": True, "reading_wrong": wrong}, can_recheck=can)
+@pytest.mark.parametrize("asked, can", [(True, False), (False, True)])
+def test_no_check_without_a_photo_or_a_request(monkeypatch, asked, can):
+    fake, events = ask(monkeypatch, {"on_topic": True, "check_again": asked}, can_recheck=can)
     assert not [e for e in events if e["type"] == "recheck"] and fake.calls == ["chat"]
 
 
-def test_the_boxes_are_the_categories_a_reading_is_graded_on():
+def test_what_can_be_checked_is_the_categories_a_reading_is_graded_on():
     assert len(recheck.CATEGORIES) == 12 and recheck.LOOKS | recheck.REREAD | {"chords"} == set(recheck.CATEGORIES)
 
 

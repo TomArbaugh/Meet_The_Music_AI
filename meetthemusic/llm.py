@@ -27,7 +27,7 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
-from .prompts import CHAT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, FIRST_SONG_PROMPT, LINE_STARTS_PROMPT, ORIENTATION_PROMPT, PLAY_TOOL, SOGGY_TOOL, VISION_PROMPT, guard_input
+from .prompts import CHAT_SYSTEM, EDIT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, FIRST_SONG_PROMPT, LINE_STARTS_PROMPT, ROW_SIGNS_PROMPT, ORIENTATION_PROMPT, PLAY_TOOL, SOGGY_TOOL, VISION_PROMPT, guard_input
 from .soggynotes import home_major_of, part_of_bar
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
@@ -80,6 +80,24 @@ class LineStart(BaseModel):
 
 class LineStarts(BaseModel):
     lines: list[LineStart]
+
+
+class PrintedSign(BaseModel):
+    staff: int
+    at_start: bool
+    clef: Literal["treble", "bass", "alto", "tenor"] | None
+    sharps: int | None
+    flats: int | None
+    time: str | None
+
+
+class RowSigns(BaseModel):
+    picture: int
+    signs: list[PrintedSign]
+
+
+class RowsSigns(BaseModel):
+    rows: list[RowSigns]
 
 
 class VisionLine(BaseModel):
@@ -144,9 +162,11 @@ class TopicVerdict(BaseModel):
     soggy_together: bool = False
     soggy_from_piece: bool = False  # the modes are to be found in the uploaded music, not named by the person
     part_of_bar: bool = False  # they want to hear something in the uploaded music that is shorter than a bar
-    reading_wrong: bool = False  # they say the app misread their page: a double check is offered
+    edit_request: bool = False  # they say what the reading should have instead: that is changed
+    check_again: bool = False  # they ask the app to check or read the page again
     wrong_parts: list[str] = Field(default_factory=list)  # what they say is wrong, as recheck.CATEGORIES names it
     right_clef: Literal["", "treble", "bass", "alto", "tenor"] = ""  # the clef they say the page has
+    open_anyway: bool = False  # their photo was turned down and they want to use it all the same
 
 
 class ChatTurn(BaseModel):
@@ -323,6 +343,29 @@ class LLM:
             raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude couldn't read the beginnings of the lines.")
         return message.parsed_output.lines
 
+    async def row_signs(self, jpegs: list[bytes], staves: int) -> list[RowSigns]:
+        """The key and time signatures printed on these lines of music, one picture each. It isn't told what the note reader has there."""
+        self.budget.check()
+        model = self.s.vision_model
+        started = time.perf_counter()
+        images = [{"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": base64.standard_b64encode(j).decode("ascii")}} for j in jpegs]
+        try:
+            message = await self.client.with_options(timeout=LINE_STARTS_TIMEOUT_S, max_retries=1).beta.messages.parse(
+                model=self.model_id(model),
+                max_tokens=6000,
+                output_config={"effort": "medium"},
+                output_format=RowsSigns,
+                messages=[{"role": "user", "content": [*images, {"type": "text", "text": ROW_SIGNS_PROMPT % {"staves": "one staff" if staves == 1 else f"{staves} staves"}}]}],
+                **self._fallback_kwargs(model),
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise map_llm_error(exc) from exc
+        self._log_usage("row_signs", model, message, started)
+        self._check_refusal(message)
+        if message.parsed_output is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude couldn't read the signs on the lines.")
+        return message.parsed_output.rows
+
     async def vision(self, jpeg: bytes) -> VisionReading:
         """The page as Claude reads it. A dense page can use up the reply on thinking before any of the answer is written. It is then asked
         again with less thinking and more room, and if that is cut off too, the lines that did arrive are used."""
@@ -385,6 +428,23 @@ class LLM:
         if message.stop_reason == "refusal" or message.parsed_output is None:
             # The classifier declining to judge is itself a strong off-topic signal.
             return TopicVerdict(on_topic=False, reason="classifier declined")
+        return message.parsed_output
+
+    async def edits(self, request: str) -> "EditPlan":
+        """What the person asked to have changed in the reading (edits.py), as a list of edits."""
+        from .edits import EditPlan
+        self.budget.check()
+        model = self.s.chat_model
+        started = time.perf_counter()
+        try:
+            message = await self.client.messages.parse(model=self.model_id(model), max_tokens=6000, system=EDIT_SYSTEM, output_config={"effort": "medium"},
+                                                       output_format=EditPlan, messages=[{"role": "user", "content": request}])
+        except Exception as exc:  # noqa: BLE001
+            raise map_llm_error(exc) from exc
+        self._log_usage("edits", model, message, started)
+        self._check_refusal(message)
+        if message.parsed_output is None:
+            raise AppError(ErrorCode.MODEL_UNAVAILABLE, "Claude couldn't work out the change.")
         return message.parsed_output
 
     async def chat(self, analysis: Analysis, history: list[ChatTurn], message: str, library: str = "",

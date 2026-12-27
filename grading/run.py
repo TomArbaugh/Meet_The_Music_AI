@@ -41,12 +41,13 @@ def main() -> None:
         started = time.time()
         r = client.post("/api/analyze", data={"stream": "true"}, files={"image": (photo.name, photo.read_bytes(), "image/heic" if photo.suffix.lower() == ".heic" else None)})
         body = json.loads(r.text.strip().splitlines()[-1])  # as the page asks for it: progress lines, then the answer, within three minutes
-        body = body.get("result", body)
+        turned_down = "reading" in body  # under 90 in some category: the reading comes along with the refusal, and is graded all the same
+        body = body.get("result") or body.get("reading") or body
         body.pop("preview_jpeg", None)
-        body["grading"] = {"photo": photo.name, "status": r.status_code, "seconds": round(time.time() - started, 1)}
+        body["grading"] = {"photo": photo.name, "status": r.status_code, "turned_down": turned_down, "seconds": round(time.time() - started, 1)}
         (out / f"{slug(photo)}.json").write_text(json.dumps(body), encoding="utf-8")
         a = body.get("analysis", {})
-        return f"DONE {slug(photo)}: {r.status_code} in {body['grading']['seconds']} s, {a.get('measures')} bars, {a.get('notes')} notes, {a.get('key_signature')}, {a.get('time_signatures')}, {len(a.get('chords', []))} chords {body.get('error', '')}"
+        return f"DONE {slug(photo)}: {r.status_code} in {body['grading']['seconds']} s, {a.get('measures')} bars, {a.get('notes')} notes, {a.get('key_signature')}, {a.get('time_signatures')}, {len(a.get('chords', []))} chords {body.get('error', '')}{'TURNED DOWN: ' + ', '.join(w['category'] + ' ' + str(w['score']) for w in a['turned_down']) if turned_down else ''}"
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         for line in pool.map(read, photos):

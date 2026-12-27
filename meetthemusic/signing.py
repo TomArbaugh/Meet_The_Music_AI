@@ -17,6 +17,8 @@ def _canonical(analysis: Analysis) -> bytes:
     data = analysis.model_dump(mode="json")
     if not data["lower_staves"]:
         del data["lower_staves"]  # songs saved before this field existed keep their signature
+    if not data["turned_down"]:
+        del data["turned_down"]
     return json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
 
 

@@ -70,6 +70,7 @@ class AppError(Exception):
         self.code = code
         self.message = message
         self.details = details or {}
+        self.extra: dict[str, Any] = {}  # goes to the browser next to the error, and not to the log
 
     @property
     def status(self) -> int:
@@ -82,4 +83,4 @@ class AppError(Exception):
         details = {k: v for k, v in self.details.items() if k not in INTERNAL_DETAILS} if public else self.details
         if details:
             body["details"] = details
-        return {"error": body}
+        return {"error": body, **self.extra}

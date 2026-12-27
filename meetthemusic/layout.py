@@ -5,7 +5,7 @@ The note reader (homr) reads the notes. Where the two disagree about the layout,
 
 - clef: every note was decoded under the clef homr guessed, so its position on the staff is right and its name is not. Each note is
   moved by the difference between the two clefs, then the clef is replaced.
-- key signature: replaced. The notes are not touched.
+- key signature: replaced. The notes are not touched. A change partway stays if the notes agree with it (changes.py); so does one of the time signature.
 - time signature: the one the bars add up to (fitting_time), Claude's when it fits as well as any. Note lengths are not touched.
 """
 from __future__ import annotations
@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from music21 import clef, converter, key, meter, pitch, stream
 from music21 import layout as music21_layout
 from music21.musicxml.m21ToXml import GeneralObjectExporter
+
+from . import changes
 
 CLEFS = {"treble": clef.TrebleClef, "bass": clef.BassClef, "alto": clef.AltoClef, "tenor": clef.TenorClef}
 _STEPS = "CDEFGAB"
@@ -89,8 +91,7 @@ def fitting_time(xml: str, said: tuple[int, int] | None) -> tuple[int, int] | No
     return best
 
 
-def _clef_name(c: clef.Clef) -> str:
-    return {"G": "treble", "F": "bass", "C": "alto" if getattr(c, "line", 3) == 3 else "tenor"}.get(c.sign, c.sign)
+_clef_name = changes.clef_name
 
 
 def closing_clef(xml: str) -> str | None:
@@ -112,40 +113,14 @@ def _move(p, steps: int) -> None:
     p.octave = (dnn - 1) // 7  # the sharp or flat stays on the note
 
 
-def _two_keys(measures: list[stream.Measure], sharps: int) -> list[tuple[int, int]] | None:
-    """[(bar counted from 0, sharps), ...] for a page with a second key signature partway down, such as another song under the first; None if
-    it has one key. A signature misread on a single line doesn't count: each key must hold for two lines or more, and be read at the start of a
-    line. If neither is the one Claude read from the page (`sharps`), both must hold for three."""
-    lines: list[tuple[int, int]] = []  # (first bar, the signature it is under)
-    now = None
-    for i, m in enumerate(measures):
-        starts = i == 0 or any(s.isNew for s in m.getElementsByClass(music21_layout.SystemLayout))
-        read = [k.sharps for k in m.getElementsByClass(key.KeySignature)]
-        if read and not starts and read[-1] != now:
-            return None
-        now = read[-1] if read else now
-        if starts:
-            lines.append((i, now))
-    signs = [s for _, s in lines]
-    for i in range(1, len(signs) - 1):
-        if signs[i - 1] == signs[i + 1]:
-            signs[i] = signs[i - 1]
-    changes = [i for i in range(1, len(signs)) if signs[i] != signs[i - 1]]
-    if len(changes) != 1 or None in signs:
-        return None
-    at = changes[0]
-    if min(at, len(signs) - at) < (2 if sharps in signs else 3):
-        return None
-    return [(0, signs[0]), (lines[at][0], signs[-1])]
-
-
-def apply_layout(xml: str, layout: Layout) -> tuple[str, list[str]]:
-    """(the music with the layout applied, a plain-words note for each thing that was changed)."""
+def apply_layout(xml: str, layout: Layout, page: changes.Page | None = None) -> tuple[str, list[str]]:
+    """(the music with the layout applied, a plain-words note for each thing that was changed). `page`: the changes partway that are printed."""
     if layout.clef is None and layout.sharps is None and layout.time is None:
         return xml, []
     score = converter.parse(xml)
     notes_made: list[str] = []
-    for part in (score.parts if hasattr(score, "parts") and len(score.parts) else [score]):
+    parts = list(score.parts) if hasattr(score, "parts") and len(score.parts) else [score]
+    for part in parts:
         measures = list(part.getElementsByClass(stream.Measure))
         if not measures:
             continue
@@ -172,26 +147,101 @@ def apply_layout(xml: str, layout: Layout) -> tuple[str, list[str]]:
                 notes_made.append(f"clef: the note reader had {_clef_name(opening)} at the start, the page has {layout.clef}"
                                   + (f" ({moved} notes moved to match)" if moved else ""))
 
-        if layout.time is not None:
-            old = {t.ratioString for t in part.recurse().getElementsByClass(meter.TimeSignature)}
-            want_t = meter.TimeSignature(f"{layout.time[0]}/{layout.time[1]}")
-            for t in list(part.recurse().getElementsByClass(meter.TimeSignature)):
-                t.activeSite.remove(t)
-            first.insert(0, want_t)
-            if old != {want_t.ratioString}:
-                notes_made.append(f"time signature: the note reader had {' and '.join(sorted(old)) or 'none'}, the page has {want_t.ratioString}")
-
-        if layout.sharps is not None:
-            old_sigs = {k.sharps for k in part.recurse().getElementsByClass(key.KeySignature)}
-            keys = _two_keys(measures, layout.sharps) or [(0, layout.sharps)]
-            for k in list(part.recurse().getElementsByClass(key.KeySignature)):
-                k.activeSite.remove(k)
-            for bar, sharps in keys:
-                measures[bar].insert(0, key.KeySignature(sharps))
-            if old_sigs != {s for _, s in keys}:
-                notes_made.append(f"key signature: the note reader had {' and '.join(_key_text(s) for s in sorted(old_sigs)) or 'none'}, "
-                                  f"the page has {' and then '.join(_key_text(s) for _, s in keys)}")
+    notes_made += _apply_signatures(parts, layout.sharps, layout.time, page)
     return GeneralObjectExporter(score).parse().decode("utf-8"), notes_made
+
+
+def _apply_signatures(parts: list, sharps: int | None, time: tuple[int, int] | None, page: changes.Page | None) -> list[str]:
+    """Puts the page's key and time signature on the staves, with the changes partway that the notes agree with (changes.py) and no others."""
+    said: list[str] = []
+    if time is not None:
+        old = {t.ratioString for part in parts for t in part.recurse().getElementsByClass(meter.TimeSignature)}
+        new = changes.times(parts, time, page)
+        changes.write_times(parts, new)
+        names = [f"{a}/{b}" for _, (a, b) in new]
+        if old != set(names):
+            said.append(f"time signature: the note reader had {' and '.join(sorted(old)) or 'none'}, the page has {' and then '.join(names)}")
+    if sharps is not None:
+        for staff, part in enumerate(parts):
+            old_keys = {k.sharps for k in part.recurse().getElementsByClass(key.KeySignature)}
+            now = changes.keys(part, sharps, page, staff)
+            changes.write_keys(part, now)
+            if old_keys != {s for _, s in now}:
+                said.append(f"key signature: the note reader had {' and '.join(_key_text(s) for s in sorted(old_keys)) or 'none'}, "
+                            f"the page has {' and then '.join(_key_text(s) for _, s in now)}")
+    return said
+
+
+def drop_unproven_changes(xml: str, page: changes.Page | None = None) -> tuple[str, dict]:
+    """(the music without the changes of key or time that the notes don't agree with, what was kept and what was dropped). For the signatures that
+    apply_layout had nothing to say about, such as the keys of a page with several staves."""
+    score = converter.parse(xml)
+    parts = list(score.parts) if hasattr(score, "parts") and len(score.parts) else [score]
+
+    def written(part: stream.Stream, kind: type, value) -> list:
+        """[(bar, signature)] where it really changes; the same one written again is no change."""
+        out: list = []
+        for i, m in enumerate(part.getElementsByClass(stream.Measure)):
+            for s in m.getElementsByClass(kind):
+                if not out or out[-1][1] != value(s):
+                    out.append((i + (s.offset > 0), value(s)))
+        return out
+
+    dropped: list[str] = []
+    altered = False
+    had = [written(p, meter.TimeSignature, lambda t: (t.numerator, t.denominator)) for p in parts]
+    times = changes.times(parts, None, page)
+    if times and any(h != times for h in had):
+        altered = True
+        dropped += [f"{a}/{b} at bar {i + 1}" for i, (a, b) in sorted({x for h in had for x in h} - set(times))]
+        changes.write_times(parts, times)
+    kept_keys = []
+    for k, part in enumerate(parts):
+        had_keys, keys = written(part, key.KeySignature, lambda s: s.sharps), changes.keys(part, None, page, k)
+        kept_keys.append(keys)
+        if keys and had_keys != keys:
+            altered = True
+            dropped += [f"{_key_text(s)} at bar {i + 1} of staff {k + 1}" for i, s in had_keys if (i, s) not in keys]
+            changes.write_keys(part, keys)
+    kept = {"times": [[i + 1, f"{a}/{b}"] for i, (a, b) in times], "keys": [[[i + 1, s] for i, s in ks] for ks in kept_keys], "dropped": dropped}
+    if not altered:
+        return xml, kept
+    exporter = GeneralObjectExporter(score)
+    exporter.makeNotation = False  # every bar as it is
+    return exporter.parse().decode("utf-8"), kept
+
+
+def drop_unprinted_clefs(xml: str, page: changes.Page) -> tuple[str, list[str]]:
+    """(the music without the changes of clef that Claude didn't see on the photo, what was dropped). The notes under one keep their place on the staff, so
+    they get the names they have under the clef before it."""
+    if page.clefs is None:
+        return xml, []
+    score = converter.parse(xml)
+    parts = list(score.parts) if hasattr(score, "parts") and len(score.parts) else [score]
+    dropped, moves, gone = [], [], []
+    for k, part in enumerate(parts):
+        now = None
+        under: dict[int, list] = {}
+        for n in part.recurse().notes:
+            if (c := n.getContextByClass(clef.Clef)) is not None:
+                under.setdefault(id(c), []).append(n)
+        for i, at, c in changes.clefs_of(part):
+            name = _clef_name(c)
+            if now is None or name == _clef_name(now) or name not in CLEFS or (i, at, k, name) in page.clefs:
+                now = c
+                continue
+            moves += [(p, now.lowestLine - c.lowestLine) for n in under.get(id(c), []) for p in n.pitches]
+            gone.append(c)
+            dropped.append(f"{name} clef at bar {i + 1} of staff {k + 1}")
+    if not gone:
+        return xml, []
+    for p, steps in moves:
+        _move(p, steps)
+    for c in gone:
+        c.activeSite.remove(c)
+    exporter = GeneralObjectExporter(score)
+    exporter.makeNotation = False
+    return exporter.parse().decode("utf-8"), dropped
 
 
 # --- Used by the double check (recheck.py), one staff at a time ---------------------------------------------------------------------
@@ -231,41 +281,32 @@ def set_opening_clef(part: stream.Part, name: str, every_line: bool = False) -> 
     return True
 
 
-def _altered(sharps: int) -> dict[str, int]:
-    return dict.fromkeys("FCGDAEB"[:sharps], 1) if sharps > 0 else dict.fromkeys("BEADGCF"[:-sharps], -1) if sharps < 0 else {}
-
-
 def set_key(part: stream.Part, sharps: int) -> bool:
-    """One key signature for the whole staff. A note that only had what the old signature gave it gets what the new one gives; a note with a
-    sharp, flat or natural of its own keeps it."""
+    """The key signature of a staff. A note that only had what the old signature gave it gets what the new one gives; a note with a sharp, flat or natural
+    of its own keeps it. Changes partway that the notes agree with stay, and so does the opening key when `sharps` is one that the staff changes to."""
     signs = list(part.recurse().getElementsByClass(key.KeySignature))
     if signs and all(k.sharps == sharps for k in signs):
         return False
-    now = _altered(sharps)
-    changes = []
-    for n in part.recurse().notes:
-        sign = n.getContextByClass(key.KeySignature)
-        was = _altered(sign.sharps if sign is not None else 0)
-        for p in n.pitches:
-            before, after = was.get(p.step, 0), now.get(p.step, 0)
-            alter = p.accidental.alter if p.accidental is not None else 0
-            own = alter == 0 and p.accidental is not None and p.accidental.displayStatus is True  # a printed natural
-            if before != after and alter == before and not own:
-                changes.append((p, after))
-    for p, after in changes:
+    own_keys = changes.keys(part, None)
+    want = own_keys if len(own_keys) > 1 and sharps in [s for _, s in own_keys] else changes.keys(part, sharps)
+    moves = []
+    for i, m in enumerate(part.getElementsByClass(stream.Measure)):
+        now = changes.altered([s for at, s in want if at <= i][-1])
+        for n in m.recurse().notes:
+            sign = n.getContextByClass(key.KeySignature)
+            was = changes.altered(sign.sharps if sign is not None else 0)
+            for p in n.pitches:
+                before, after = was.get(p.step, 0), now.get(p.step, 0)
+                alter = p.accidental.alter if p.accidental is not None else 0
+                own = alter == 0 and p.accidental is not None and p.accidental.displayStatus is True  # a printed natural
+                if before != after and alter == before and not own:
+                    moves.append((p, after))
+    for p, after in moves:
         p.accidental = pitch.Accidental(after) if after else None
-    for k in signs:
-        k.activeSite.remove(k)
-    first = next(iter(part.getElementsByClass(stream.Measure)), None)
-    if first is not None:
-        first.insert(0, key.KeySignature(sharps))
+    changes.write_keys(part, want)
     return True
 
 
-def set_time(part: stream.Part, time: tuple[int, int]) -> None:
-    """One time signature for the whole staff. The note lengths are not touched."""
-    for t in list(part.recurse().getElementsByClass(meter.TimeSignature)):
-        t.activeSite.remove(t)
-    first = next(iter(part.getElementsByClass(stream.Measure)), None)
-    if first is not None:
-        first.insert(0, meter.TimeSignature(f"{time[0]}/{time[1]}"))
+def set_time(parts: list, time: tuple[int, int]) -> None:
+    """The time signature of the music, with the changes partway that the bars agree with. The note lengths are not touched."""
+    changes.write_times(parts, changes.times(parts, time))

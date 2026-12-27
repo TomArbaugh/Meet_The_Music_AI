@@ -33,7 +33,7 @@ from music21 import converter, layout, stream
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 from PIL import Image, ImageOps
 
-from . import cuts, omr, pagecheck, progress, retries, trace
+from . import changes, cuts, omr, pagecheck, progress, retries, trace
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .layout import Layout, apply_layout, closing_clef
@@ -470,6 +470,11 @@ def refill_short_bars(xml: str, img: Image.Image, settings: Settings, bar_beats:
     lines = _lines(parts[0])
     first = lines[0][0] if lines else None
     short = {i: [k for k, m in enumerate(line) if m is not first and _filled(m) < bar_beats - 1e-6 and len(m.notes) and not m.voices] for i, line in enumerate(lines)}
+    # A bar that fits the time signature it changed to is not short. (Claude hasn't been asked yet; at the start of a line the note reader alone proves nothing.)
+    at_starts = {id(line[0]) for line in lines}
+    changed, all_bars = changes.times(parts, (bar_beats, 4), changes.Page({x for x in changes.detected(parts, (bar_beats, 4), None)[0] if id([m for line in lines for m in line][x[0]]) not in at_starts})), [m for line in lines for m in line]
+    now = {id(m): [t for at, t in changed if at <= i][-1] for i, m in enumerate(all_bars)}
+    short = {i: [k for k in bars if abs(_filled(lines[i][k]) - now[id(lines[i][k])][0] * 4 / now[id(lines[i][k])][1]) > 1e-6] for i, bars in short.items()}
     short = {i: bars for i, bars in short.items() if bars}
     numbers_short = [lines[i][k].number for i, bars in short.items() for k in bars]
     if not short or len(short) > MAX_LINES_REREAD:

@@ -236,29 +236,22 @@ Before:
 - [ ] Add the production address to Soggy Notes' `VITE_ALLOWED_PARENT_ORIGINS`.
 
 After:
-- [ ] **Audit finding 8: check that a visitor can't fake their address.** The per-visitor limits and the rate limit use the
-      `CloudFront-Viewer-Address` header. Send a request to the site with your own `CloudFront-Viewer-Address: 1.2.3.4:1`
-      header and look in the logs (`http_request`, field `client`) to see that it is the real address, not the fake one.
-      If it is the fake one, switch the app to the standard `X-Forwarded-For` header (last entry) instead.
+- [ ] **Run `python3 deploy/check_live.py https://<address>`.** It checks audit finding 8 (a visitor can't fake their address), that the function
+      refuses everyone but CloudFront, the body fingerprints and the security headers. Every line should say `ok`.
+      Since 2026-12-27 the address comes from our own CloudFront function (`x-viewer-ip`), because AWS's docs don't say what happens to a
+      `CloudFront-Viewer-Address` header sent by a visitor.
 - [ ] Confirm photos over about 5 MB are shrunk by the browser or refused cleanly (Lambda refuses bodies over 6 MB).
 - [ ] Try the limits with a throwaway browser: 30 songs, then the message; $0.50 of chat, then the message.
 - [ ] Check the Anthropic Console shows the same spend the app's own count says.
 
-## 7. Later: replace the shared origin secret with CloudFront signing (OAC)
+## 7. CloudFront signing instead of a shared secret (built 2026-12-27, not yet run on AWS)
 
-Why: today CloudFront sends a shared secret (`x-origin-secret`) that must sit in plain text in the distribution settings. Anyone
-with CloudFront read access can see it, and with it could call the function directly and fake visitor addresses. With Origin
-Access Control (OAC) CloudFront signs each request with AWS IAM instead, so there is no shared value to leak.
+CloudFront signs each request to the function with Origin Access Control, and Lambda (`AuthType: AWS_IAM`) refuses all others. The shared
+`x-origin-secret` is gone. The browser sends `x-amz-content-sha256` with every POST, because Lambda takes no unsigned bodies.
+AWS accepted the template's syntax; nothing has been deployed.
 
-Do this once the app has real traffic or after the first deploy is stable. Checked in AWS's docs on 2026-12-22.
-
-- [ ] Template: set the function URL `AuthType` to `AWS_IAM` (not `NONE`); remove `UrlInvoke` (the public-principal permission).
-- [ ] Template: add `AWS::CloudFront::OriginAccessControl` (`OriginAccessControlOriginType: lambda`, `SigningBehavior: always`, `SigningProtocol: sigv4`) and attach it to the origin.
-- [ ] Template: add two `AWS::Lambda::Permission` resources for principal `cloudfront.amazonaws.com`, scoped by `SourceArn` to this distribution: `lambda:InvokeFunctionUrl` and `lambda:InvokeFunction`. (Circular reference to sort out: the distribution needs the function URL, the permission needs the distribution's ARN. Permissions go in after the distribution.)
-- [ ] **Big catch:** for POST and PUT, CloudFront requires the browser to send `x-amz-content-sha256` (the SHA-256 of the request body). Lambda doesn't accept unsigned payloads. So `web/app.js` must hash every upload and chat body (`crypto.subtle`; the hash for photos is already computed for dedupe, but the shrunk file must be hashed, not the original) and send the header. Streaming responses should still work; test it.
-- [ ] Remove `MT_ORIGIN_SECRET`, the `OriginSecret` stack parameter, the `origin-secret` parameter in `deploy.sh` and the secret check in `main.py` (or keep it as a second layer).
-- [ ] Verify: a direct request to the function URL (no signing) is refused with 403; the site works through CloudFront for GET, upload and streamed chat; the audit-8 address check (section 6) still passes.
-- [ ] Keep the origin-secret setup as the fallback if hashing request bodies turns out to be a problem.
+- [ ] After the first deploy: `deploy/check_live.py`, then upload a photo, chat, and run a double check on the live site (streamed replies through a signed origin).
+- [ ] If uploads fail with 403, look first at `x-amz-content-sha256`: AWS's docs say the browser must send it, but not whether the origin request policy must list it. Ours does.
 
 ## 8. Score viewer served by us (done 2026-12-22)
 
@@ -271,8 +264,7 @@ version), update `index.html` and the pinned hash in `tests/test_hardening.py`.
 ## 9. Notes from 2026-12-22
 
 - **Soggy Notes pop-up in development:** its dev server (Vite) sends `/api` calls to a Java backend on port 8080 (`ScaleServer`). When that isn't running, Vite answers 500 and the scales and harmonies don't load. Start the backend from the Soggy Notes project (see its Readme) before testing the pop-up locally. In production it needs its own deployment (`VITE_API_URL`).
-- **The photos in `music for app/` are not public domain** (modern editions: *Here's That Rainy Day* 1953 and *High Society* in a fake-book edition, a bass-tab page, a double-bass method with Japanese text, *Red Sails in the Sunset* 1935). Even where the tune is old (Verdi, Simandl), the printed edition adds fingerings, bowings and translations. Don't ship them.
-- [ ] Idea, needs the owner's OK to download: add real page *photos or scans* as stock from clearly public-domain scans (Wikimedia Commons, IMSLP), so the photo reader can be demoed too.
+- **The photos in `music for app/` are not public domain** (modern editions: *Here's That Rainy Day* 1953 and *High Society* in a fake-book edition, a bass-tab page, a double-bass method with Japanese text, *Red Sails in the Sunset* 1935). Even where the tune is old (Verdi, Simandl), the printed edition adds fingerings, bowings and translations. Don't ship them. Two later photos are in stock by the owner's decision (2026-12-27): *Can't Help Lovin' Dat Man* (1927; the page's only notice is from 1927) and *Limehouse Blues* (1922; the page is marked © 2004 Hal Leonard).
 
 ## Sources
 

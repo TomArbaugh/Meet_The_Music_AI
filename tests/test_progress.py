@@ -84,7 +84,7 @@ def _lines(r):
 
 
 def test_the_page_hears_from_the_server_until_the_result(monkeypatch):
-    song = TestClient(main.app).get("/api/stock/twinkle").json()
+    song = TestClient(main.app).get("/api/stock/frere-jacques").json()
 
     async def read(data, anyway):
         await asyncio.sleep(0.3)
