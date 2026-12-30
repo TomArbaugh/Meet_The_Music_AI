@@ -80,7 +80,7 @@ A person can have the reading changed by saying what it should be ("bar 30 ends 
 
 When someone asks in the chat to have the page checked or read again, the app does that. It is never offered. If they named something, only that is checked; otherwise all 12 things a reading is graded on (`meetthemusic/recheck.py`, `POST /api/recheck`), on the copy of the page the browser kept:
 
-- **Clefs, key, time signature:** Claude looks three times at the enlarged beginnings of the lines. Something changes only when all three answers agree. A clef the person names ("it should be bass") is taken as said on a page with one staff to a row. Notes under a clef that was wrong are renamed to match. About 10 seconds.
+- **Clefs, key, time signature:** Claude looks three times at the enlarged beginnings of the lines. A time signature counts only on the first line that shows a clef, so a page number beside the title isn't taken for one. Something changes only when all three answers agree. A clef the person names ("it should be bass") is taken as said on a page with one staff to a row. Notes under a clef that was wrong are renamed to match. About 10 seconds.
 - **Chords:** Claude reads the page twice more. A bar's chords change only where both new readings agree.
 - **Everything else:** the whole photo is read again, and a row is replaced only when the new reading of it is clearly better (more bars add up, or the old one had lost many notes). This takes as long as a new photo, has the same three-minute limit, and counts as one of the visitor's 30 songs.
 

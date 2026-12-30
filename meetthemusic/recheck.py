@@ -115,8 +115,9 @@ def printed(lines: list, staves: int, parts: int) -> Printed:
     if not by_number or parts < 1:
         return Printed()
     parts = parts if staves % parts == 0 else 0  # a staff was missed: which part a line belongs to can't be told
-    # a heading can be taken for the first staff, so it is the first line that shows a clef or a time signature that counts
-    opening = next((by_number[n] for n in sorted(by_number) if by_number[n].clef or by_number[n].time), None)
+    # The time signature is printed after the first clef, so the first line that shows a clef is the one that counts. The empty staff behind a title can be
+    # taken for the first line, and the page number beside it for a time signature ("244" was read as 2/4). With no clef anywhere, no time was seen.
+    opening = next((by_number[n] for n in sorted(by_number) if by_number[n].clef), None)
     time = layout.parse_time(opening.time) if opening else None
     if not parts:
         return Printed(time=time)

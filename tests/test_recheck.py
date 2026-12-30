@@ -302,3 +302,20 @@ def test_nothing_ticked_is_refused(monkeypatch, checks):
 def test_a_song_that_is_not_a_song_is_refused(monkeypatch):
     use(monkeypatch)
     assert check({"analysis": {}}, "clefs")["error"]["code"] == "INVALID_REQUEST"
+
+
+def test_a_page_number_beside_the_title_is_not_the_time_signature():
+    """Limehouse Blues: the empty staff behind the title was line 1, and the page number 244 next to it was read as 2/4."""
+    title = LineStart(line=1, clef=None, sharps=0, flats=0, time="2/4")
+    music = [LineStart(line=i, clef="bass" if i == 2 else None, sharps=0, flats=4 if i == 2 else 0, time="4/4" if i == 2 else None) for i in range(2, 10)]
+    seen = recheck.printed([title, *music], 9, 1)
+    assert seen.time == (4, 4) and seen.keys == (-4,) and seen.clefs == ("bass",)
+    # with a staff missed on a page of several staves to a row, too
+    assert recheck.printed([title, *music], 9, 2).time == (4, 4)
+
+
+def test_a_time_signature_on_a_line_without_a_clef_is_not_believed():
+    assert recheck.printed([LineStart(line=1, clef=None, sharps=0, flats=0, time="2/4")], 1, 1).time is None
+    # nor is one further down looked for once the first clef shows none
+    lines = [LineStart(line=1, clef="treble", sharps=0, flats=0, time=None), LineStart(line=2, clef="treble", sharps=0, flats=0, time="3/4")]
+    assert recheck.printed(lines, 2, 1).time is None
