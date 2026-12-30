@@ -744,3 +744,10 @@ def test_www_is_sent_on_to_the_address_without_it():
     assert query["statusCode"] == 301 and query["headers"]["location"]["value"] == "https://example.com/a?x=1&y=2&y=3&z"
     assert plain["headers"]["location"]["value"] == "https://example.com/"
     assert "statusCode" not in main_site and main_site["headers"]["x-viewer-ip"]["value"] == "203.0.113.9"
+
+
+def test_the_back_link_in_the_pop_up_can_leave_the_page_but_only_when_it_is_tapped():
+    """Soggy Notes' "Back to TomArbaugh.com" opens over the whole page, which a sandboxed frame may not do unless it is allowed to."""
+    html = (Path(main.__file__).parent.parent / "web" / "index.html").read_text()
+    allowed = re.search(r'id="soggy-frame"[^>]*sandbox="([^"]*)"', html)[1].split()
+    assert "allow-top-navigation-by-user-activation" in allowed and "allow-top-navigation" not in allowed
