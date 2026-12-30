@@ -116,18 +116,18 @@ def test_secrets_are_read_decrypted_into_the_environment_only():
     env, client = {}, FakeSsm(values)
     loaded = load_encrypted_secrets("/meetthemusic/", client=client, environ=env)
     assert sorted(loaded) == sorted(values) and client.calls[0][1] is True
-    assert env == {"ANTHROPIC_API_KEY": "value-of-anthropic-api-key", "MT_SIGNING_SECRET": "value-of-signing-secret"}
+    assert env == {"MT_SIGNING_SECRET": "value-of-signing-secret"}  # there is no Claude key to read
 
 
 def test_a_variable_already_set_wins_and_is_not_fetched():
-    env, client = {"MT_SIGNING_SECRET": "mine"}, FakeSsm({"/p/anthropic-api-key": "a"})
+    env, client = {"MT_SIGNING_SECRET": "mine"}, FakeSsm({"/p/signing-secret": "other"})
     load_encrypted_secrets("/p", client=client, environ=env)
-    assert env["MT_SIGNING_SECRET"] == "mine" and "/p/signing-secret" not in client.calls[0][0]
+    assert env["MT_SIGNING_SECRET"] == "mine" and client.calls == []
 
 
 def test_a_missing_secret_stops_start_up_without_printing_values():
     with pytest.raises(RuntimeError) as err:
-        load_encrypted_secrets("/p", client=FakeSsm({"/p/anthropic-api-key": "TOPSECRET"}), environ={})
+        load_encrypted_secrets("/p", client=FakeSsm({"/p/other": "TOPSECRET"}), environ={})
     assert "/p/signing-secret" in str(err.value) and "TOPSECRET" not in str(err.value)
 
 

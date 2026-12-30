@@ -27,6 +27,7 @@ from .budget import shared_budget
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .logging_setup import log_event
+from .identity import IdentityError, credentials
 from .prompts import CHAT_SYSTEM, EDIT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, FIRST_SONG_PROMPT, LINE_STARTS_PROMPT, ROW_SIGNS_PROMPT, ORIENTATION_PROMPT, PLAY_TOOL, SOGGY_TOOL, VISION_PROMPT, guard_input
 from .soggynotes import home_major_of, part_of_bar
 
@@ -180,6 +181,9 @@ def map_llm_error(exc: Exception) -> AppError:
         return exc
     if isinstance(exc, (anthropic.AuthenticationError, anthropic.PermissionDeniedError)):
         return AppError(ErrorCode.LLM_AUTH, "Claude rejected the credentials. Check the server's Claude setup.")
+    if isinstance(exc, IdentityError) or (isinstance(exc, anthropic.WorkloadIdentityError) and not isinstance(exc, anthropic.APIConnectionError)):
+        log_event("claude_sign_in_failed", logging.ERROR, error=str(exc)[:300])
+        return AppError(ErrorCode.LLM_AUTH, "The server couldn't sign in to Claude.")
     if isinstance(exc, anthropic.RateLimitError):
         return AppError(ErrorCode.MODEL_THROTTLED, "Claude is busy right now. Please try again in a moment.")
     if isinstance(exc, anthropic.NotFoundError):
@@ -200,8 +204,10 @@ class LLM:
         self.s = settings
         self.budget = shared_budget(settings)
         if settings.llm_provider == "anthropic":
-            # Credentials: ANTHROPIC_API_KEY, or a profile from `ant auth login`.
-            self.client: Any = anthropic.AsyncAnthropic(timeout=settings.llm_timeout_s)
+            if settings.anthropic_federation_rule_id:  # the live site: its AWS role is its sign-in, and there is no key
+                self.client: Any = anthropic.AsyncAnthropic(credentials=credentials(settings), timeout=settings.llm_timeout_s)
+            else:  # ANTHROPIC_API_KEY, or a profile from `ant auth login`
+                self.client = anthropic.AsyncAnthropic(timeout=settings.llm_timeout_s)
         elif settings.llm_provider == "bedrock":
             # Credentials: the standard AWS chain (env vars, ~/.aws profile, or the Lambda role).
             fallback = {"model": self.model_id(settings.bedrock_fallback_model)}

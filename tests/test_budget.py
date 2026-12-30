@@ -76,13 +76,16 @@ def test_dynamo_store_adds_atomically_and_reads_back():
 
 
 def test_production_with_the_paid_api_needs_a_cap_and_a_shared_table():
-    good = dict(_env_file=None, env="production", signing_secret="s" * 40, llm_provider="anthropic", embeddings="off", visitor_max_songs=30, visitor_max_usd=0.5)
+    good = dict(_env_file=None, env="production", signing_secret="s" * 40, llm_provider="anthropic", embeddings="off", visitor_max_songs=30, visitor_max_usd=0.5,
+                anthropic_federation_rule_id="fdrl_1", anthropic_organization_id="o", anthropic_service_account_id="svac_1")
     ok = Settings(**good, monthly_budget_usd=9.0, budget_table="t")
     assert ok.llm_provider == "anthropic"
     with pytest.raises(Exception):
         Settings(**good, budget_table="t")  # no cap
     with pytest.raises(Exception):
         Settings(**good, monthly_budget_usd=9.0)  # no shared table
+    with pytest.raises(Exception, match="FEDERATION_RULE_ID"):
+        Settings(**{**good, "anthropic_federation_rule_id": ""}, monthly_budget_usd=9.0, budget_table="t")  # no way to sign in to Claude
 
 
 # ---- per-visitor limits ----
