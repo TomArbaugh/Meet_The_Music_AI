@@ -1379,3 +1379,15 @@ def test_play_tells_an_iphone_it_is_music_before_any_sound_is_made():
     """ % code.replace('"use strict";', "")
     out = subprocess.run(["node", "-e", script], capture_output=True, text=True)
     assert json.loads(out.stdout or "null") == {"told": ["playback", "playback"], "contexts": 2, "first": "running", "second": "running"}, out.stderr[-500:]
+
+
+def test_on_a_phone_the_chat_has_the_screen_and_the_player_waits_behind_a_tab():
+    web = Path(main.__file__).resolve().parent.parent / "web"
+    css, js, html = ((web / n).read_text() for n in ("style.css", "app.js", "index.html"))
+    phone = css[css.index("Phones: one pane at a time"):]
+    chat = re.search(r'body\[data-view="chat"\] #chat \{([^}]*)\}', phone)[1]
+    assert "position: fixed" in chat and "--vv-top" in chat and "--vv-h" in chat  # what the keyboard leaves, not the whole page
+    assert 'body[data-view="chat"]:not(.player-out) #now-playing { display: none; }' in phone
+    assert '"focus", () => setPlayerOut(false)' in js and "visualViewport" in js
+    assert 'id="player-tab"' in html and 'id="chat-to-music"' in html  # the ways back out
+    assert "#chat-edge { display: none; }" in css[:css.index("Phones: one pane at a time")]  # not on a computer

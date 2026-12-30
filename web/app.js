@@ -224,7 +224,7 @@ window.addEventListener("message", (e) => {
 
 // ---------- Phone layout: one pane at a time ------------------------------------------------------
 // Below 760px wide the sheet music and the chat each fill the screen. A small picture of the hidden one floats
-// above the playback bar; tapping it swaps them. The playback bar stays at the bottom the whole time.
+// above the playback bar; tapping it swaps them. The chat takes the whole screen: the playback bar waits behind a tab on its bottom edge.
 const phone = window.matchMedia("(max-width: 760px)");
 
 function updateSwitch() {
@@ -241,12 +241,41 @@ function updateSwitch() {
 function setView(view) {
   document.body.dataset.view = view;
   $("view-switch").classList.remove("unread");
+  setPlayerOut(false);
   updateSwitch();
   if (view === "chat") $("messages").scrollTop = $("messages").scrollHeight;
   else $("music").scrollTop = 0;
 }
 $("view-switch").addEventListener("click", () => setView(document.body.dataset.view === "chat" ? "music" : "chat"));
+$("chat-to-music").addEventListener("click", () => setView("music"));
 document.body.dataset.view = "music";
+
+// The player, over the bottom of the chat on a phone. There isn't room for it and the keyboard, so each puts the other away.
+function setPlayerOut(out) {
+  document.body.classList.toggle("player-out", out);
+  $("player-tab").setAttribute("aria-expanded", String(out));
+  $("player-tab").querySelector("span").textContent = out ? "▾" : "▴";
+  syncBarHeight();
+}
+$("player-tab").addEventListener("click", () => {
+  const out = !document.body.classList.contains("player-out");
+  if (out) $("chat-input").blur();
+  setPlayerOut(out);
+});
+$("chat-input").addEventListener("focus", () => setPlayerOut(false));
+
+// A phone's keyboard lies over the page without making it shorter, and the page may slide up under it. This is the part that can still be seen.
+const seen = window.visualViewport;
+function fitChat() {
+  if (!seen || seen.scale > 1.01) return; // zoomed in with two fingers: that is not the keyboard
+  const root = document.documentElement.style, box = $("messages");
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  root.setProperty("--vv-h", `${seen.height}px`);
+  root.setProperty("--vv-top", `${seen.offsetTop}px`);
+  document.body.classList.toggle("keyboard-up", window.innerHeight - seen.height > 120);
+  if (atEnd) box.scrollTop = box.scrollHeight; // the last message stays in sight
+}
+if (seen) { seen.addEventListener("resize", fitChat); seen.addEventListener("scroll", fitChat); fitChat(); }
 
 // Keep the page clear of the playback bar: its height goes into a CSS variable.
 const nowPlaying = $("now-playing");
