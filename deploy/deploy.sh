@@ -37,6 +37,14 @@ echo "  - create a small DynamoDB table that keeps the month's model spend (capp
 echo "    (${VISITOR_MAX_SONGS:-30} songs and \$${VISITOR_MAX_USD:-0.5} of model use per visitor per day)"
 echo "  - use the $LLM_PROVIDER model provider (anthropic = Claude Haiku through the Claude API, signed in to as the role meetthemusic-app)"
 
+# What the site was last deployed with, by the stack's name for it (empty if there is none).
+saved() { aws cloudformation describe-stacks --region "$APP_REGION" --stack-name "$STACK" --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue | [0]" --output text 2>/dev/null | grep -v '^None$' || true; }
+
+# The domain is kept from the last deploy unless another is given. DOMAIN_NAME= (empty) takes it off.
+DOMAIN_NAME="${DOMAIN_NAME-$(saved DomainName)}"
+CERTIFICATE_ARN="${CERTIFICATE_ARN-$(saved CertificateArn)}"
+[[ -z "$DOMAIN_NAME" ]] || echo "  - serve the site at https://$DOMAIN_NAME"
+
 # The Claude sign-in. Checked first, before anything is built or made.
 RULE="${FEDERATION_RULE_ID:-}" ORG="${CLAUDE_ORGANIZATION_ID:-}" SERVICE="${SERVICE_ACCOUNT_ID:-}" WORKSPACE="${WORKSPACE_ID:-}"
 if [[ "$LLM_PROVIDER" == "anthropic" ]]; then
@@ -49,7 +57,6 @@ if [[ "$LLM_PROVIDER" == "anthropic" ]]; then
   echo "The Claude Console (Workload identity) must have:"
   echo "  issuer    $ISSUER"
   echo "  role      arn:aws:iam::$ACCOUNT:role/meetthemusic-app"
-  saved() { aws cloudformation describe-stacks --region "$APP_REGION" --stack-name "$STACK" --query "Stacks[0].Parameters[?ParameterKey=='$1'].ParameterValue | [0]" --output text 2>/dev/null | grep -v '^None$' || true; }
   ask_id() {  # variable, the stack's name for it, what to call it, the shape it has
     local value="${!1}"
     [[ -n "$value" ]] || value="$(saved "$2")"
@@ -94,7 +101,7 @@ done
 
 # The stack's settings, none of them secret.
 ALERT_EMAIL="$ALERT_EMAIL" PREFIX="$PREFIX" LLM_PROVIDER="$LLM_PROVIDER" BEDROCK_REGION="$BEDROCK_REGION" IMAGE="$IMAGE" \
-RULE="$RULE" ORG="$ORG" SERVICE="$SERVICE" WORKSPACE="$WORKSPACE" \
+RULE="$RULE" ORG="$ORG" SERVICE="$SERVICE" WORKSPACE="$WORKSPACE" DOMAIN_NAME="$DOMAIN_NAME" CERTIFICATE_ARN="$CERTIFICATE_ARN" \
 python3 - "$WORK/params.json" <<'PY'
 import json, os, sys
 e = os.environ.get
