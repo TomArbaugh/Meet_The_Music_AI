@@ -1,5 +1,8 @@
 """Soggy Notes pop-up: the server turns what was asked into an address, and checks every value."""
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -722,3 +725,22 @@ def test_asking_about_an_interval_is_enough_to_be_offered_soggy_notes():
     from meetthemusic.prompts import CHAT_SYSTEM, GUARD_SYSTEM
     assert "They don't have to ask to hear it" in GUARD_SYSTEM and "even if they \\" not in CHAT_SYSTEM
     assert "only asked about it, so the app can offer to let them hear it" in CHAT_SYSTEM
+
+
+def test_www_is_sent_on_to_the_address_without_it():
+    r = _template()
+    aliases = r["Cdn"]["Properties"]["DistributionConfig"]["Aliases"]["If"][1]
+    assert aliases == [{"Ref": "DomainName"}, {"Sub": "www.${DomainName}"}]
+    code = r["VisitorAddress"]["Properties"]["FunctionCode"]
+    assert code.index("host.indexOf('www.') === 0") < code.index("x-viewer-ip")
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node isn't installed, so the function can't be run")
+    ask = """
+    const go = (host, uri, querystring) => handler({viewer: {ip: "203.0.113.9"}, request: {uri, querystring, headers: {host: {value: host}}}});
+    console.log(JSON.stringify([go("www.example.com", "/a", {x: {value: "1"}, y: {value: "2", multiValue: [{value: "2"}, {value: "3"}]}, z: {value: ""}}),
+                                go("www.example.com", "/", {}), go("example.com", "/", {})]));"""
+    query, plain, main_site = json.loads(subprocess.run([node, "-e", code + ask], capture_output=True, text=True, check=True, timeout=20).stdout)
+    assert query["statusCode"] == 301 and query["headers"]["location"]["value"] == "https://example.com/a?x=1&y=2&y=3&z"
+    assert plain["headers"]["location"]["value"] == "https://example.com/"
+    assert "statusCode" not in main_site and main_site["headers"]["x-viewer-ip"]["value"] == "203.0.113.9"
