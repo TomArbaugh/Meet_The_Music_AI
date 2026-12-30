@@ -48,7 +48,7 @@ Bars are written as `C4:1 E4+G4:0.5 r:0.5`: note, then length in quarter notes. 
 |---|---|
 | Bad photo: blurry, dim, tilted, glare, cut off | `page_check` (every measure, for every photo), `photo_fixed`, `photo_fault` |
 | Upside-down photo | `orientation`, `orientation_failed`, `page_axis`, `omr_attempt`, `omr_chosen` |
-| Slow reading | `duration_ms` on every step, every homr run (`homr_output`) and every Claude call (`llm_call`) |
+| Slow reading | `duration_ms` on every step, every homr run (`homr_output`) and every Claude call (`llm_call`). With `MT_READERS_AT_ONCE` set, a homr run's `duration_ms` includes the wait for its turn; `reader_turn` gives the wait and the run apart |
 | Claude cut off or failed | `llm_call` (`stop_reason`), `vision`, `chat_error` (`error` and `cause`) |
 | Wrong or silent playback | `playback_built`, `chords_placed`, `solo_shift`; in the page `play`, `play_ended` |
 | Wrong chat answer | `chat_request`, `guard`, `bars_cited`, `library_search`, `model_output` |

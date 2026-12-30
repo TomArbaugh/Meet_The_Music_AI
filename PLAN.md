@@ -140,7 +140,7 @@ Prices checked 2026-12-19, US East (N. Virginia). ✅ = read on AWS's own pricin
 | Analyze a photo: Claude vision reads chord symbols | ~3k in, ~3k out (effort high) | ~$0.07 |
 | Topic guard (Haiku 5.5) per message | ~600 in, ~50 out | ~$0.0001 |
 | One chat turn | ~6k in, ~600 out | ~$0.036 (less with prompt caching) |
-| homr on Lambda (both orientations, ~6 GB × 20 s) | | ~$0.0016, free within the free tier |
+| homr on Lambda (~3 GB × 60 s) | | ~$0.0024, free within the free tier |
 
 ### Personal scale (~100 photos and ~300 chat turns a month)
 

@@ -99,7 +99,7 @@ Resources:
       ImageUri: !Ref ImageUri
       Architectures: [arm64]
       Role: !GetAtt AppRole.Arn
-      MemorySize: 6144        # homr needs about 6 GB; Lambda gives CPU in proportion to memory
+      MemorySize: 3008        # the most a new AWS account may use. It fits one note reader at a time (MT_READERS_AT_ONCE); CPU comes in proportion (1.7)
       Timeout: 200            # the app itself stops a reading at 3 minutes and says so; this leaves it time to
       EphemeralStorage: {Size: 1024}
       ReservedConcurrentExecutions: !If [CapConcurrency, !Ref ReservedConcurrency, !Ref "AWS::NoValue"]
@@ -124,6 +124,7 @@ Resources:
           MT_CONVERSE_VISION_MODEL: !Ref ChatModel
           MT_EMBEDDINGS: !Ref Embeddings
           MT_SOGGY_NOTES_URL: !Ref SoggyNotesUrl
+          MT_READERS_AT_ONCE: "1"   # four at once run out of memory at this MemorySize, and one at a time is as fast on 1.7 CPUs
           MT_RATE_LIMIT_PER_MINUTE: "20"
           MT_LOG_LEVEL: INFO
       FunctionUrlConfig:
