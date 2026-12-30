@@ -19,7 +19,7 @@ from meetthemusic.llm import TopicVerdict
 from .helpers import scale_musicxml
 from .test_api import FakeLLM, signed_analysis, sse_events
 
-BASE = "https://soggynotes.com"
+BASE = "https://www.soggynotes.com"
 
 
 def test_intervals_become_the_trainers_own_ids():
@@ -37,7 +37,7 @@ def test_keys_and_modes():
 
 def test_interval_request():
     r = build_request("interval", "C", ["major 3", "perfect 5"], [], True, BASE)
-    assert r["url"] == "https://soggynotes.com/?key=C&pattern=interval&intervals=major-3,perfect-5&playback=all-together"
+    assert r["url"] == "https://www.soggynotes.com/?key=C&pattern=interval&intervals=major-3,perfect-5&playback=all-together"
     assert r["origin"] == BASE and r["config"]["intervals"] == ["major-3", "perfect-5"] and r["config"]["play"] is True
 
 
@@ -133,10 +133,10 @@ def test_production_requires_an_explicit_signing_secret():
 
 def test_production_headers_and_docs(monkeypatch):
     monkeypatch.setattr(main, "PRODUCTION", True)
-    monkeypatch.setattr(main.settings, "soggy_notes_url", "https://soggynotes.com")
+    monkeypatch.setattr(main.settings, "soggy_notes_url", "https://www.soggynotes.com")
     r = TestClient(main.app).get("/api/health")
     csp = r.headers["content-security-policy"]
-    assert "frame-src https://soggynotes.com" in csp and "frame-ancestors 'none'" in csp
+    assert "frame-src https://www.soggynotes.com" in csp and "frame-ancestors 'none'" in csp
     assert r.headers["strict-transport-security"] and r.headers["x-content-type-options"] == "nosniff"
 
 
@@ -225,7 +225,7 @@ def test_a_named_tonic_and_mode_becomes_the_right_key_and_number():
     assert tonic_modes("play A Phrygian") == ("F", [3])
     assert tonic_modes("D Aeolian and A Phrygian") == ("F", [6, 3])
     assert tonic_modes("play mode 4") is None
-    r = build_request("arpeggio", "D", [], ["Dorian"], False, "https://soggynotes.com", "what does D dorian sound like")
+    r = build_request("arpeggio", "D", [], ["Dorian"], False, "https://www.soggynotes.com", "what does D dorian sound like")
     assert "key=C" in r["url"] and "modes=2" in r["url"] and r["label"].startswith("D Dorian")
 
 

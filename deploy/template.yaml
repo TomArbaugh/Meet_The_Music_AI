@@ -23,7 +23,7 @@ Parameters:
   Embeddings: {Type: String, Default: "off", AllowedValues: ["off", bedrock], Description: "off = keyword search only. bedrock = Titan meaning search (needs Bedrock access)."}
   BedrockRegion: {Type: String, Default: us-east-1, Description: "Where Nova Lite and Titan are called (when used)."}
   ChatModel: {Type: String, Default: "us.amazon.nova-lite-v1:0"}
-  SoggyNotesUrl: {Type: String, Default: "https://soggynotes.com"}
+  SoggyNotesUrl: {Type: String, Default: "https://www.soggynotes.com"}
   DomainName: {Type: String, Default: "", Description: "Optional, such as meetthemusic.live, without www. Its www address is sent on to it. Needs CertificateArn."}
   CertificateArn: {Type: String, Default: "", Description: "ACM certificate for DomainName and www.DomainName, made in us-east-1 (CloudFront only reads certificates from there)."}
   ReservedConcurrency:

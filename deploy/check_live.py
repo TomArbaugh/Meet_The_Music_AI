@@ -4,7 +4,7 @@
     python3 deploy/check_live.py https://the-site-address
 
 Needs the AWS sign-in used to deploy (it reads the function's address and its log).
-  1. The site answers, with its security headers, and /docs is closed.
+  1. The site answers, with its security headers, /docs is closed, and the Soggy Notes pop-up is allowed to load.
   2. The function's own address refuses everyone but CloudFront.
   3. A request whose body doesn't match its fingerprint is refused.
   4. A visitor can't fake their address, which the daily limits are counted by (audit finding 8).
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 import time
@@ -30,6 +31,15 @@ def ask(url: str, body: bytes | None = None, headers: dict[str, str] | None = No
             return r.status, {k.lower(): v for k, v in r.headers.items()}
     except urllib.error.HTTPError as err:
         return err.code, {k.lower(): v for k, v in err.headers.items()}
+
+
+def where(url: str) -> str:
+    """The address a visitor ends up at."""
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "site-check"}), timeout=60) as r:
+            return r.geturl()
+    except urllib.error.URLError as err:
+        return f"no answer: {err}"
 
 
 def aws(*args: str) -> dict:
@@ -59,6 +69,10 @@ def main(site: str) -> int:
     check("the site answers", status == 200, str(status))
     check("security headers are sent", "content-security-policy" in headers and "strict-transport-security" in headers)
     check("/docs is closed", ask(site + "/docs")[0] == 404)
+    # The pop-up may show this one address. If it sends visitors on to another (as soggynotes.com does to www), the browser blocks the pop-up.
+    soggy = re.search(r"frame-src (https://[^\s;]+)", headers.get("content-security-policy", ""))
+    lands = where(soggy[1] + "/") if soggy else ""
+    check("Soggy Notes opens at the address the site allows", bool(soggy) and lands.startswith(soggy[1] + "/"), lands or "no address")
 
     direct = aws("lambda", "get-function-url-config", "--function-name", FUNCTION)
     check("the function's address asks for a signature", direct["AuthType"] == "AWS_IAM", direct["AuthType"])

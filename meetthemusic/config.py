@@ -133,7 +133,7 @@ class Settings(BaseSettings):
     # --- Soggy Notes ------------------------------------------
     # The tutor can open this page in a pop-up to play an interval or a mode. It must list this site's address
     # in its VITE_ALLOWED_PARENT_ORIGINS or it ignores the settings it is sent.
-    soggy_notes_url: str = "https://soggynotes.com"
+    soggy_notes_url: str = "https://www.soggynotes.com"
 
     log_level: str = "INFO"
     # Development: a copy of the log is kept in this folder, and the files behind each reading next to it (.data/readings/). Empty turns

@@ -113,7 +113,7 @@ params = {
     "VisitorMaxSongs": e("VISITOR_MAX_SONGS") or "30", "VisitorMaxUsd": e("VISITOR_MAX_USD") or "0.5",
     "MaxUploadMb": e("MAX_UPLOAD_MB") or "5", "Embeddings": e("EMBEDDINGS") or "off",
     "DomainName": e("DOMAIN_NAME") or "", "CertificateArn": e("CERTIFICATE_ARN") or "",
-    "SoggyNotesUrl": e("SOGGY_NOTES_URL") or "https://soggynotes.com",
+    "SoggyNotesUrl": e("SOGGY_NOTES_URL") or "https://www.soggynotes.com",
 }
 json.dump([f"{k}={v}" for k, v in params.items()], open(sys.argv[1], "w"))
 PY
