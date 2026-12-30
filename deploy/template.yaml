@@ -8,7 +8,11 @@ Description: Meet the Music (production). A container Lambda behind CloudFront. 
 
 Parameters:
   ImageUri: {Type: String, Description: "ECR image to run."}
-  SecretsPrefix: {Type: String, Default: /meetthemusic, Description: "Encrypted Parameter Store names that hold anthropic-api-key and signing-secret. deploy.sh creates them."}
+  SecretsPrefix: {Type: String, Default: /meetthemusic, Description: "Encrypted Parameter Store names that hold signing-secret. deploy.sh creates it."}
+  FederationRuleId: {Type: String, Default: "", Description: "From the Claude Console, Workload identity: fdrl_... Not secret."}
+  OrganizationId: {Type: String, Default: "", Description: "The Claude organization, a UUID."}
+  ServiceAccountId: {Type: String, Default: "", Description: "svac_..."}
+  WorkspaceId: {Type: String, Default: "", Description: "wrkspc_... or default"}
   VisitorMaxSongs: {Type: Number, Default: 30, Description: "Photos each visitor may add per UTC day."}
   VisitorMaxUsd: {Type: Number, Default: 0.5, Description: "Model use each visitor may spend per UTC day, in dollars."}
   MaxUploadMb: {Type: Number, Default: 5, Description: "Largest photo accepted. Lambda itself refuses request bodies over 6 MB."}
@@ -48,6 +52,44 @@ Resources:
       LogGroupName: /aws/lambda/meetthemusic
       RetentionInDays: 30
 
+  # The role has a fixed name because the federation rule in the Claude Console names it: this role is the site's sign-in to Claude.
+  AppRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: meetthemusic-app
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement: [{Effect: Allow, Principal: {Service: lambda.amazonaws.com}, Action: sts:AssumeRole}]
+      ManagedPolicyArns: ["arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"]   # write its log
+      Policies:
+        - PolicyName: app
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt SpendTable.Arn
+              - Effect: Allow   # read the encrypted signing secret (a SecureString parameter, encrypted with the AWS-managed Systems Manager key)
+                Action: ssm:GetParameters
+                Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SecretsPrefix}/*"
+              - Effect: Allow
+                Action: kms:Decrypt
+                Resource: "*"
+                Condition: {StringEquals: {"kms:ViaService": !Sub "ssm.${AWS::Region}.amazonaws.com"}}
+              - Effect: Allow   # say who it is, to Anthropic only, for five minutes at a time
+                Action: sts:GetWebIdentityToken
+                Resource: "*"
+                Condition:
+                  "ForAllValues:StringEquals": {"sts:IdentityTokenAudience": "https://api.anthropic.com"}
+                  "Null": {"sts:IdentityTokenAudience": "false"}
+                  NumericLessThanEquals: {"sts:DurationSeconds": 300}
+              - Effect: Allow
+                Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
+                Resource:
+                  - "arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0"
+                  - "arn:aws:bedrock:*::foundation-model/amazon.titan-embed-text-v2:0"
+                  - !Sub "arn:aws:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${ChatModel}"
+
   App:
     Type: AWS::Serverless::Function
     DependsOn: Logs
@@ -56,14 +98,19 @@ Resources:
       PackageType: Image
       ImageUri: !Ref ImageUri
       Architectures: [arm64]
-      MemorySize: 6144        # homr needs about 6 GB; Lambda gives CPU in proportion to memory
+      Role: !GetAtt AppRole.Arn
+      MemorySize: 3008        # the most a new AWS account may use. It fits one note reader at a time (MT_READERS_AT_ONCE); CPU comes in proportion (1.7)
       Timeout: 200            # the app itself stops a reading at 3 minutes and says so; this leaves it time to
       EphemeralStorage: {Size: 1024}
       ReservedConcurrentExecutions: !If [CapConcurrency, !Ref ReservedConcurrency, !Ref "AWS::NoValue"]
       Environment:
         Variables:
           MT_ENV: production
-          MT_SECRETS_PREFIX: !Ref SecretsPrefix   # the API key and signing secret are read from here, encrypted
+          MT_SECRETS_PREFIX: !Ref SecretsPrefix   # the signing secret is read from here, encrypted
+          MT_ANTHROPIC_FEDERATION_RULE_ID: !Ref FederationRuleId   # Claude: signed in to as AppRole, with no key
+          MT_ANTHROPIC_ORGANIZATION_ID: !Ref OrganizationId
+          MT_ANTHROPIC_SERVICE_ACCOUNT_ID: !Ref ServiceAccountId
+          MT_ANTHROPIC_WORKSPACE_ID: !Ref WorkspaceId
           MT_VISITOR_MAX_SONGS: !Ref VisitorMaxSongs
           MT_VISITOR_MAX_USD: !Ref VisitorMaxUsd
           MT_MAX_UPLOAD_MB: !Ref MaxUploadMb
@@ -77,28 +124,9 @@ Resources:
           MT_CONVERSE_VISION_MODEL: !Ref ChatModel
           MT_EMBEDDINGS: !Ref Embeddings
           MT_SOGGY_NOTES_URL: !Ref SoggyNotesUrl
+          MT_READERS_AT_ONCE: "1"   # four at once run out of memory at this MemorySize, and one at a time is as fast on 1.7 CPUs
           MT_RATE_LIMIT_PER_MINUTE: "20"
           MT_LOG_LEVEL: INFO
-      Policies:
-        - Statement:
-            - Effect: Allow
-              Action: [dynamodb:GetItem, dynamodb:UpdateItem]
-              Resource: !GetAtt SpendTable.Arn
-        - Statement:   # read the encrypted secrets (SecureString parameters, encrypted with the AWS-managed Systems Manager key)
-            - Effect: Allow
-              Action: ssm:GetParameters
-              Resource: !Sub "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter${SecretsPrefix}/*"
-            - Effect: Allow
-              Action: kms:Decrypt
-              Resource: "*"
-              Condition: {StringEquals: {"kms:ViaService": !Sub "ssm.${AWS::Region}.amazonaws.com"}}
-        - Statement:
-            - Effect: Allow
-              Action: [bedrock:InvokeModel, bedrock:InvokeModelWithResponseStream]
-              Resource:
-                - "arn:aws:bedrock:*::foundation-model/amazon.nova-lite-v1:0"
-                - "arn:aws:bedrock:*::foundation-model/amazon.titan-embed-text-v2:0"
-                - !Sub "arn:aws:bedrock:${BedrockRegion}:${AWS::AccountId}:inference-profile/${ChatModel}"
       FunctionUrlConfig:
         AuthType: AWS_IAM     # only requests signed by our CloudFront get in (UrlFromCdn, InvokeFromCdn below)
         InvokeMode: RESPONSE_STREAM
@@ -147,15 +175,26 @@ Resources:
           return request;
         }
 
-  # What CloudFront passes on to the app: the visitor's address, the body's fingerprint for the signature, and nothing it doesn't need.
+  # What CloudFront passes on to the app: everything the visitor sends but Host (a function URL only answers to its own name) and cookies.
+  # The body's fingerprint, x-amz-content-sha256, has to get through for the signature, and CloudFront refuses a policy that lists it by name.
   OriginRequest:
     Type: AWS::CloudFront::OriginRequestPolicy
     Properties:
       OriginRequestPolicyConfig:
         Name: meetthemusic-origin-request
-        HeadersConfig: {HeaderBehavior: whitelist, Headers: [x-viewer-ip, x-amz-content-sha256, Content-Type, Accept]}
+        HeadersConfig: {HeaderBehavior: allExcept, Headers: [Host]}
         CookiesConfig: {CookieBehavior: none}
         QueryStringsConfig: {QueryStringBehavior: all}
+
+  # The files CloudFront keeps copies of are only ever fetched with GET, so nothing but the visitor's address goes with those.
+  StaticRequest:
+    Type: AWS::CloudFront::OriginRequestPolicy
+    Properties:
+      OriginRequestPolicyConfig:
+        Name: meetthemusic-static-request
+        HeadersConfig: {HeaderBehavior: whitelist, Headers: [x-viewer-ip]}
+        CookiesConfig: {CookieBehavior: none}
+        QueryStringsConfig: {QueryStringBehavior: none}
 
   Cdn:
     Type: AWS::CloudFront::Distribution
@@ -195,7 +234,7 @@ Resources:
             AllowedMethods: [GET, HEAD, OPTIONS]
             CachedMethods: [GET, HEAD]
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6   # AWS managed "CachingOptimized"
-            OriginRequestPolicyId: !Ref OriginRequest
+            OriginRequestPolicyId: !Ref StaticRequest
             FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt VisitorAddress.FunctionARN}]
             Compress: true
           - PathPattern: /fonts/*      # the three fonts: same treatment
@@ -204,7 +243,7 @@ Resources:
             AllowedMethods: [GET, HEAD, OPTIONS]
             CachedMethods: [GET, HEAD]
             CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
-            OriginRequestPolicyId: !Ref OriginRequest
+            OriginRequestPolicyId: !Ref StaticRequest
             FunctionAssociations: [{EventType: viewer-request, FunctionARN: !GetAtt VisitorAddress.FunctionARN}]
             Compress: true
 

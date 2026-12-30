@@ -179,8 +179,12 @@ def test_the_visitors_address_is_written_by_cloudfront_on_every_request():
     for behavior in (config["DefaultCacheBehavior"], *config["CacheBehaviors"]):
         assert behavior["FunctionAssociations"][0]["EventType"] == "viewer-request"
     assert "request.headers['x-viewer-ip'] = { value: event.viewer.ip }" in r["VisitorAddress"]["Properties"]["FunctionCode"]
-    passed_on = r["OriginRequest"]["Properties"]["OriginRequestPolicyConfig"]["HeadersConfig"]["Headers"]
-    assert Settings(**GOOD).client_ip_header in passed_on and "x-amz-content-sha256" in passed_on
+    # The visitor's address and the body's fingerprint get through because only Host is held back. CloudFront refuses a policy that names the fingerprint.
+    rules = {name: r[name]["Properties"]["OriginRequestPolicyConfig"]["HeadersConfig"] for name in ("OriginRequest", "StaticRequest")}
+    assert rules["OriginRequest"] == {"HeaderBehavior": "allExcept", "Headers": ["Host"]}
+    assert rules["StaticRequest"] == {"HeaderBehavior": "whitelist", "Headers": [Settings(**GOOD).client_ip_header]}
+    assert config["DefaultCacheBehavior"]["OriginRequestPolicyId"] == {"Ref": "OriginRequest"}
+    assert all(b["OriginRequestPolicyId"] == {"Ref": "StaticRequest"} for b in config["CacheBehaviors"])
 
 
 def test_the_browser_sends_the_fingerprint_of_every_body():

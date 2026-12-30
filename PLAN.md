@@ -140,7 +140,7 @@ Prices checked 2026-12-19, US East (N. Virginia). ✅ = read on AWS's own pricin
 | Analyze a photo: Claude vision reads chord symbols | ~3k in, ~3k out (effort high) | ~$0.07 |
 | Topic guard (Haiku 5.5) per message | ~600 in, ~50 out | ~$0.0001 |
 | One chat turn | ~6k in, ~600 out | ~$0.036 (less with prompt caching) |
-| homr on Lambda (both orientations, ~6 GB × 20 s) | | ~$0.0016, free within the free tier |
+| homr on Lambda (~3 GB × 60 s) | | ~$0.0024, free within the free tier |
 
 ### Personal scale (~100 photos and ~300 chat turns a month)
 
@@ -232,7 +232,7 @@ Prices checked 2026-12-19, US East (N. Virginia). ✅ = read on AWS's own pricin
 Before:
 - [ ] `ant auth login` (own terminal), then switch the dev app to Haiku and test it.
 - [ ] Put a $9 spend limit on the workspace in the Anthropic Console (the hard stop; the app's own $9 cap is a guard).
-- [ ] Make a Claude API key for this app in its own workspace; `deploy/deploy.sh` asks for it with hidden typing.
+- [ ] In the Claude Console, Workload identity: issuer = this AWS account's own (`aws iam get-outbound-web-identity-federation-info`), rule = the role `meetthemusic-app`, audience `https://api.anthropic.com`, target = a service account for this app. `deploy/deploy.sh` checks AWS's side first and asks for the four IDs. There is no API key.
 - [ ] Add the production address to Soggy Notes' `VITE_ALLOWED_PARENT_ORIGINS`.
 
 After:

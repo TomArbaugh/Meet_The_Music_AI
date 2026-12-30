@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -147,3 +148,70 @@ def test_a_reading_that_is_not_done_in_three_minutes_asks_for_a_better_picture(m
     monkeypatch.setattr(main, "LONGEST_READING_S", 0.3)
     got = _lines(_post(monkeypatch, slow))
     assert got[-1]["error"]["code"] == "OMR_TIMEOUT" and "better picture" in got[-1]["error"]["message"] and ended == [True]
+
+
+# --- one note reader at a time (the Lambda's memory holds no more) ---
+
+SLEEP = [sys.executable, "-c", "import time; time.sleep(0.3)"]
+
+
+@pytest.fixture
+def one_at_a_time(monkeypatch):
+    monkeypatch.setattr(progress, "get_settings", lambda: main.settings.model_copy(update={"readers_at_once": 1}))
+
+
+def _most_at_once(monkeypatch, jobs: int = 4) -> int:
+    """Runs a few programs from as many threads and returns the most that were running together."""
+    real, lock, now, most = progress._run, threading.Lock(), [0], [0]
+
+    def counted(*args, **kwargs):
+        with lock:
+            now[0] += 1
+            most[0] = max(most[0], now[0])
+        try:
+            return real(*args, **kwargs)
+        finally:
+            with lock:
+                now[0] -= 1
+
+    monkeypatch.setattr(progress, "_run", counted)
+    threads = [threading.Thread(target=progress.run, args=(SLEEP, 20)) for _ in range(jobs)]
+    [t.start() for t in threads]
+    [t.join(20) for t in threads]
+    return most[0]
+
+
+def test_note_readers_wait_their_turn(monkeypatch, one_at_a_time):
+    assert _most_at_once(monkeypatch) == 1
+    assert progress._running == 0
+
+
+def test_without_a_cap_note_readers_run_together(monkeypatch):
+    monkeypatch.setattr(progress, "get_settings", lambda: main.settings.model_copy(update={"readers_at_once": 0}))
+    assert _most_at_once(monkeypatch) > 1
+
+
+def test_a_reader_that_fails_gives_up_its_turn(one_at_a_time):
+    with pytest.raises(FileNotFoundError):
+        progress.run(["/no/such/program"], timeout=5)
+    with pytest.raises(subprocess.TimeoutExpired):
+        progress.run([sys.executable, "-c", "import time; time.sleep(20)"], timeout=0.2)
+    assert progress._running == 0
+
+
+def test_waiting_for_a_turn_ends_when_the_reading_is_stopped_or_out_of_time(reading, monkeypatch, one_at_a_time):
+    monkeypatch.setattr(progress, "_running", 1)  # another reader has the turn, and keeps it
+    threading.Timer(0.2, reading.stop).start()
+    with pytest.raises(progress.Stopped):
+        progress.run(SLEEP, timeout=20)
+    reading._stop.clear()
+    reading.limit, reading.keep_back = 10, 5
+    reading.started -= 6
+    with pytest.raises(subprocess.TimeoutExpired):
+        progress.run(SLEEP, timeout=20)
+    assert progress._running == 1  # neither took a turn
+
+
+def test_the_lambda_runs_one_reader_in_the_memory_a_new_account_may_use():
+    template = (Path(__file__).parent.parent / "deploy" / "template.yaml").read_text()
+    assert "MemorySize: 3008 " in template and 'MT_READERS_AT_ONCE: "1"' in template

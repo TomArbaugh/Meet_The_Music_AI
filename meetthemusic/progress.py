@@ -10,8 +10,13 @@ from __future__ import annotations
 import subprocess
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
+
+from .config import get_settings
+from .logging_setup import log_event
 
 LONG_S = 60.0  # the page says a reading takes up to a minute; more than this is worth telling
 PAGE_READ_BY_S = 28.0  # a page Claude is still reading by now is a crowded one
@@ -81,9 +86,44 @@ def expect(seconds: float, reread: bool = False) -> None:
         now.reread = now.reread or reread
 
 
+_free = threading.Condition()
+_running = 0  # note readers running now, for every photo this process is reading
+
+
+@contextmanager
+def _turn(command: list[str], now: Progress | None) -> Iterator[None]:
+    """Waits until fewer than `readers_at_once` note readers are running (config.py). The wait ends when the person stops the reading, or its time is up."""
+    global _running
+    most = get_settings().readers_at_once
+    asked = time.monotonic()
+    with _free:
+        while most and _running >= most:
+            if now is not None and now.stopped:
+                raise Stopped
+            if now is not None and now.keep_back and time_left() <= 0:
+                raise subprocess.TimeoutExpired(command, 0)
+            _free.wait(LOOK_EVERY_S)
+        _running += 1
+    began = time.monotonic()
+    try:
+        yield
+    finally:
+        with _free:
+            _running -= 1
+            _free.notify()
+        if most:
+            log_event("reader_turn", waited_ms=round((began - asked) * 1000), ran_ms=round((time.monotonic() - began) * 1000))
+
+
 def run(command: list[str], timeout: float, **kwargs: Any) -> subprocess.CompletedProcess:
-    """subprocess.run with its output kept as text, except that it ends at once when the person stops the reading."""
+    """subprocess.run with its output kept as text, except that it waits its turn (_turn) and ends at once when the person stops the reading.
+    The wait doesn't count against `timeout`."""
     now = _progress.get()
+    with _turn(command, now):
+        return _run(command, timeout, now, **kwargs)
+
+
+def _run(command: list[str], timeout: float, now: Progress | None, **kwargs: Any) -> subprocess.CompletedProcess:
     if now is None:
         return subprocess.run(command, capture_output=True, text=True, timeout=timeout, **kwargs)
     if now.stopped:

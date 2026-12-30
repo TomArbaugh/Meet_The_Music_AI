@@ -29,11 +29,16 @@ class Settings(BaseSettings):
 
     # --- Claude -------------------------------------------------------------
     # "none": run without Claude (no chord symbols, chat disabled).
-    # "anthropic": Claude API (local dev; credentials from `ant auth login` or ANTHROPIC_API_KEY).
+    # "anthropic": Claude API (local: credentials from `ant auth login` or ANTHROPIC_API_KEY; production: the function's AWS role, see identity.py).
     # "bedrock": Claude on Amazon Bedrock (credentials from the standard AWS chain).
     # "ollama": a model running on this computer (nothing leaves your machine).
     # "converse": any other Bedrock model through the Converse API (default GLM 5.4).
     llm_provider: Literal["none", "anthropic", "bedrock", "converse", "ollama"] = "none"
+    # Production signs in to the Claude API as its AWS role, with no key (identity.py). The IDs come from the Claude Console and are not secret.
+    anthropic_federation_rule_id: str = ""  # fdrl_...
+    anthropic_organization_id: str = ""  # a UUID
+    anthropic_service_account_id: str = ""  # svac_...
+    anthropic_workspace_id: str = ""  # wrkspc_..., needed when the rule covers more than one workspace
     aws_region: str = "us-east-1"  # where Bedrock (chat models and Titan) is called; the app itself may run in another region
     chat_model: str = "claude-haiku-5-5"
     vision_model: str = "claude-haiku-5-5"
@@ -92,6 +97,9 @@ class Settings(BaseSettings):
     # --- OMR ----------------------------------------------------------------
     homr_bin: str = Field(default_factory=_default_homr_bin)
     homr_timeout_s: float = 180.0
+    # The most note readers running at once in this process; the others wait their turn (progress.run). 0 = no cap beyond the four each step starts.
+    # Each takes about 1 GB, and four of them ran out of memory in 3,008 MB, so the Lambda runs one (deploy/template.yaml).
+    readers_at_once: int = Field(default=0, ge=0)
     check_photos: bool = True  # look the photo over first: put right what can be, ask for a new one if it can't be read (meetthemusic/pagecheck.py)
     prepare_pages: bool = True  # erase words (not music terms) before reading; never crops or resizes (meetthemusic/prepare.py)
     # If more than this share of measures have the wrong length, retry upside down.
@@ -152,6 +160,8 @@ class Settings(BaseSettings):
             problems.append("MT_EMBEDDINGS=local needs PyTorch and is development only (use bedrock or off)")
         if self.llm_provider == "anthropic" and self.monthly_budget_usd <= 0:
             problems.append("MT_MONTHLY_BUDGET_USD must be set above 0 in production when the paid Anthropic API is used")
+        if self.llm_provider == "anthropic" and not (self.anthropic_federation_rule_id and self.anthropic_organization_id and self.anthropic_service_account_id):
+            problems.append("MT_ANTHROPIC_FEDERATION_RULE_ID, MT_ANTHROPIC_ORGANIZATION_ID and MT_ANTHROPIC_SERVICE_ACCOUNT_ID must be set in production (the site signs in to Claude without a key)")
         if self.visitor_max_songs <= 0 or self.visitor_max_usd <= 0:
             problems.append("MT_VISITOR_MAX_SONGS and MT_VISITOR_MAX_USD must be set above 0 in production")
         if self.visitor_max_songs > 0 and not self.budget_table:
@@ -170,7 +180,7 @@ class Settings(BaseSettings):
 
 
 # Parameter name (under the prefix) -> the environment variable the app reads it from.
-ENCRYPTED_SECRETS = {"anthropic-api-key": "ANTHROPIC_API_KEY", "signing-secret": "MT_SIGNING_SECRET"}
+ENCRYPTED_SECRETS = {"signing-secret": "MT_SIGNING_SECRET"}
 
 
 def load_encrypted_secrets(prefix: str, client: Any = None, environ: Any = None) -> list[str]:
@@ -197,6 +207,6 @@ def load_encrypted_secrets(prefix: str, client: Any = None, environ: Any = None)
 @lru_cache
 def get_settings() -> Settings:
     prefix = os.environ.get("MT_SECRETS_PREFIX", "")
-    if prefix:  # production: the signing key and API key come from encrypted storage, not from settings files
+    if prefix:  # production: the signing key comes from encrypted storage, not from settings files
         load_encrypted_secrets(prefix)
     return Settings()
