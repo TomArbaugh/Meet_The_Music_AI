@@ -236,7 +236,7 @@ body.dragging .dropzone { border-color: var(--gold, #ffc857); }
 :root { --np-h: 0px; }
 @media (max-width: 760px) {
   html, body { height: 100%; }
-  body { display: flex; flex-direction: column; height: 100dvh; overflow: hidden; }
+  body { display: flex; flex-direction: column; height: 100dvh; min-height: 0; overflow: hidden; padding-bottom: 0; } /* main makes room for the playback bar (--np-h) */
   input, select, textarea { font-size: 16px !important; } /* stops iOS zooming in when a field is tapped */
   button, .button { min-height: 2.5rem; }
 

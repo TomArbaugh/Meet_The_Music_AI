@@ -454,6 +454,9 @@ async function post(url, body, signal) {
   return fetch(url, { method: "POST", signal, body: bytes, headers: { "Content-Type": type, "x-amz-content-sha256": await sha256(bytes) } });
 }
 
+// A picture the server sent as base64 text. Not fetch("data:…"): the live site's security policy (connect-src) blocks that.
+const pictureFrom = (base64, type = "image/jpeg") => new Blob([Uint8Array.from(atob(base64), (c) => c.charCodeAt(0))], { type });
+
 async function sha256(bytes) {
   return [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -567,7 +570,7 @@ async function readNewSong(file, hash) {
       created: Date.now(),
       title: body.analysis.titles[0] || file.name.replace(/\.[^.]+$/, ""),
       // Keep the server's upright JPEG preview, not the original (HEIC doesn't display everywhere).
-      image: await (await fetch(`data:image/jpeg;base64,${body.preview_jpeg}`)).blob(),
+      image: pictureFrom(body.preview_jpeg),
       musicxml: body.musicxml,
       analysis: body.analysis,
       signature: body.signature,
@@ -635,11 +638,10 @@ async function useStock(id) {
     const res = await fetch(`/api/stock/${encodeURIComponent(id)}`);
     const body = await res.json().catch(() => null);
     if (!res.ok) throw body?.error || { message: `Server error (${res.status}).` };
-    const picture = body.preview_jpeg ? `data:image/jpeg;base64,${body.preview_jpeg}` : "data:image/gif;base64,R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
     const session = {
       id: crypto.randomUUID(), hash, created: Date.now(),
       title: body.analysis.titles[0] || id,
-      image: await (await fetch(picture)).blob(),
+      image: body.preview_jpeg ? pictureFrom(body.preview_jpeg) : pictureFrom("R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==", "image/gif"),
       musicxml: body.musicxml, analysis: body.analysis, signature: body.signature, playback: body.playback, history: [],
     };
     await saveSession(session);

@@ -1,6 +1,7 @@
 """Photo-read text vetting, public error bodies, request size caps and output logging."""
 import json
 import logging
+import re
 
 import pytest
 from fastapi.testclient import TestClient
@@ -1310,3 +1311,18 @@ def test_a_chord_sounds_on_through_bars_with_none_printed_but_not_past_no_chord(
     from meetthemusic.analysis import analyze
     _, _, playback = analyze(_xml(4, 4, 4, 4, 4), [(2, ["D7"]), (4, ["N.C."])])
     assert sorted({(e[0], e[1]) for e in playback.events if e[3] == 1}) == [(4.0, 4.0), (8.0, 4.0)]
+
+
+def test_the_page_never_fetches_what_the_live_sites_policy_blocks():
+    """Songs opened fine in development and failed on the live site: the page fetched its picture from a data: address, which connect-src 'self' blocks."""
+    assert "connect-src 'self';" in main._security_headers()["Content-Security-Policy"]
+    web = Path(main.__file__).resolve().parent.parent / "web"
+    for name in ("app.js", "playback.js", "log.js"):
+        code = "\n".join(line for line in (web / name).read_text().splitlines() if not line.lstrip().startswith("//"))
+        assert not re.search(r"""fetch\(\s*[`"'](?!/)""", code), name  # every address starts at this site's root
+
+
+def test_on_a_phone_the_page_keeps_no_room_for_a_playback_bar_that_isnt_there():
+    css = (Path(main.__file__).resolve().parent.parent / "web" / "style.css").read_text()
+    phone = css[css.index("Phones: one pane at a time"):]
+    assert re.search(r"\n  body \{[^}]*padding-bottom: 0;", phone)
