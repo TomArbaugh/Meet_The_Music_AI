@@ -214,10 +214,17 @@ def page(*symbols):
 
 
 def test_chords_change_only_where_both_new_readings_agree(monkeypatch, setup):
-    fake = use(monkeypatch, readings=[page("C", "G7", "Am", "F"), page("C", "G7", "A7", "F")])
-    body = check(song(chords=[(1, ["C"]), (2, ["G"]), (3, ["Dm"]), (4, ["F"])]), "chords")
-    assert [c["symbol"] for c in body["analysis"]["chords"]] == ["C", "G7", "Dm", "F"]
+    fake = use(monkeypatch, readings=[page("C6", "G7", "Am", "F6"), page("C6", "G7", "A7", "F6")])
+    body = check(song(chords=[(1, ["C6"]), (2, ["G"]), (3, ["Dm"]), (4, ["F6"])]), "chords")
+    assert [c["symbol"] for c in body["analysis"]["chords"]] == ["C6", "G7", "Dm", "F6"]
     assert "bar 2." in body["text"] and fake.calls == ["vision", "vision"] and setup == []
+
+
+def test_note_names_taken_for_chords_are_cleared_when_the_chords_are_checked_again(monkeypatch, setup):
+    """A page saved before a letter by itself stopped counting as a chord."""
+    use(monkeypatch, readings=[page("E", "E", "G", "E"), page("E", "E", "G", "E")])
+    body = check(song(chords=[(1, ["E"]), (2, ["E"]), (3, ["G"]), (4, ["E"])]), "chords")
+    assert body["analysis"]["chords"] == [] and not [e for e in body["playback"]["events"] if e[3] == 1]
 
 
 def test_chord_symbols_are_not_doubled_or_lost_by_another_check(monkeypatch):

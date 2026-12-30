@@ -3,6 +3,7 @@
 Anything printed on a page ends up as "facts" the chat model trusts, so a title or chord symbol is held to a
 short, plain shape: titles are trimmed and limited in length and number, chord symbols must look like chord names.
 A symbol that doesn't is left out and the person is told, with the forms the app does understand.
+A letter by itself (C) is a major chord only on a page that also has fuller chord names (G7, Am); otherwise it is the name of a note.
 """
 from __future__ import annotations
 
@@ -19,7 +20,10 @@ _ACC = r"(?:#|b|♯|♭)"
 # A root, then only the pieces chord names are made of, then an optional bass note: Am7, EbM7, G7/D, D7b5b9, Cmaj7(#11), C6/9.
 SAFE_CHORD = re.compile(rf"^[A-G]{_ACC}?(?:maj|min|dim|aug|sus|add|alt|no|m|M|o|b|#|♯|♭|\+|-|°|ø|Δ|\(|\)|/|,|\d)*(?:/[A-G]{_ACC}?)?$")
 
-ACCEPTED_FORMS = "C, Cm, C7, Cmaj7, Cm7, Cdim, Caug, Csus4, C6, C9, Cm7b5, C7#9, Cadd9, C/E (flats written b, sharps #)"
+# A letter by itself (E, Bb, F#) names a note as often as a chord: beginners' music prints the name of every note over or under it.
+BARE_LETTER = re.compile(rf"^[A-G]{_ACC}?$")
+
+ACCEPTED_FORMS = "Cmaj, Cm, C7, Cmaj7, Cm7, Cdim, Caug, Csus4, C6, C9, Cm7b5, C7#9, Cadd9, C/E (flats written b, sharps #)"
 
 
 def clean_text(text: str, limit: int) -> str:
@@ -61,6 +65,10 @@ def clean_reading(reading: VisionReading) -> tuple[VisionReading, list[str]]:
             chords.append(VisionChords(measure=entry.measure, symbols=keep))
 
     notes = []
+    names = [s for c in chords for s in c.symbols]
+    if names and all(BARE_LETTER.match(s) for s in names):
+        chords = []
+        notes.append(f"{len(names)} letter(s) with nothing after them were taken as note names, not chords: {', '.join(dict.fromkeys(names))}.")
     if flagged:
         shown = []
         for s in list(dict.fromkeys(flagged))[:6]:

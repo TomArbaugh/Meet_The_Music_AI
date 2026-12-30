@@ -13,7 +13,16 @@ class Player {
     this._raf = 0;
   }
 
+  // Called from the tap on ▶: a phone only lets sound start from a tap.
   _ensureContext() {
+    // An iPhone treats sound made by a page as background noise and mutes it with the ring/silent switch, in every browser.
+    // This says it is music the person asked for, like a song in a music app. Other browsers don't have it.
+    if (navigator.audioSession) { try { navigator.audioSession.type = "playback"; } catch { /* sound still plays with the ringer on */ } }
+    // After a call, or time in the background, an iPhone can leave the sound "interrupted" for good: start afresh.
+    if (this.ctx && (this.ctx.state === "interrupted" || this.ctx.state === "closed")) {
+      if (this.ctx.state !== "closed") this.ctx.close().catch(() => {});
+      this.ctx = null;
+    }
     if (!this.ctx) {
       this.ctx = new (window.AudioContext || window.webkitAudioContext)();
       // Master chain: gentle compression plus a little slapback delay for room.
@@ -125,7 +134,7 @@ class Player {
     const span = data.measures.filter((m) => m.n >= first && m.n <= last);
     if (!span.length) return false;
     this._ensureContext();
-    if (this.ctx.state === "suspended") this.ctx.resume();
+    if (this.ctx.state !== "running") this.ctx.resume().catch(() => logAction("sound_blocked", { state: this.ctx.state }));
 
     this._data = data;
     this._from = Math.min(...span.map((m) => m.start));

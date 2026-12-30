@@ -49,7 +49,7 @@ def test_titles_and_issues_are_trimmed_and_limited():
 
 def test_wild_measure_numbers_and_chord_floods_are_dropped():
     r, notes = clean_reading(reading(chord_symbols=[VisionChords(measure=0, symbols=["C"]), VisionChords(measure=5000, symbols=["D"]),
-                                                    VisionChords(measure=3, symbols=["C"] * 30)]))
+                                                    VisionChords(measure=3, symbols=["C7"] * 30)]))
     assert [c.measure for c in r.chord_symbols] == [3] and len(r.chord_symbols[0].symbols) == 8
     assert notes
 
@@ -1326,3 +1326,56 @@ def test_on_a_phone_the_page_keeps_no_room_for_a_playback_bar_that_isnt_there():
     css = (Path(main.__file__).resolve().parent.parent / "web" / "style.css").read_text()
     phone = css[css.index("Phones: one pane at a time"):]
     assert re.search(r"\n  body \{[^}]*padding-bottom: 0;", phone)
+
+
+def test_a_letter_by_itself_is_a_note_name_not_a_chord():
+    """Jingle Bells with the name of every note printed: 32 letters were played as 32 chords under the tune."""
+    page = [["E", "E", "E"], ["E", "E", "E"], ["E", "G", "C", "D"], ["E"], ["F#", "Bb", "(C)", "F♯"]]
+    r, notes = clean_reading(reading(chord_symbols=[VisionChords(measure=i, symbols=s) for i, s in enumerate(page, 1)]))
+    assert r.chord_symbols == [] and len(notes) == 1 and "note names" in notes[0]
+    colored = ["Cmaj", "CM", "Cm", "C-", "C7", "C6", "C+", "C°", "Csus4", "C/E", "Bbm", "F#7"]
+    r, notes = clean_reading(reading(chord_symbols=[VisionChords(measure=i, symbols=[s]) for i, s in enumerate(colored, 1)]))
+    assert [c.symbols for c in r.chord_symbols] == [[s] for s in colored] and not notes
+
+
+def test_every_chord_form_the_app_suggests_can_be_played():
+    from meetthemusic.analysis import chord_info
+    for form in ACCEPTED_FORMS.split(" (")[0].split(", "):
+        assert is_chord_name(form) and chord_info(form, 1, None)[1] is not None, form
+    assert chord_info("Cmaj", 1, None)[0].pitches == ["C", "E", "G"] == chord_info("CM", 1, None)[0].pitches
+
+
+def test_plain_letters_are_major_chords_on_a_page_with_fuller_chords():
+    page = [["C"], ["C", "G7", "C"], ["F", "Bb"]]
+    r, notes = clean_reading(reading(chord_symbols=[VisionChords(measure=i, symbols=s) for i, s in enumerate(page, 1)]))
+    assert [c.symbols for c in r.chord_symbols] == page and not notes
+    for full in ("Am", "C/E", "Cmaj"):  # one is enough, wherever it stands
+        r, _ = clean_reading(reading(chord_symbols=[VisionChords(measure=1, symbols=["C"]), VisionChords(measure=9, symbols=[full])]))
+        assert [c.symbols for c in r.chord_symbols] == [["C"], [full]]
+    r, notes = clean_reading(reading(chord_symbols=[VisionChords(measure=1, symbols=["C", "D.S."])]))  # a mark that isn't a chord doesn't vouch for the letters
+    assert r.chord_symbols == [] and len(notes) == 2
+
+
+def test_play_tells_an_iphone_it_is_music_before_any_sound_is_made():
+    """An iPhone's ring/silent switch mutes a page's sound in every browser, unless the page says it is playing music. Runs the player with node."""
+    import shutil
+    import subprocess
+    if not shutil.which("node"):
+        pytest.skip("node isn't installed")
+    code = (Path(main.__file__).resolve().parent.parent / "web" / "playback.js").read_text()
+    script = """
+    const told = [], made = [];
+    const node = () => new Proxy(function () {}, { get: (t, k) => k === "connect" ? (n) => n : k === "value" ? 0 : node(), set: () => true, apply: () => node() });
+    class AudioContext { constructor() { told.push(navigator.audioSession.type); this.state = "suspended"; this.currentTime = 0; made.push(this); }
+      createDynamicsCompressor() { return node(); } createDelay() { return node(); } createGain() { return node(); } createOscillator() { return node(); }
+      resume() { this.state = "running"; return Promise.resolve(); } close() { this.state = "closed"; return Promise.resolve(); } }
+    Object.defineProperty(globalThis, "navigator", { value: { audioSession: { type: "auto" } }, configurable: true });
+    globalThis.window = { AudioContext }; globalThis.logAction = () => {}; globalThis.requestAnimationFrame = () => 0; globalThis.cancelAnimationFrame = () => {};
+    const song = { measures: [{ n: 1, start: 0, dur: 4 }], events: [[0, 1, 60, 0]] };
+    %s
+    const p = new Player(); p.play(song, 1, 1); const first = p.ctx.state;
+    p.ctx.state = "interrupted"; p.play(song, 1, 1);  // a phone call came in
+    console.log(JSON.stringify({ told, contexts: made.length, first, second: p.ctx.state })); process.exit(0);
+    """ % code.replace('"use strict";', "")
+    out = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert json.loads(out.stdout or "null") == {"told": ["playback", "playback"], "contexts": 2, "first": "running", "second": "running"}, out.stderr[-500:]
