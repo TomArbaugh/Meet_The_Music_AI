@@ -1,0 +1,15 @@
+<style>
+  #site-links { position: fixed; right: 16px; bottom: 16px; z-index: 1000; display: flex; gap: 8px; font: 600 14px system-ui, sans-serif; }
+  #site-links a { padding: 7px 16px; border-radius: 999px; text-decoration: none; box-shadow: 0 4px 14px rgba(0, 0, 0, .35); }
+  #site-links .home { color: #a6f5ec; background: #34244a; border: 1px solid #a6f5ec; }
+  #site-links .prompt { color: #1a1024; background: linear-gradient(100deg, #f9d36e, #ff8a3d 45%, #e2479b); border: 1px solid transparent; }
+  @media (max-width: 760px) { #site-links { right: auto; left: 64px; font-size: 12px; } #site-links a { padding: 6px 11px; } }  /* Phoenix is wider than a phone */
+</style>
+<nav id="site-links" aria-label="Other pages">
+  <a class="home" href="https://tomarbaugh.com">Back to TomArbaugh.com</a>
+  <a class="prompt" href="https://meetthemusic.live" >Try Meet the Music</a>
+</nav>
+<script>
+  // Phoenix opens on the last 7 days, which would hide these chats once they are older. Runs before Phoenix's own code; a visitor's choice is kept.
+  try { localStorage.getItem("arize-phoenix-preferences") || localStorage.setItem("arize-phoenix-preferences", '{"state":{"lastNTimeRangeKey":"3650d"},"version":0}'); } catch { /* storage is blocked: 7 days */ }
+</script>

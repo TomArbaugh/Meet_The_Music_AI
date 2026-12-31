@@ -56,8 +56,12 @@ class Analysis(BaseModel):
     measure_text: list[str] = []
     lower_staves: list[str] = []  # the staves under the top one (the piano of a solo page, the left hand of a piano page), bar by bar with the beat of each note
     rotation_applied: int = 0
-    warnings: list[str] = []
+    warnings: list[str] = []  # notes about how the page was read, for us: not on the page, and not given to the chat (for_chat)
     turned_down: list[Weak] = []  # why this picture was turned down; empty for a reading that passed. It stays when the person opens it anyway
+
+    def for_chat(self) -> dict:
+        """What the chat is given. Not the warnings: they are about how the page was read, and it took them for facts about the music."""
+        return self.model_dump(mode="json", exclude_none=True, exclude={"warnings"})
 
 
 class PlaybackMeasure(BaseModel):
@@ -316,7 +320,8 @@ def normalize_chord_symbol(symbol: str) -> str:
         return f"{m[1]}{m[2].replace('b', '-')}b5" + (f"/{m[3]}{m[4].replace('b', '-')}" if m[3] else "")
     s = re.sub(r"7?\(?alt\)?(?=/|$)", "7b9#9#5", s)  # C7alt: the altered dominant, with both ninths and a raised fifth
     s = re.sub(r"(?:°|dim|(?<=[A-G#b])o)\(?maj7\)?", "mM7b5", s)  # G°maj7: a diminished chord with a major seventh
-    s = re.sub(r"\((maj7|[b#+]\d+(?:[b#+]\d+)*)\)", r"\1", s, flags=re.I)  # C7(b9) → C7b9, Cm(maj7) → Cmmaj7
+    s = re.sub(r"\((maj?7|[b#+]\d+(?:[b#+]\d+)*)\)", r"\1", s, flags=re.I)  # C7(b9) → C7b9, Cm(maj7) → Cmmaj7
+    s = re.sub(r"^([A-G][#b]?)(?:min|mi)", r"\1m", s, flags=re.I)  # AMI7, Ami7, AMIN7 → Am7: a capital M is major only when it isn't MI
     s = re.sub(r"(?<=.)(?:Maj|MAJ|MA|Ma|ma(?!j))(?=\d)", "maj", s)  # CMaj7, CMA7, Cma7 → Cmaj7
     s = re.sub(r"^([A-G][#b]?)6/9", r"\g<1>6add9", s)  # not a slash bass
     s = re.sub(r"^([A-G][#b]?)69$", r"\g<1>6add9", s)

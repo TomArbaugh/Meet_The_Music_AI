@@ -23,7 +23,8 @@ function sendLog() {
   }).catch(() => { /* a log that can't be sent is dropped */ });
 }
 
-fetch("/api/health").then((r) => r.json()).then((h) => { logWanted = !!h.client_log; if (!logWanted) logWaiting = []; }).catch(() => { logWanted = false; logWaiting = []; });
+const siteHealth = fetch("/api/health").then((r) => r.json()); // app.js reads it too
+siteHealth.then((h) => { logWanted = !!h.client_log; if (!logWanted) logWaiting = []; }).catch(() => { logWanted = false; logWaiting = []; });
 setInterval(sendLog, 2000);
 window.addEventListener("pagehide", sendLog);
 window.addEventListener("error", (e) => logAction("page_error", { message: String(e.message).slice(0, 300), at: `${(e.filename || "").split("/").pop()}:${e.lineno}` }));

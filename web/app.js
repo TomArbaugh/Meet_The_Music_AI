@@ -764,24 +764,7 @@ function renderFacts(a) {
   badge.textContent = a.quality;
   dd.append(badge, ` ${a.wrong_length_measures} of ${a.measures} measures don't fit the meter`);
   dl.append(dt, dd);
-
-  const ul = $("warnings");
-  const doubts = (a.turned_down || []).map((w) => w.label.toLowerCase());
-  if (doubts.length) a.warnings = [`Opened anyway: expect mistakes in ${doubts.join(", ")}`, ...a.warnings];
-  ul.replaceChildren(...a.warnings.map((w) => { const li = document.createElement("li"); li.textContent = w; return li; }));
-  // Two or more warnings take one line, with a Details / Hide switch for the list; a single warning shows as it is.
-  const many = a.warnings.length > 1;
-  $("warnings-bar").hidden = !many;
-  $("warnings-count").textContent = `${a.warnings.length} notes about this reading`;
-  setWarningsOpen(!many);
 }
-
-function setWarningsOpen(open) {
-  $("warnings").hidden = !open;
-  $("warnings-toggle").textContent = open ? "Hide" : "Details";
-  $("warnings-toggle").setAttribute("aria-expanded", String(open));
-}
-$("warnings-toggle").addEventListener("click", () => setWarningsOpen($("warnings").hidden));
 
 async function renderScore(xml) {
   const el = $("score");
@@ -1217,3 +1200,11 @@ $("chat-form").addEventListener("submit", async (e) => {
   if (sessions.length) await openSession(sessions[0]);
   else await refreshSessionMenu();
 })();
+
+// Link to the Phoenix demo, when there is one.
+siteHealth.then((h) => {
+  if (!h.observability) return;
+  const link = document.getElementById("observability");
+  link.href = h.observability;
+  link.hidden = false;
+}).catch(() => { /* no answer: nothing to link to */ });

@@ -130,7 +130,7 @@ class OllamaLLM:
                    may_play: tuple[str, ...] = ("play_measures", "open_soggy_notes")) -> AsyncIterator[ChatEvent]:
         """Stream a reply with the same tool loop as llm.LLM.chat."""
         model = self.s.ollama_chat_model
-        context = json.dumps(analysis.model_dump(mode="json", exclude_none=True), indent=1)
+        context = json.dumps(analysis.for_chat(), indent=1)
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": f"{CHAT_SYSTEM}\n\n<analysis>\n{context}\n</analysis>" + (f"\n\n{library}" if library else "")},
             *({"role": t.role, "content": t.content} for t in history),

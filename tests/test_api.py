@@ -57,6 +57,14 @@ def test_health():
     assert r.status_code == 200 and r.json()["status"] == "ok"
 
 
+def test_the_page_links_to_phoenix_only_when_there_is_one(monkeypatch):
+    monkeypatch.setattr(main.settings, "observability_url", "")
+    monkeypatch.setattr(main.settings, "phoenix_url", "")
+    assert client.get("/api/health").json()["observability"] is None
+    monkeypatch.setattr(main.settings, "observability_url", "https://phoenix.example")
+    assert client.get("/api/health").json()["observability"] == "https://phoenix.example"
+
+
 def test_analyze_rejects_non_image_with_error_envelope():
     r = client.post("/api/analyze", files={"image": ("x.jpg", b"not an image" * 20, "image/jpeg")})
     assert r.status_code == 400

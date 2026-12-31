@@ -17,6 +17,7 @@ from typing import Any
 
 from .config import get_settings
 from .logging_setup import log_event
+from .tracing import step
 
 LONG_S = 60.0  # the page says a reading takes up to a minute; more than this is worth telling
 PAGE_READ_BY_S = 28.0  # a page Claude is still reading by now is a crowded one
@@ -119,7 +120,7 @@ def run(command: list[str], timeout: float, **kwargs: Any) -> subprocess.Complet
     """subprocess.run with its output kept as text, except that it waits its turn (_turn) and ends at once when the person stops the reading.
     The wait doesn't count against `timeout`."""
     now = _progress.get()
-    with _turn(command, now):
+    with _turn(command, now), step("note reader", "TOOL"):
         return _run(command, timeout, now, **kwargs)
 
 

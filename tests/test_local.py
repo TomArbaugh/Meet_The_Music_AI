@@ -103,8 +103,10 @@ def test_chat_streams_text_and_runs_the_play_tool():
         return ndjson({"message": {"content": "Hear the leap?"}, "done": False}, {"done": True, "done_reason": "stop"})
 
     async def collect():
-        return [e async for e in make(handler).chat(ANALYSIS, [], "play bar 2")]
+        noted = ANALYSIS.model_copy(update={"warnings": ["Extra bars left out"]})
+        return [e async for e in make(handler).chat(noted, [], "play bar 2")]
     events = run(collect())
+    assert "Extra bars" not in json.dumps(calls)  # notes about the reading are not for the chat
     assert ("play", 2, 2) in events
     assert "".join(e[1] for e in events if e[0] == "text") == "Listen to bar 2. Hear the leap?"
     tool_msg = calls[1]["messages"][-1]

@@ -35,6 +35,7 @@ echo "  - create/update the CloudFormation stack '$STACK' in $APP_REGION: a 3 GB
 echo "    a log group, a \$${MONTHLY_BUDGET_USD:-10} monthly AWS budget alert to $ALERT_EMAIL and an error alarm"
 echo "  - create a small DynamoDB table that keeps the month's model spend (capped at \$${MODEL_BUDGET_USD:-9} a month) and each visitor's day"
 echo "    (${VISITOR_MAX_SONGS:-30} songs and \$${VISITOR_MAX_USD:-0.5} of model use per visitor per day)"
+echo "  - keep the site awake with a visit every 5 minutes, and switch it off for the rest of the month if Lambda costs \$${LAMBDA_CAP_USD:-15}"
 echo "  - use the $LLM_PROVIDER model provider (anthropic = Claude Haiku through the Claude API, signed in to as the role meetthemusic-app)"
 
 # What the site was last deployed with, by the stack's name for it (empty if there is none).
@@ -44,6 +45,10 @@ saved() { aws cloudformation describe-stacks --region "$APP_REGION" --stack-name
 DOMAIN_NAME="${DOMAIN_NAME-$(saved DomainName)}"
 CERTIFICATE_ARN="${CERTIFICATE_ARN-$(saved CertificateArn)}"
 [[ -z "$DOMAIN_NAME" ]] || echo "  - serve the site at https://$DOMAIN_NAME"
+
+# The Phoenix demo the page links to (deploy/phoenix/setup.sh). Kept from the last deploy too; OBSERVABILITY_URL= (empty) takes the link off.
+OBSERVABILITY_URL="${OBSERVABILITY_URL-$(saved ObservabilityUrl)}"
+[[ -z "$OBSERVABILITY_URL" ]] || echo "  - link to the Phoenix demo at $OBSERVABILITY_URL"
 
 # The Claude sign-in. Checked first, before anything is built or made.
 RULE="${FEDERATION_RULE_ID:-}" ORG="${CLAUDE_ORGANIZATION_ID:-}" SERVICE="${SERVICE_ACCOUNT_ID:-}" WORKSPACE="${WORKSPACE_ID:-}"
@@ -101,7 +106,7 @@ done
 
 # The stack's settings, none of them secret.
 ALERT_EMAIL="$ALERT_EMAIL" PREFIX="$PREFIX" LLM_PROVIDER="$LLM_PROVIDER" BEDROCK_REGION="$BEDROCK_REGION" IMAGE="$IMAGE" \
-RULE="$RULE" ORG="$ORG" SERVICE="$SERVICE" WORKSPACE="$WORKSPACE" DOMAIN_NAME="$DOMAIN_NAME" CERTIFICATE_ARN="$CERTIFICATE_ARN" \
+RULE="$RULE" ORG="$ORG" SERVICE="$SERVICE" WORKSPACE="$WORKSPACE" DOMAIN_NAME="$DOMAIN_NAME" CERTIFICATE_ARN="$CERTIFICATE_ARN" OBSERVABILITY_URL="$OBSERVABILITY_URL" \
 python3 - "$WORK/params.json" <<'PY'
 import json, os, sys
 e = os.environ.get
@@ -110,9 +115,11 @@ params = {
     "FederationRuleId": e("RULE"), "OrganizationId": e("ORG"), "ServiceAccountId": e("SERVICE"), "WorkspaceId": e("WORKSPACE"), "AlertEmail": e("ALERT_EMAIL"),
     "BedrockRegion": e("BEDROCK_REGION"), "LlmProvider": e("LLM_PROVIDER"),
     "MonthlyBudgetUsd": e("MONTHLY_BUDGET_USD") or "10", "MonthlyModelBudgetUsd": e("MODEL_BUDGET_USD") or "9",
+    "LambdaCapUsd": e("LAMBDA_CAP_USD") or "15",
     "VisitorMaxSongs": e("VISITOR_MAX_SONGS") or "30", "VisitorMaxUsd": e("VISITOR_MAX_USD") or "0.5",
     "MaxUploadMb": e("MAX_UPLOAD_MB") or "5", "Embeddings": e("EMBEDDINGS") or "off",
     "DomainName": e("DOMAIN_NAME") or "", "CertificateArn": e("CERTIFICATE_ARN") or "",
+    "ObservabilityUrl": e("OBSERVABILITY_URL") or "",
     "SoggyNotesUrl": e("SOGGY_NOTES_URL") or "https://www.soggynotes.com",
 }
 json.dump([f"{k}={v}" for k, v in params.items()], open(sys.argv[1], "w"))

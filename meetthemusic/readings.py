@@ -17,8 +17,8 @@ MAX_SYMBOL_CHARS, MAX_PER_MEASURE, MAX_CHORDS, MAX_MEASURE = 16, 8, 400, 999
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 _ACC = r"(?:#|b|♯|♭)"
-# A root, then only the pieces chord names are made of, then an optional bass note: Am7, EbM7, G7/D, D7b5b9, Cmaj7(#11), C6/9.
-SAFE_CHORD = re.compile(rf"^[A-G]{_ACC}?(?:maj|min|dim|aug|sus|add|alt|no|m|M|o|b|#|♯|♭|\+|-|°|ø|Δ|\(|\)|/|,|\d)*(?:/[A-G]{_ACC}?)?$")
+# A root, then only the pieces chord names are made of, then an optional bass note: Am7, AMI7, EbM7, EbMA7, G7/D, D7b5b9, Cmaj7(#11), C6/9.
+SAFE_CHORD = re.compile(rf"^[A-G]{_ACC}?(?:(?i:maj|min|ma|mi)|dim|aug|sus|add|alt|no|m|M|o|b|#|♯|♭|\+|-|°|ø|Δ|\(|\)|/|,|\d)*(?:/[A-G]{_ACC}?)?$")
 
 # A letter by itself (E, Bb, F#) names a note as often as a chord: beginners' music prints the name of every note over or under it.
 BARE_LETTER = re.compile(rf"^[A-G]{_ACC}?$")

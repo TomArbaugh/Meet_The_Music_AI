@@ -1,7 +1,9 @@
+from pathlib import Path
+
 import pytest
 from music21 import key
 
-from meetthemusic.analysis import analyze, chord_info, normalize_chord_symbol
+from meetthemusic.analysis import Analysis, analyze, chord_info, normalize_chord_symbol
 
 from .helpers import scale_musicxml
 
@@ -54,7 +56,9 @@ def test_several_pieces_warns():
 
 @pytest.mark.parametrize(
     "printed, figure",
-    [("EbM7", "E-M7"), ("B♭7/F", "B-7/F"), ("G7+5", "G7#5"), ("C+", "Caug"), ("C♯°7", "C#dim7"), ("GM9/F#", "GM9/F#")],
+    [("EbM7", "E-M7"), ("B♭7/F", "B-7/F"), ("G7+5", "G7#5"), ("C+", "Caug"), ("C♯°7", "C#dim7"), ("GM9/F#", "GM9/F#"),
+     ("AMI7", "Am7"), ("Dmi7", "Dm7"), ("BbMI7", "B-m7"), ("FMI6", "Fm6"), ("EMin7", "Em7"), ("CMIN", "Cm"), ("F#MI7(b5)", "F#m7b5"), ("CMI(MA7)", "CmM7"),
+     ("EMI9/G", "Em9/G"), ("CMA7", "Cmaj7"), ("CM7", "CM7"), ("Edim7", "Edim7")],
 )
 def test_normalize_chord_symbol(printed, figure):
     assert normalize_chord_symbol(printed) == figure
@@ -108,3 +112,29 @@ def test_a_chord_under_a_whole_note_held_over_from_the_bar_before_is_played():
 def test_chord_spellings_that_used_to_be_silent_or_wrong(symbol, notes):
     from meetthemusic.analysis import chord_info
     assert chord_info(symbol, 1, None)[0].pitches == notes.split()
+
+
+def test_the_chat_is_not_given_the_notes_about_the_reading():
+    a = Analysis(measures=2, warnings=["Extra bars left out"])
+    assert "warnings" not in a.for_chat() and a.for_chat()["measures"] == 2
+    for client in ("llm", "converse", "local"):  # every way of reaching a model
+        source = (Path(__file__).parent.parent / "meetthemusic" / f"{client}.py").read_text()
+        assert "analysis.for_chat()" in source and "analysis.model_dump" not in source
+
+
+@pytest.mark.parametrize("symbol", ["AMI7", "Ami7", "AMi7", "AMIN7", "A-7"])
+def test_mi_is_minor_wherever_a_chord_is_read(symbol):
+    from meetthemusic.readings import is_chord_name
+    from meetthemusic.soggynotes import _seventh_chord
+
+    assert is_chord_name(symbol)
+    info, _ = chord_info(symbol, 1, key.Key("G"))
+    assert info.pitches == ["A", "C", "E", "G"] and info.roman == "ii7"
+    assert _seventh_chord(symbol)["modes"] == ["2"]  # Dorian: a minor 7
+
+
+def test_ma_is_still_major():
+    from meetthemusic.readings import is_chord_name
+
+    for symbol in ("CMA7", "Cma7", "CM7", "Cmaj7"):
+        assert is_chord_name(symbol) and chord_info(symbol, 1, None)[0].pitches == ["C", "E", "G", "B"]

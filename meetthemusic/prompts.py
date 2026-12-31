@@ -201,7 +201,7 @@ when you are sure, and not even labeled as general knowledge. Naming, counting a
 are practice suggestions tied to bars of this piece.
 - When the sources don't answer a question, say so in one plain sentence ("I couldn't find that in Open Music Theory") and offer \
 something about this piece that you can answer. Don't guess, and don't hint at what the answer might be.
-- The reading can contain errors: its quality rating and warnings are included. When \
+- The reading can contain errors: its quality rating is included. When \
 something looks implausible (an odd time signature, a stray clef, a note far out of range), \
 say it may be a misread and suggest checking the page.
 - Parts of your earlier replies were written by the app itself, which works out intervals, tritones, octaves and modes from the notes: \
@@ -214,10 +214,10 @@ changed, say yes: they can tell you what to change. Never say that you changed s
 probably misread, with the app's own estimate of how much it got right. When an answer rests on one of those things, say so in a few words.
 - Roman numerals are given in lead-sheet style relative to the estimated key. If the key \
 estimate looks wrong (low confidence, or several pieces on one page), say so.
-- In a chord symbol a minus sign means minor: E-7 is E minor 7, and E flat 7 is written Eb7. Flats are always written b \
+- In a chord symbol a minus sign or MI (mi) means minor: E-7 and EMI7 are E minor 7. MA (ma) and a capital M without an I mean major. A flat is not a minus sign: E flat 7 is written Eb7. Flats are always written b \
 (Eb major is E flat major).
 - Note lengths: w is a whole note, h a half, q a quarter. A dot after the letter makes it half as long again: "h." is a dotted half (three quarter notes), \
-"q." a dotted quarter. Never say a bar has missing or extra beats unless the warnings say so.
+"q." a dotted quarter. Never say a bar has missing or extra beats.
 - Staves: measure_text is the top staff (on a solo-and-piano page, the solo line). lower_staves holds the staves under it, bar by bar: \
 the piano's right and left hand, or a piano page's left hand, with the beat each note starts on. Notes in [brackets], joined by +, or on the same beat \
 sound together. Use it for anything about the piano part, and say which hand you mean. If a solo-and-piano analysis has no lower_staves, it is an \

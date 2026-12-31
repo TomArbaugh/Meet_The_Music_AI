@@ -463,7 +463,7 @@ class LLM:
         """
         self.budget.check()
         model = self.s.chat_model
-        context = json.dumps(analysis.model_dump(mode="json", exclude_none=True), indent=1)
+        context = json.dumps(analysis.for_chat(), indent=1)
         messages: list[dict[str, Any]] = [{"role": t.role, "content": t.content} for t in history]
         messages.append({"role": "user", "content": message})
         system = [

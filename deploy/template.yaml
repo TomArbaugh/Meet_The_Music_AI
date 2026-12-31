@@ -26,6 +26,8 @@ Parameters:
   SoggyNotesUrl: {Type: String, Default: "https://www.soggynotes.com"}
   DomainName: {Type: String, Default: "", Description: "Optional, such as meetthemusic.live, without www. Its www address is sent on to it. Needs CertificateArn."}
   CertificateArn: {Type: String, Default: "", Description: "ACM certificate for DomainName and www.DomainName, made in us-east-1 (CloudFront only reads certificates from there)."}
+  LambdaCapUsd: {Type: Number, Default: 15, Description: "The site is switched off for the rest of the month (UTC) when Lambda has cost this much, minus $1 kept back. See LambdaCap."}
+  ObservabilityUrl: {Type: String, Default: "", Description: "The Phoenix demo the page links to (deploy/phoenix/), such as https://phoenix.meetthemusic.live. Empty = no link."}
   ReservedConcurrency:
     Type: Number
     Default: -1
@@ -127,9 +129,141 @@ Resources:
           MT_READERS_AT_ONCE: "1"   # four at once run out of memory at this MemorySize, and one at a time is as fast on 1.7 CPUs
           MT_RATE_LIMIT_PER_MINUTE: "20"
           MT_LOG_LEVEL: INFO
+          MT_OBSERVABILITY_URL: !Ref ObservabilityUrl   # a link only: nothing is sent there
       FunctionUrlConfig:
         AuthType: AWS_IAM     # only requests signed by our CloudFront get in (UrlFromCdn, InvokeFromCdn below)
         InvokeMode: RESPONSE_STREAM
+      Events:
+        KeepAwake:   # Lambda puts an idle app to sleep, and waking it takes about 5 seconds. This looks like a visit to /api/health.
+          Type: Schedule
+          Properties:
+            Schedule: rate(5 minutes)
+            Input: '{"version":"2.0","routeKey":"$default","rawPath":"/api/health","rawQueryString":"","headers":{"host":"keep-awake"},"requestContext":{"accountId":"anonymous","apiId":"keep-awake","domainName":"keep-awake","domainPrefix":"keep-awake","http":{"method":"GET","path":"/api/health","protocol":"HTTP/1.1","sourceIp":"127.0.0.1","userAgent":"keep-awake"},"requestId":"keep-awake","routeKey":"$default","stage":"$default","time":"01/Jan/2026:00:00:00 +0000","timeEpoch":1767225600000},"isBase64Encoded":false}'
+
+  # What AWS bills for, taken from the line Lambda logs after every request. The usual Duration figure leaves out the time spent waking up.
+  BilledTime:
+    Type: AWS::Logs::MetricFilter
+    DependsOn: Logs
+    Properties:
+      LogGroupName: /aws/lambda/meetthemusic
+      FilterPattern: '[type="REPORT", id_name, id, d1, d2, d3, b1="Billed", b2="Duration:", billed, unit="ms", ...]'
+      MetricTransformations: [{MetricNamespace: MeetTheMusic, MetricName: BilledMs, MetricValue: $billed}]
+
+  Notices:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: meetthemusic-notices
+      Subscription: [{Protocol: email, Endpoint: !Ref AlertEmail}]   # AWS sends one email first, with a link to confirm
+
+  # The monthly cap on Lambda. AWS has no such setting (a budget only sends email, up to a day late), so every 5 minutes this adds up the month
+  # and, at the cap, sets the app's concurrency to 0: Lambda then refuses every request, at no cost. It undoes that when a new month starts or
+  # the cap is raised. It only undoes its own stop, never one made by hand.
+  LambdaCap:
+    Type: AWS::Serverless::Function
+    DependsOn: CapLogs
+    Properties:
+      FunctionName: meetthemusic-cap
+      Runtime: python3.13
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 256
+      Timeout: 60
+      Environment:
+        Variables:
+          APP: meetthemusic
+          APP_MB: "3008"   # App's MemorySize
+          CAP_USD: !Ref LambdaCapUsd
+          RESERVED: !Ref ReservedConcurrency
+          TABLE: !Ref SpendTable
+          TOPIC: !Ref Notices
+      Policies:
+        - Version: "2012-10-17"
+          Statement:
+            - {Effect: Allow, Action: cloudwatch:GetMetricStatistics, Resource: "*"}   # this action can't be narrowed
+            - Effect: Allow
+              Action: [lambda:PutFunctionConcurrency, lambda:DeleteFunctionConcurrency]
+              Resource: !Sub "arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:meetthemusic"
+            - Effect: Allow
+              Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:DeleteItem]
+              Resource: !GetAtt SpendTable.Arn
+              Condition: {"ForAllValues:StringEquals": {"dynamodb:LeadingKeys": [lambda-cap]}}
+            - {Effect: Allow, Action: sns:Publish, Resource: !Ref Notices}
+      Events:
+        Check: {Type: Schedule, Properties: {Schedule: rate(5 minutes)}}
+      InlineCode: |
+        import os
+        from datetime import datetime, timezone
+
+        import boto3
+
+        E = os.environ
+        KEEP_BACK = 1.0  # dollars: the figures run a few minutes late
+        USD_PER_GB_S, FREE_GB_S = 0.0000133334, 400_000  # Arm, us-east-2; the free allowance is every month's
+        USD_PER_REQUEST, FREE_REQUESTS = 0.0000002, 1_000_000
+        MARK = {"pk": {"S": "lambda-cap"}}  # there while the site is stopped by this
+
+
+        def total(cloudwatch, now, namespace, name, dimensions=()):
+            start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            found = cloudwatch.get_metric_statistics(Namespace=namespace, MetricName=name, Dimensions=list(dimensions), StartTime=start,
+                                                     EndTime=now, Period=3600, Statistics=["Sum"])
+            return sum(p["Sum"] for p in found["Datapoints"])
+
+
+        def cost(ms, requests):
+            gb_s = ms / 1000 * int(E["APP_MB"]) / 1024
+            return max(gb_s - FREE_GB_S, 0) * USD_PER_GB_S + max(requests - FREE_REQUESTS, 0) * USD_PER_REQUEST
+
+
+        def handler(event, context, aws=boto3.client, now=None):
+            now = now or datetime.now(timezone.utc)
+            app = E["APP"]
+            of_app = [{"Name": "FunctionName", "Value": app}]
+            watch, functions, table = aws("cloudwatch"), aws("lambda"), aws("dynamodb")
+            ms = max(total(watch, now, "MeetTheMusic", "BilledMs"), total(watch, now, "AWS/Lambda", "Duration", of_app))
+            spent = cost(ms, total(watch, now, "AWS/Lambda", "Invocations", of_app))
+            cap = float(E["CAP_USD"])
+            over = spent >= cap - KEEP_BACK
+            stopped = "Item" in table.get_item(TableName=E["TABLE"], Key=MARK, ConsistentRead=True)
+
+            def tell(subject, text):
+                aws("sns").publish(TopicArn=E["TOPIC"], Subject=subject, Message=text)
+
+            if over:
+                functions.put_function_concurrency(FunctionName=app, ReservedConcurrentExecutions=0)
+                if not stopped:
+                    table.put_item(TableName=E["TABLE"], Item=MARK)
+                    tell("Meet the Music is switched off", f"Lambda has cost about ${spent:.2f} this month and the cap is ${cap:.2f}. "
+                         "The site comes back by itself on the 1st (UTC), or within 5 minutes of deploying a higher LAMBDA_CAP_USD.")
+            elif stopped:
+                if int(E["RESERVED"]) >= 0:
+                    functions.put_function_concurrency(FunctionName=app, ReservedConcurrentExecutions=int(E["RESERVED"]))
+                else:
+                    functions.delete_function_concurrency(FunctionName=app)
+                table.delete_item(TableName=E["TABLE"], Key=MARK)
+                tell("Meet the Music is back on", f"Lambda has cost about ${spent:.2f} this month and the cap is ${cap:.2f}.")
+            result = {"spent_usd": round(spent, 4), "gb_seconds": round(ms / 1000 * int(E["APP_MB"]) / 1024), "cap_usd": cap, "over": over}
+            print(result)
+            return result
+
+  CapLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: {LogGroupName: /aws/lambda/meetthemusic-cap, RetentionInDays: 30}
+
+  CapAlarm:   # the cap only holds while its check works
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: meetthemusic-cap-not-working
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref LambdaCap}]
+      Statistic: Sum
+      Period: 900
+      EvaluationPeriods: 1
+      Threshold: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref Notices]
 
   # CloudFront signs every request to the function, so no shared secret is kept anywhere. For POST and PUT the browser has to send the SHA-256
   # of the body in x-amz-content-sha256 (web/app.js, post()), because Lambda takes no unsigned bodies.

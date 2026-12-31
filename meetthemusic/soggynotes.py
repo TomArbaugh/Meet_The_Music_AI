@@ -378,8 +378,8 @@ def offer(earlier_replies: list[str], several: bool = False, how: str = "") -> s
 
 _BY_HALF_STEPS = {1: "minor-2", 2: "major-2", 3: "minor-3", 4: "major-3", 5: "perfect-4", 7: "perfect-5", 8: "minor-6", 9: "major-6", 10: "minor-7", 11: "major-7"}
 # Soggy Notes plays the 1-3-5-7 chord of each mode, so a seventh chord is the mode it belongs to.
-_CHORD_MODES = ((re.compile(r"(?:maj|ma|M|Δ|\^)7|Δ"), 1), (re.compile(r"7"), 5), (re.compile(r"(?:-|m|min|mi)7"), 2),
-                (re.compile(r"ø7?|(?:-|m|min|mi)7\(?b5\)?"), 7))
+_CHORD_MODES = ((re.compile(r"(?:(?i:maj|ma)|M|Δ|\^)7|Δ"), 1), (re.compile(r"7"), 5), (re.compile(r"(?:-|m|(?i:min|mi))7"), 2),
+                (re.compile(r"ø7?|(?:-|m|(?i:min|mi))7\(?b5\)?"), 7))
 
 
 _COUNT = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth", "eleventh")

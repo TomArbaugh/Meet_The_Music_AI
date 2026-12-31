@@ -135,6 +135,13 @@ class Settings(BaseSettings):
     # in its VITE_ALLOWED_PARENT_ORIGINS or it ignores the settings it is sent.
     soggy_notes_url: str = "https://www.soggynotes.com"
 
+    # --- Phoenix (traces) ---------------------------------------------------
+    # Development only: where every Claude call is sent to be looked at (tracing.py, deploy/phoenix/record.sh). Empty = off. Photos are never sent.
+    phoenix_url: str = ""
+    phoenix_project: str = "meetthemusic"
+    # The public demo: a read-only Phoenix with chats we picked. The page links to it; nothing is sent there. Empty = no link.
+    observability_url: str = ""
+
     log_level: str = "INFO"
     # Development: a copy of the log is kept in this folder, and the files behind each reading next to it (.data/readings/). Empty turns
     # both off. Production keeps no files: its log goes to CloudWatch.
@@ -174,6 +181,10 @@ class Settings(BaseSettings):
             problems.append("MT_SIGNING_SECRET must be set to at least 32 random characters in production")
         if not self.soggy_notes_url.startswith("https://"):
             problems.append("MT_SOGGY_NOTES_URL must be an https:// address in production")
+        if self.phoenix_url:
+            problems.append("MT_PHOENIX_URL is development only: visitors' chats aren't sent to Phoenix")
+        if self.observability_url and not self.observability_url.startswith("https://"):
+            problems.append("MT_OBSERVABILITY_URL must be an https:// address in production")
         if problems:
             raise ValueError("Production settings rejected: " + "; ".join(problems))
         return self

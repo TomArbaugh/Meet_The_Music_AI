@@ -58,6 +58,7 @@ from .systems import count_bars, read_by_systems, read_rows, refill_short_bars
 from .prompts import OFF_TOPIC_REPLY, TURNED_DOWN_NOTE, edit_input
 from .reply_limit import ReplyLimiter, without_notes
 from .signing import sign, sign_music, verify, verify_music
+from . import tracing
 from .songs import cut_after, lines_of, numbered, staves_on
 from .validation import check_declared_type, to_jpeg_bytes, validate_and_normalize
 
@@ -78,6 +79,7 @@ library = Library.load(embeddings=settings.embeddings, aws_region=settings.aws_r
 log_event("library_loaded", passages=len(library.passages))
 log_event("server_started", env=settings.env, llm_provider=settings.llm_provider, vision_model=settings.vision_model, chat_model=settings.chat_model,
           embeddings=settings.embeddings, soggy_notes=settings.soggy_notes_url, log_dir=settings.log_dir or None)
+tracing.start(settings)
 _llm: LLM | ConverseLLM | OllamaLLM | None = None
 
 
@@ -208,7 +210,8 @@ async def unhandled_error_handler(request: Request, exc: Exception):
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    return {"status": "ok", "llm_provider": settings.llm_provider, "client_log": CLIENT_LOG}
+    return {"status": "ok", "llm_provider": settings.llm_provider, "client_log": CLIENT_LOG,
+            "observability": settings.observability_url or settings.phoenix_url or None}  # the page links to it
 
 
 # --- What the page itself did (development only) -------------------------------------------
@@ -544,6 +547,7 @@ async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> 
     await run_in_threadpool(trace.stage, "shown", merged_xml)
     await run_in_threadpool(trace.report, merged_xml, result, playback)
 
+    tracing.note(output=f"{' / '.join(result.titles) or 'Untitled'}: {result.measures} bars, {result.estimated_key or 'key unknown'}, {len(result.chords)} chord symbols, reading quality {result.quality}")
     signature = sign(result, settings.signing_secret)
     answer = AnalyzeResponse(
         request_id=request_id_var.get(),
@@ -1055,6 +1059,13 @@ class EditResponse(BaseModel):
 
 @app.post("/api/edit", response_model=EditResponse)
 async def edit_song(req: EditRequest):
+    tracing.note(input=req.message)
+    answer = await _edit_song(req)
+    tracing.note(output=answer.text)
+    return answer
+
+
+async def _edit_song(req: EditRequest) -> EditResponse:
     """Changes the reading the way the person asked for in the chat (edits.py). Asked for by the page when /api/chat says that the message is such a request."""
     if not verify(req.analysis, req.signature, settings.signing_secret):
         raise AppError(ErrorCode.INVALID_SIGNATURE, "This analysis wasn't produced by this server. Please analyze the photo again.")
@@ -1174,6 +1185,7 @@ async def chat(req: ChatRequest):
     log_event("chat_request", chars=len(req.message), turns=len(req.history), measures=req.analysis.measures, chords_lined_up=req.analysis.chords_aligned,
               asked=None if PRODUCTION else req.message)  # in production what a visitor types is not logged
 
+    tracing.note(input=req.message)
     turned_down = req.analysis.turned_down if req.not_opened else []
     history = [ChatTurn(role=t.role, content=without_notes(t.content) if t.role == "assistant" else t.content) for t in req.history]
     verdict = None
@@ -1185,15 +1197,18 @@ async def chat(req: ChatRequest):
         # Only what they ask for themselves. None of it is ever offered.
         if verdict.edit_request:
             log_event("edit_asked", can=req.can_edit, turned_down=bool(turned_down))
+            tracing.note(output="A change to the song: see the next trace, \"edit song\"." if req.can_edit else OLD_SONG)
             return _sse_reply(_one_event({"type": "edit"}) if req.can_edit else _one_event({"type": "text", "text": OLD_SONG}))
         if turned_down and verdict.open_anyway:
             return _sse_reply(_open_anyway(turned_down))
         if verdict.check_again and req.can_recheck and not turned_down:
             parts = [c for c in recheck.CATEGORIES if c in verdict.wrong_parts] or list(recheck.CATEGORIES)
             log_event("double_check_asked", named=verdict.wrong_parts[:12], clef_named=verdict.right_clef or None)
+            tracing.note(output="Reads the page again: see the next trace, \"check reading again\".")
             return _sse_reply(_one_event({"type": "recheck", "checks": parts, "clef": verdict.right_clef}))
         if not verdict.on_topic:
             log_event("model_output", call="off_topic_reply", text=OFF_TOPIC_REPLY)
+            tracing.note(output=OFF_TOPIC_REPLY)
             async def redirect() -> AsyncIterator[str]:
                 yield _sse({"type": "text", "text": OFF_TOPIC_REPLY})
                 yield _sse({"type": "done", "guarded": True})
@@ -1317,7 +1332,8 @@ async def chat(req: ChatRequest):
             query = f"{history[-2].content if len(history) >= 2 else ''} {query}"
     passages, trace = [], {"keyword": [], "meaning": []}
     if query:
-        passages, trace = await asyncio.to_thread(library.search_with_trace, query)  # embedding the question takes a moment
+        with tracing.step("library search", "RETRIEVER", **{"input.value": query}):
+            passages, trace = await asyncio.to_thread(library.search_with_trace, query)  # embedding the question takes a moment
     log_event("library_search", query=query, passages=[p.id for p in passages], **trace)
 
     visitor = visitor_var.get()
@@ -1428,6 +1444,7 @@ async def chat(req: ChatRequest):
                         "request_id": request_id})
         finally:
             # Every reply is logged as it was sent, whether it finished, was stopped by the visitor or failed part-way.
+            tracing.note(input=req.message, output=_clip("".join(said)))
             log_event("model_output", call="chat", text=_clip("".join(said)), plays=plays, soggy=(soggy or {}).get("label"))
             visitor_var.reset(visitor_token)
             request_id_var.reset(token)
@@ -1486,6 +1503,7 @@ async def _talk_about_it(llm, req: ChatRequest, weak: list[Weak], history: list[
             logging.getLogger("meetthemusic").exception("chat_stream_failed", extra={"event": "chat_stream_failed"})
             yield _sse({"type": "error", "code": "INTERNAL", "message": "The reply stopped unexpectedly.", "request_id": request_id})
         finally:
+            tracing.note(input=req.message, output=_clip("".join(said)))
             log_event("model_output", call="chat", text=_clip("".join(said)), turned_down=True)
             visitor_var.reset(tokens[1])
             request_id_var.reset(tokens[0])
@@ -1554,7 +1572,8 @@ class BodyLimit:
         await self.app(scope, counted_receive, guarded_send)
 
 
-app.add_middleware(BodyLimit)  # added last, so it runs first
+app.add_middleware(BodyLimit)  # runs before everything but the tracing
+app.add_middleware(tracing.TraceRequests)  # added last, so it runs first and sees the whole answer go out
 
 
 if WEB_DIR.exists():

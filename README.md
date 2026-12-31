@@ -65,7 +65,7 @@ A reply runs to 2,000 tokens (`MT_MAX_REPLY_TOKENS`, about 8,000 characters or 1
 - **A poor reading is turned down.** Every category a reading is graded on, except chords and notes on the right staff, gets a score (`meetthemusic/confidence.py`). If any is under 90 (`MT_MIN_SCORE`), the page says "I'm sorry, this picture cannot be read". Nobody can grade a new photo, so these are the app's own estimates, from comparing its readings with each other, with Claude's count of the bars, and with the enlarged beginnings of the lines. A category with nothing to compare isn't counted, and a mistake that both readings make alike isn't noticed. A low score for the rests alone doesn't turn a page down when the beats add up (90 or more).
 - **Why, and opening it anyway.** The reading comes along with the refusal (`{"error": ..., "reading": ...}`) and waits, closed, in the browser. Asked why, the chat explains what fell short, from the app's reasons only (`analysis.turned_down`, covered by the signature). If the person asks for it in the chat, it opens with nothing read again, and they are told what is likely wrong. Neither the page nor the chat brings this up.
 - **Printed words are kept.** The words erased from the page for the note reader (title, composer, dates, margin notes) are stored in the analysis as `printed_text` so the chat can answer history questions from them.
-- **Warnings and errors** show only a short type; the detail goes to the log.
+- **Errors** show only a short type; the detail goes to the log. Notes about how a page was read (`warnings`, such as "Extra bars left out") are for us: they are in the log and the API's answer, but not on the page, and the chat isn't given them.
 - **Track bar.** The playback bar shows how far through the song you are; drag it to move, or set the start before pressing play.
 
 ## Changes asked for in the chat
@@ -90,6 +90,20 @@ The reply says, for everything that was checked, what changed or that nothing di
 ## Logs and grading
 
 Every step writes a log line, and in development the files behind each reading are kept in `.data/readings/`. [LOGGING.md](LOGGING.md) shows how to trace a wrong note to the step that made it, and how to grade a set of photos.
+
+## Phoenix (a public demo of the traces)
+
+[Phoenix](https://arize.com/docs/phoenix) shows every Claude call in a chat with its full prompt, reply, tokens and time. `phoenix.meetthemusic.live` is a read-only copy holding chats we picked: anyone can look, nobody can add, change or delete. **Visitors' chats are never sent to Phoenix**; production refuses to start with `MT_PHOENIX_URL` set.
+
+1. **Record:** `deploy/phoenix/record.sh` opens the app at `http://localhost:8002` and a Phoenix at `http://localhost:6006`, both on this computer only (needs Docker). Each photo, recheck, edit or chat message becomes one trace (`meetthemusic/tracing.py`). Photos are left out.
+2. **Pick:** in that Phoenix, delete the chats you don't want.
+3. **Publish:** `deploy/phoenix/setup.sh phoenix.meetthemusic.live` lists what is left, asks, and puts it on a 1 GB Lightsail server ($7 a month) with HTTPS. The full prompts can be read by everyone. Run it again to replace the chats.
+4. **Link to it:** `OBSERVABILITY_URL=https://phoenix.meetthemusic.live deploy/deploy.sh you@example.com` shows **Check Observability** on the live site. Later deploys keep it; `OBSERVABILITY_URL=` takes it off.
+
+- **Read-only** is Phoenix's `--read-only`, a hidden option, so check that it still refuses changes before moving to a new version. Caddy also blocks everything but the pages and `/graphql`. The chats are inside the image (`deploy/phoenix/Dockerfile`), so a restart always gives the same ones.
+- **Links on Phoenix's pages** (**Try Meet the Music**, **Back to TomArbaugh.com**) come from `deploy/phoenix/button.html`, which also makes Phoenix show all dates instead of the last 7 days.
+- **The notice** by the upload box and the chat is about the app's own log, which keeps the AI's replies for 30 days (Logs, below).
+- **Remove it:** deploy with `OBSERVABILITY_URL=`, then delete the server `phoenix` and its fixed address `phoenix-address` in Lightsail (an address left without a server costs money).
 
 ## Theory library
 
@@ -122,6 +136,7 @@ Chat can look up explanations in a built-in library of [Open Music Theory, 2nd e
 | `meetthemusic/analysis.py` | music21: key, meter, Roman numerals, reading-quality score, playback timings |
 | `meetthemusic/llm.py` | Claude (Anthropic API or Bedrock): vision, topic guard, chat with `play_measures` tool |
 | `meetthemusic/prompts.py` | All prompts and the tool definition |
+| `meetthemusic/tracing.py` | Development: records each request's Claude calls in Phoenix, without photos |
 | `meetthemusic/signing.py` | HMAC-signs analyses so the browser can't alter the "facts" sent back to chat |
 | `web/` | Static front end: IndexedDB storage, score view (OpenSheetMusicDisplay), synth, chat |
 
@@ -137,6 +152,8 @@ Logs are one JSON object per line, each with a `request_id` that also appears in
 - **Model for now: Claude Haiku through the Claude API** (`MT_LLM_PROVIDER=anthropic`, the stack's default `LlmProvider`), because this AWS account's Bedrock limits are zero. Switch to Bedrock Nova Lite later with `LLM_PROVIDER=converse EMBEDDINGS=bedrock deploy/deploy.sh ...` once those limits are raised.
 - **Monthly spending cap ($9):** `meetthemusic/budget.py` turns each call's tokens into dollars (prices in the settings, Haiku 5.5) and keeps the month's total in a DynamoDB table (a JSON file with a lock in development). Within $0.25 of the cap the app refuses new questions with a clear message until the 1st; photo reading, playback and the library keep working. Production refuses to start with the paid API and no cap. Also set a spend limit on the workspace in the Anthropic Console: that is the hard stop, this is the app's own guard.
 - **No Claude API key:** the live site signs in to Claude as its own AWS role, `meetthemusic-app` (workload identity federation, `meetthemusic/identity.py`). AWS signs a five-minute token that says who the function is, and Anthropic trades it for a short-lived access token if it matches the rule in the Claude Console. The role may ask for tokens for Anthropic only. `deploy/deploy.sh` asks for the four IDs (rule, service account, organization, workspace) the first time; they aren't secret.
+- **Lambda cap ($15 a month):** AWS has no such setting, so `LambdaCap` in `deploy/template.yaml` adds up the month's billed time and requests every 5 minutes. At $14 (the figures run a few minutes late) it sets the app's concurrency to 0: the whole site stops, with AWS's own error page, and Lambda charges nothing more. It comes back on the 1st (UTC), or within 5 minutes of deploying a higher `LAMBDA_CAP_USD`. An email says when it stops and when it is back; confirm AWS's subscription email once to get them. It covers this app's Lambda only, and assumes nothing else in the account uses Lambda's free allowance.
+- **Kept awake:** a scheduled visit to `/api/health` every 5 minutes keeps one copy of the app running, because waking it takes about 5 seconds. A deploy, or several visitors at once, still starts a new copy.
 - **Per-visitor limits:** each visitor (the hashed address of their connection) gets 30 songs and $0.50 of model use per UTC day, whichever runs out first (`MT_VISITOR_MAX_SONGS`, `MT_VISITOR_MAX_USD`; production requires both). Counts are kept in the same DynamoDB table and expire on their own. When a limit is reached the app says so and when it resets; songs already saved in the browser keep working. Several people behind one network address share one allowance.
 - **Songs stay in the browser:** every analyzed song is saved in the browser's own storage, so switching between songs never contacts the server, and choosing a page that is already saved (same file bytes) opens the saved copy instead of uploading again, so it doesn't use up a song. Photos over about 4.5 MB are shrunk in the browser before they go up (the hosted limit is 5 MB because Lambda refuses request bodies over 6 MB).
 - **Request size caps:** `/api/analyze` refuses anything over the upload limit (`MT_MAX_UPLOAD_MB`, plus form overhead) before reading it, and every other `/api` request over `MT_MAX_REQUEST_KB` (1024).

@@ -1,0 +1,17 @@
+{$PHOENIX_DOMAIN} {
+	header Strict-Transport-Security "max-age=63072000"
+	request_body {
+		max_size 1MB
+	}
+	# Looking only. Phoenix itself refuses changes (--read-only); this also shuts the doors the page doesn't use.
+	@closed {
+		path /v1/* /mcp /mcp/* /auth/* /oauth2/*
+	}
+	respond @closed 403
+	@changes {
+		not method GET HEAD
+		not path /graphql
+	}
+	respond @changes 403
+	reverse_proxy phoenix:6006
+}

@@ -1,0 +1,24 @@
+# The Phoenix demo and the web server in front of it, on the Lightsail server (deploy/phoenix/setup.sh copies this there).
+# Caddy is pinned by digest here and Phoenix in the Dockerfile, so they can't change under us. To update Caddy: pull the new tag, read its
+# digest, replace it, run setup.sh again.
+services:
+  phoenix:     # no volume: the chats are in the image, so starting it afresh always gives exactly the ones we picked
+    build: .
+    image: phoenix-demo
+    restart: unless-stopped
+    environment:
+      PHOENIX_ENABLE_AUTH: "false"                  # public: nobody signs in, and read-only (Dockerfile) refuses every change
+      PHOENIX_TELEMETRY_ENABLED: "false"
+      PHOENIX_DISABLE_AGENT_ASSISTANT: "true"
+      PHOENIX_ENABLE_MCP_SERVER: "false"
+      PHOENIX_ALLOWED_SANDBOX_PROVIDERS: NONE       # it never needs to run code
+    logging: {options: {max-size: 10m, max-file: "3"}}
+  caddy:     # gets and renews the HTTPS certificate by itself
+    image: caddy@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment: {PHOENIX_DOMAIN: "${PHOENIX_DOMAIN}"}
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy_data:/data"]
+    logging: {options: {max-size: 10m, max-file: "3"}}
+volumes:
+  caddy_data:
