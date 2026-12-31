@@ -117,7 +117,7 @@ params = {
     "MonthlyBudgetUsd": e("MONTHLY_BUDGET_USD") or "10", "MonthlyModelBudgetUsd": e("MODEL_BUDGET_USD") or "9",
     "LambdaCapUsd": e("LAMBDA_CAP_USD") or "15",
     "VisitorMaxSongs": e("VISITOR_MAX_SONGS") or "30", "VisitorMaxUsd": e("VISITOR_MAX_USD") or "0.5",
-    "MaxUploadMb": e("MAX_UPLOAD_MB") or "5", "Embeddings": e("EMBEDDINGS") or "off",
+    "MaxUploadMb": e("MAX_UPLOAD_MB") or "5", "Embeddings": e("EMBEDDINGS") or "onnx",
     "DomainName": e("DOMAIN_NAME") or "", "CertificateArn": e("CERTIFICATE_ARN") or "",
     "ObservabilityUrl": e("OBSERVABILITY_URL") or "",
     "SoggyNotesUrl": e("SOGGY_NOTES_URL") or "https://www.soggynotes.com",

@@ -134,3 +134,38 @@ def test_both_rankings_agreeing_ranks_first():
     lib.embedder = FakeEmbedder({"modulation tonal centre": [0.0, 1.0, 0.0]})
     found, trace = lib.search_with_trace("modulation tonal centre", min_score=0)
     assert found[0].page == "Modulation" and trace["keyword"] and trace["meaning"]
+
+
+def test_the_live_sites_model_is_refused_without_its_files(tmp_path):
+    from meetthemusic.embeddings import OnnxEmbedder
+    assert not OnnxEmbedder(tmp_path).available()  # Library.load then searches by keyword only
+
+
+def test_the_live_sites_model_uses_the_development_vectors():
+    from meetthemusic.embeddings import LocalEmbedder, OnnxEmbedder, load_vectors
+    from meetthemusic.library import VECTOR_BASE
+    assert OnnxEmbedder.name == LocalEmbedder.name
+    ids = [p.id for p in LIB.passages]
+    assert load_vectors(VECTOR_BASE, ids, OnnxEmbedder.name) is not None
+
+
+def test_the_live_sites_model_finds_a_page_by_meaning():
+    from meetthemusic.embeddings import OnnxEmbedder
+    if not OnnxEmbedder().available():
+        pytest.skip("needs scripts/fetch_search_model.py")
+    question = "what does it mean when a song suddenly changes key"
+    found, trace = Library.load(embeddings="onnx").search_with_trace(question)
+    assert trace["meaning"] and any("Modulation" in p.page for p in found)
+    assert not any("Modulation" in p.page for p in LIB.search(question))  # keywords alone miss it
+
+
+def test_a_question_does_not_wait_long_for_a_model_that_is_loading():
+    import threading
+    lib, loaded = tiny_library([0.0, 1.0, 0.0]), threading.Event()
+    lib.MODEL_WAIT_S = 0.05
+    lib._loading = threading.Thread(target=loaded.wait, daemon=True)
+    lib._loading.start()
+    assert lib.search("it wants to feel like home") == [] and lib.search("applied chords", min_score=0)  # keywords only
+    loaded.set()
+    assert lib.wait_for_model(5)
+    assert lib.search("it wants to feel like home")[0].page == "Modulation"

@@ -7,5 +7,5 @@ tests
 spike
 deploy
 *.md
-kb/omt2.vectors.*
+models
 kb/SOURCES.md.bak

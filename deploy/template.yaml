@@ -20,7 +20,7 @@ Parameters:
   MonthlyBudgetUsd: {Type: Number, Default: 10}
   LlmProvider: {Type: String, Default: anthropic, AllowedValues: [anthropic, converse], Description: "anthropic = the Claude API (Haiku). converse = Amazon Bedrock Nova Lite, once this account's Bedrock limits are raised."}
   MonthlyModelBudgetUsd: {Type: Number, Default: 9, Description: "The app refuses new questions once this month's model spend reaches this (minus a small reserve)."}
-  Embeddings: {Type: String, Default: "off", AllowedValues: ["off", bedrock], Description: "off = keyword search only. bedrock = Titan meaning search (needs Bedrock access)."}
+  Embeddings: {Type: String, Default: onnx, AllowedValues: ["off", onnx, bedrock], Description: "off = keyword search only. onnx = meaning search with the model in the image. bedrock = Titan meaning search (needs Bedrock access)."}
   BedrockRegion: {Type: String, Default: us-east-1, Description: "Where Nova Lite and Titan are called (when used)."}
   ChatModel: {Type: String, Default: "us.amazon.nova-lite-v1:0"}
   SoggyNotesUrl: {Type: String, Default: "https://www.soggynotes.com"}
@@ -134,11 +134,11 @@ Resources:
         AuthType: AWS_IAM     # only requests signed by our CloudFront get in (UrlFromCdn, InvokeFromCdn below)
         InvokeMode: RESPONSE_STREAM
       Events:
-        KeepAwake:   # Lambda puts an idle app to sleep, and waking it takes about 5 seconds. This looks like a visit to /api/health.
+        KeepAwake:   # Lambda puts an idle app to sleep, and waking it takes about 5 seconds. This looks like a visit to /api/health?load=1, which also waits for the search model.
           Type: Schedule
           Properties:
             Schedule: rate(5 minutes)
-            Input: '{"version":"2.0","routeKey":"$default","rawPath":"/api/health","rawQueryString":"","headers":{"host":"keep-awake"},"requestContext":{"accountId":"anonymous","apiId":"keep-awake","domainName":"keep-awake","domainPrefix":"keep-awake","http":{"method":"GET","path":"/api/health","protocol":"HTTP/1.1","sourceIp":"127.0.0.1","userAgent":"keep-awake"},"requestId":"keep-awake","routeKey":"$default","stage":"$default","time":"01/Jan/2026:00:00:00 +0000","timeEpoch":1767225600000},"isBase64Encoded":false}'
+            Input: '{"version":"2.0","routeKey":"$default","rawPath":"/api/health","rawQueryString":"load=1","queryStringParameters":{"load":"1"},"headers":{"host":"keep-awake"},"requestContext":{"accountId":"anonymous","apiId":"keep-awake","domainName":"keep-awake","domainPrefix":"keep-awake","http":{"method":"GET","path":"/api/health","protocol":"HTTP/1.1","sourceIp":"127.0.0.1","userAgent":"keep-awake"},"requestId":"keep-awake","routeKey":"$default","stage":"$default","time":"01/Jan/2026:00:00:00 +0000","timeEpoch":1767225600000},"isBase64Encoded":false}'
 
   # What AWS bills for, taken from the line Lambda logs after every request. The usual Duration figure leaves out the time spent waking up.
   BilledTime:

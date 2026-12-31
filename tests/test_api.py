@@ -52,6 +52,14 @@ class FakeLLM:
             yield ("play", 2, 3)
 
 
+def test_the_keep_awake_visit_waits_for_the_search_model(monkeypatch):
+    from meetthemusic import main
+    waits = []
+    monkeypatch.setattr(main.library, "wait_for_model", lambda seconds: waits.append(seconds) or True)
+    assert client.get("/api/health").status_code == 200 and waits == []
+    assert client.get("/api/health?load=1").json()["status"] == "ok" and waits == [main.HEALTH_LOAD_S]
+
+
 def test_health():
     r = client.get("/api/health")
     assert r.status_code == 200 and r.json()["status"] == "ok"

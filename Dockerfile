@@ -20,6 +20,10 @@ WORKDIR /app
 COPY requirements.txt requirements.lock ./
 RUN pip install --no-cache-dir -r requirements.lock
 
+# The meaning-search model (416 MB), before the app so that a change to the app doesn't fetch it again.
+COPY scripts/fetch_search_model.py ./scripts/fetch_search_model.py
+RUN python scripts/fetch_search_model.py models/bge
+
 COPY meetthemusic ./meetthemusic
 COPY web ./web
 COPY kb ./kb

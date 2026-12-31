@@ -208,8 +208,13 @@ async def unhandled_error_handler(request: Request, exc: Exception):
 # --- Endpoints ----------------------------------------------------------------------------
 
 
+HEALTH_LOAD_S = 50.0  # under CloudFront's 60
+
+
 @app.get("/api/health")
-async def health() -> dict[str, Any]:
+async def health(load: bool = False) -> dict[str, Any]:
+    if load:  # the visit that keeps the live site awake: Lambda only works during a request, so this one stays until the search model is loaded
+        await asyncio.to_thread(library.wait_for_model, HEALTH_LOAD_S)
     return {"status": "ok", "llm_provider": settings.llm_provider, "client_log": CLIENT_LOG,
             "observability": settings.observability_url or settings.phoenix_url or None}  # the page links to it
 

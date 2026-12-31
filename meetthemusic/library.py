@@ -20,7 +20,7 @@ from typing import Iterable
 
 import numpy as np
 
-from .embeddings import Embedder, LocalEmbedder, TitanEmbedder, load_vectors
+from .embeddings import Embedder, LocalEmbedder, OnnxEmbedder, TitanEmbedder, load_vectors
 from .logging_setup import log_event
 
 KB_PATH = Path(__file__).resolve().parent.parent / "kb" / "omt2.jsonl"
@@ -116,11 +116,13 @@ class Library:
 
     SEMANTIC_MIN = 0.58   # a meaning-only match must be at least this similar to the question
     SEMANTIC_POOL = 5     # ...and be among the 5 closest passages
+    MODEL_WAIT_S = 2.0    # how long a question waits for the model while it is still loading; after that, that question uses keywords only
 
     def __init__(self, passages: Iterable[Passage], vectors: np.ndarray | None = None, embedder: Embedder | None = None):
         self.passages = list(passages)
         self.vectors = vectors if embedder is not None else None
         self.embedder = embedder if vectors is not None else None
+        self._loading: threading.Thread | None = None  # loads the model (load)
         self._tf: list[Counter] = []
         self._len: list[int] = []
         df: Counter = Counter()
@@ -139,7 +141,7 @@ class Library:
     def load(cls, path: Path | None = None, embeddings: str = "off", aws_region: str = "us-east-1",
              titan_model: str = "amazon.titan-embed-text-v2:0") -> "Library":
         """Load every file in KB_FILES (or just `path`). `embeddings` is "off" (keyword only), "local"
-        (a model on this computer) or "bedrock" (Titan); either adds meaning search if the vectors are there."""
+        (a model on this computer), "onnx" (the same model without PyTorch) or "bedrock" (Titan); each adds meaning search if the vectors are there."""
         passages = []
         for file in [path] if path else KB_FILES:
             try:
@@ -149,17 +151,26 @@ class Library:
                         passages.append(Passage(d["id"], d["page"], d.get("section", ""), d["url"], d["text"]))
             except FileNotFoundError:
                 log_event("library_missing", logging.WARNING, path=str(file))
-        if embeddings not in ("local", "bedrock") or not passages:
+        if embeddings not in ("local", "onnx", "bedrock") or not passages:
             return cls(passages)
-        embedder: Embedder = LocalEmbedder() if embeddings == "local" else TitanEmbedder(titan_model, aws_region)
+        embedder: Embedder = LocalEmbedder() if embeddings == "local" else OnnxEmbedder() if embeddings == "onnx" else TitanEmbedder(titan_model, aws_region)
         if not embedder.available():
-            log_event("embeddings_unavailable", logging.WARNING, reason=f"{embeddings} embeddings need a package that is not installed")
+            log_event("embeddings_unavailable", logging.WARNING, reason=f"{embeddings} embeddings need a package or model file that is not there")
             return cls(passages)
         vectors = load_vectors(path or VECTOR_BASE, [p.id for p in passages], embedder.name, getattr(embedder, "vector_tag", ""))
         lib = cls(passages, vectors, embedder)
         if lib.vectors is not None:  # load the model in the background so the first question isn't slow
-            threading.Thread(target=embedder.warm, daemon=True, name="embedder-warmup").start()
+            lib._loading = threading.Thread(target=embedder.warm, daemon=True, name="embedder-warmup")
+            lib._loading.start()
         return lib
+
+    def wait_for_model(self, seconds: float) -> bool:
+        """Wait until the meaning-search model is loaded, for at most this long. True if nothing is loading any more."""
+        if self._loading is not None:
+            self._loading.join(seconds)
+            if self._loading.is_alive():
+                return False
+        return True
 
     def query_terms(self, query: str) -> tuple[list[str], list[str]]:
         """(the words asked about, extra textbook words that may also help)."""
@@ -195,6 +206,9 @@ class Library:
     def _semantic(self, query: str) -> list[int]:
         """Passage numbers closest in meaning to the question, best first: the closest few above a similarity cutoff."""
         if self.vectors is None or self.embedder is None:
+            return []
+        if not self.wait_for_model(self.MODEL_WAIT_S):
+            log_event("embedding_not_ready", logging.WARNING)
             return []
         try:
             sims = self.vectors @ self.embedder.embed_query(query)

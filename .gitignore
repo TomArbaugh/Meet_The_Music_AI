@@ -9,3 +9,4 @@ deploy/.secrets
 spike/images/
 spike/out/
 grading/keys/
+models/

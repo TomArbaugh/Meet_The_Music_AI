@@ -20,6 +20,7 @@ import numpy as np
 from .logging_setup import log_event
 
 LOCAL_MODEL = "BAAI/bge-base-en-v1.5"
+ONNX_DIR = Path(__file__).resolve().parent.parent / "models" / "bge"  # scripts/fetch_search_model.py
 # bge models work best when a *question* is marked as one (passages are embedded as-is).
 LOCAL_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
@@ -70,8 +71,56 @@ class LocalEmbedder:
         return np.asarray(vectors, dtype="float32")
 
 
+class OnnxEmbedder:
+    """The same model as LocalEmbedder without PyTorch, run by onnxruntime, which the image has anyway (production).
+
+    Same model, so it has the same name and uses the same passage vectors.
+    """
+
+    name = LOCAL_MODEL
+    MAX_TOKENS = 512  # the most the model can read
+
+    def __init__(self, folder: Path = ONNX_DIR) -> None:
+        self.folder = folder
+        self._session = None
+        self._lock = threading.Lock()
+
+    def available(self) -> bool:
+        return (importlib.util.find_spec("onnxruntime") is not None and importlib.util.find_spec("tokenizers") is not None
+                and (self.folder / "model.onnx").is_file() and (self.folder / "tokenizer.json").is_file())
+
+    def warm(self) -> None:
+        with self._lock:
+            if self._session is None:
+                import onnxruntime
+                from tokenizers import Tokenizer
+
+                options = onnxruntime.SessionOptions()
+                options.enable_cpu_mem_arena = False  # give memory back after each question: the note reader needs it
+                options.intra_op_num_threads = 2
+                tokenizer = Tokenizer.from_file(str(self.folder / "tokenizer.json"))
+                tokenizer.no_padding()
+                tokenizer.enable_truncation(self.MAX_TOKENS)
+                self._tokenizer = tokenizer
+                self._session = onnxruntime.InferenceSession(str(self.folder / "model.onnx"), options, providers=["CPUExecutionProvider"])
+
+    def _embed(self, text: str) -> np.ndarray:
+        self.warm()
+        encoded = self._tokenizer.encode(text)
+        inputs = {"input_ids": encoded.ids, "attention_mask": encoded.attention_mask, "token_type_ids": encoded.type_ids}
+        hidden = self._session.run(["last_hidden_state"], {k: np.asarray([v], dtype="int64") for k, v in inputs.items()})[0]
+        vector = hidden[0, 0]  # bge's meaning of a text is its first token
+        return np.asarray(vector / np.linalg.norm(vector), dtype="float32")
+
+    def embed_query(self, text: str) -> np.ndarray:
+        return self._embed(LOCAL_QUERY_PREFIX + text)
+
+    def embed_passages(self, texts: list[str]) -> np.ndarray:
+        return np.vstack([self._embed(t) for t in texts])
+
+
 class TitanEmbedder:
-    """Amazon Titan Text Embeddings V2 on Bedrock (production). One request per text; vectors are normalized,
+    """Amazon Titan Text Embeddings V2 on Bedrock (production, instead of OnnxEmbedder). One request per text; vectors are normalized,
     so a dot product is a cosine similarity, same as the local model."""
 
     DIMENSIONS = 1024

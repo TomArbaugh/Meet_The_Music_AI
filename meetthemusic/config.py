@@ -80,8 +80,9 @@ class Settings(BaseSettings):
     ollama_vision_model: str = ""  # an image-capable model, e.g. one pulled with `ollama pull`; empty = skip chord reading
     ollama_guard_model: str = ""  # empty = use the chat model
     # Meaning search: "off" (keywords only), "local" (a model on this computer; development only),
+    # "onnx" (the same model without PyTorch, baked into the image: what the live site uses),
     # "bedrock" (Amazon Titan Text Embeddings V2; needs kb/omt2.titan.vectors.* from scripts/build_embeddings.py --titan).
-    embeddings: Literal["off", "local", "bedrock"] = "off"
+    embeddings: Literal["off", "local", "onnx", "bedrock"] = "off"
     titan_embed_model: str = "amazon.titan-embed-text-v2:0"
     ollama_num_ctx: int = 12288  # Ollama's default (4096) would cut off the analysis
     ollama_max_tokens: int = 4000
@@ -164,7 +165,7 @@ class Settings(BaseSettings):
         if self.llm_provider not in ("converse", "bedrock", "anthropic"):
             problems.append(f"MT_LLM_PROVIDER={self.llm_provider!r} is not allowed in production (use anthropic, converse or bedrock)")
         if self.embeddings == "local":
-            problems.append("MT_EMBEDDINGS=local needs PyTorch and is development only (use bedrock or off)")
+            problems.append("MT_EMBEDDINGS=local needs PyTorch and is development only (use onnx, bedrock or off)")
         if self.llm_provider == "anthropic" and self.monthly_budget_usd <= 0:
             problems.append("MT_MONTHLY_BUDGET_USD must be set above 0 in production when the paid Anthropic API is used")
         if self.llm_provider == "anthropic" and not (self.anthropic_federation_rule_id and self.anthropic_organization_id and self.anthropic_service_account_id):
