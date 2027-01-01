@@ -21,7 +21,8 @@ register_heif_opener()
 
 # Raster image formats only. SVG is deliberately excluded: it's XML that can carry scripts,
 # and a drawing isn't a photo of a page anyway.
-ALLOWED_FORMATS = {"JPEG", "PNG", "WEBP", "HEIF", "AVIF", "TIFF", "BMP", "GIF"}
+ALLOWED_FORMATS = {"JPEG", "MPO", "PNG", "WEBP", "HEIF", "AVIF", "TIFF", "BMP", "GIF"}
+# MPO is a JPEG with more pictures behind the first, which is the photo: some phones save theirs so (for depth or brightness).
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".avif", ".tif", ".tiff", ".bmp", ".gif"}
 FORMATS_TEXT = "JPEG, PNG, HEIC, WebP, AVIF, TIFF, BMP or GIF"
 ONLY_IMAGES = f"Only image files can be uploaded ({FORMATS_TEXT})."

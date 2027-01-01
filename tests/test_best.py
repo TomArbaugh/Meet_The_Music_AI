@@ -69,6 +69,17 @@ def test_a_whole_page_that_is_right_is_not_read_again():
     assert not best.nothing_to_gain(good, 4, 3, 3)  # the solo staff is missing
     assert not best.nothing_to_gain(music([[FULL, SHORT], [FULL]], [[FULL, FULL], [FULL]]), 4, 3, 2)  # a bar doesn't add up
     assert not best.nothing_to_gain(music([[REST, REST], [FULL]], [[FULL, FULL], [FULL]]), 4, 3, 2)  # a staff of a row came out empty
+    assert best.nothing_to_gain(good, 4, 3, 2, 4) and not best.nothing_to_gain(good, 4, 3, 2, 5)  # a fifth staff on the photo: a solo that comes in on row 2
+
+
+def test_a_solo_that_comes_in_later_rests_until_then():
+    page = music([[FULL, FULL], [FULL]], [[FULL, FULL], [FULL]], sharps=3)  # the whole page had no solo staff
+    got = best.best_of_each(page, {"solo": {1: "", 2: music([[FULL]], sharps=3)}, "piano": {1: music([[FULL, FULL]], [[FULL, FULL]], sharps=3)}}, 4, 3)
+    assert [[len(b) for b in staff] for staff in names(got.musicxml)] == [[0, 0, 4], [4, 4, 4], [4, 4, 4]] and got.bars_per_line == [2, 1]
+    solo = converter.parse(got.musicxml).parts[0]
+    first = solo.getElementsByClass(stream.Measure)[0]
+    assert first.clef.sign == "F" and first.keySignature.sharps == 3 and first.timeSignature.ratioString == "4/4"
+    assert got.pieces == 3 and "solo" not in got.taken[0]
 
 
 def test_a_reading_of_one_row_never_replaces_the_whole_page():

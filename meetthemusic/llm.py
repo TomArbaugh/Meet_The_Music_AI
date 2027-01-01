@@ -29,7 +29,7 @@ from .errors import AppError, ErrorCode
 from .logging_setup import log_event
 from .identity import IdentityError, credentials
 from .prompts import CHAT_SYSTEM, EDIT_SYSTEM, GUARD_SYSTEM, FIRST_KEY_PROMPT, FIRST_SONG_PROMPT, LINE_STARTS_PROMPT, ROW_SIGNS_PROMPT, ORIENTATION_PROMPT, PLAY_TOOL, SOGGY_TOOL, VISION_PROMPT, guard_input
-from .soggynotes import home_major_of, part_of_bar
+from .soggynotes import MAX_ITEMS, home_major_of, part_of_bar
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 MAX_TOOL_ROUNDS = 4
@@ -539,18 +539,19 @@ ASKS_ITSELF = ("Nothing is playing yet: the app will end your reply by asking wh
 
 
 class ToolTurn:
-    """The tools of one reply. Only one thing may sound per reply: a second call is refused, because each one would start the music
-    again (or play over Soggy Notes)."""
+    """The tools of one reply. The music plays once per reply: a second call is refused, because it would start the music again (or play over
+    Soggy Notes). Soggy Notes takes several requests, which it plays one after the other."""
 
     def __init__(self, analysis: Analysis, may_play: tuple[str, ...]):
         self.analysis, self.may_play, self.playing = analysis, may_play, ""
+        self.lined_up: list[dict[str, Any]] = []  # what Soggy Notes is asked to play, in order
 
     def run(self, name: str | None, raw: Any) -> tuple[bool, str, ChatEvent | None]:
         """(ok, text for the model, event for the browser)."""
         event: ChatEvent | None = None
         if name not in {t["name"] for t in CHAT_TOOLS}:
             ok, text = False, f"Unknown tool {name}."
-        elif self.playing:
+        elif self.playing and not (self.playing == "Soggy Notes" and name == SOGGY_TOOL["name"] and len(self.lined_up) < MAX_ITEMS):
             ok, text = False, f"Not played: {self.playing} is already set to play, and only one thing can play per reply. Write your answer now."
         elif not self.may_play:
             ok, text = False, "Not played: the app is already offering to open Soggy Notes for what they asked. Write your answer now."
@@ -567,11 +568,14 @@ class ToolTurn:
             home = home_major_of(self.analysis.estimated_key)
             what, args = part_of_bar(raw, {c.symbol: c.pitches for c in self.analysis.chords}, home[0] if home else None)
             ok, text = bool(args), what
-            if args and not args["pattern"]:  # the same note: nothing to open, and the app has the answer
+            if args and self.lined_up and (args == self.lined_up[-1] or not args["pattern"]):
+                ok, text = False, f"{'That is already lined up' if args['pattern'] else 'Soggy Notes cannot play that one: ' + what}. Write your answer, or add the next thing they asked for."
+            elif args and not args["pattern"]:  # the same note: nothing to open, and the app has the answer
                 event, self.playing = ("answer", args["say"]), "nothing"
             elif args:
+                self.lined_up.append(args)
                 event, self.playing = ("soggy", args), "Soggy Notes"
-                text = f"Ready: Soggy Notes would play {what}{'' if args['modes'] else ', lowest note first'}. {ASKS_ITSELF} "
+                text = f"Ready{f' as number {len(self.lined_up)} in the row' if len(self.lined_up) > 1 else ''}: Soggy Notes would play {what}{'' if args['modes'] else ', lowest note first'}. {ASKS_ITSELF} "
                 if "say" in args:
                     text += f'The app has already told them this, so don\'t repeat or contradict it: "{args["say"]}" In one or two short sentences, say where these notes are in the piece.'
                 else:

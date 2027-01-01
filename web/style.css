@@ -165,6 +165,11 @@ td:nth-child(3) { color: var(--teal); }
 .eq i:nth-child(4) { animation-delay: -.15s; background: var(--gold); }
 @keyframes eq { from { height: 3px; } to { height: 12px; } }
 .np-controls { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+#now-playing:not(.more) .np-options { display: none; }
+.np-options { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; order: -1; } /* left of ▶, so the buttons stay where they are */
+#np-more { padding: .4rem .85rem; font-size: .85rem; white-space: nowrap; }
+#np-more span { display: inline-block; transition: transform .15s; }
+#now-playing.more #np-more span { transform: rotate(180deg); }
 button.round { width: 2.5rem; height: 2.5rem; padding: 0; font-size: 1rem; display: grid; place-items: center; }
 .field { display: inline-flex; align-items: center; gap: .35rem; color: var(--muted); font-size: .85rem; }
 .field input[type=number] { width: 4.2rem; }
@@ -241,7 +246,9 @@ body.dragging .dropzone { border-color: var(--gold, #ffc857); }
   .home-link { font-size: .72rem; padding: .25rem .6rem; line-height: 1.15; text-align: center; max-width: 8.5rem; }
   .header-actions { order: 3; width: 100%; gap: .4rem; flex-wrap: wrap; }
   #sessions { flex: 1 1 100%; min-width: 0; max-width: none; }
-  .header-actions .button, .header-actions button { padding: .4rem .85rem; white-space: nowrap; }
+  .header-actions .button, .header-actions button { padding: .4rem .8rem; white-space: nowrap; }
+  .add-photo { margin-left: auto; }
+  .add-photo-hint { display: none; } /* so New photo fits beside Delete */
 
   main { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: .3rem .8rem calc(var(--np-h) + .8rem + env(safe-area-inset-bottom)); }
   #music, #chat { flex: 1; min-height: 0; margin: 0; }
@@ -287,7 +294,7 @@ body.dragging .dropzone { border-color: var(--gold, #ffc857); }
   #view-switch .dot { display: none; position: absolute; top: .3rem; right: .3rem; width: .7rem; height: .7rem; border-radius: 50%; background: var(--sunset); box-shadow: 0 0 0 2px #fff; }
   #view-switch.unread .dot { display: block; }
 
-  /* The playback bar: a compact panel with every option, always on screen */
+  /* The playback bar: a compact panel, always on screen; its options open under it */
   #now-playing {
     left: 0; right: 0; bottom: 0; border-radius: 18px 18px 0 0; padding: .5rem .8rem calc(.5rem + env(safe-area-inset-bottom));
     gap: .35rem .6rem; flex-wrap: wrap; align-items: center;
@@ -299,6 +306,7 @@ body.dragging .dropzone { border-color: var(--gold, #ffc857); }
   .np-title { font-size: .95rem; }
   .np-controls { display: contents; }
   button.round { width: 2.7rem; height: 2.7rem; min-height: 0; }
+  #np-more { min-height: 2.4rem; padding: .3rem .7rem; }
   .np-options { order: 5; flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .9rem; }
   .field { font-size: .8rem; }
   .field input[type=number] { width: 3.4rem; padding: .3rem; }

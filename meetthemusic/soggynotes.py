@@ -11,6 +11,7 @@ model or the person types can put anything else into the URL.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlencode, urlsplit
 
@@ -536,6 +537,56 @@ def named_arpeggio(message: str, home: str | None, wants_to_hear: bool) -> dict[
         return None
     args = _seventh_chord(chords.pop(), home)
     return {**args, "separate": True} if args and re.search(r"\bnotes (?:of|in|from)\b", text, re.I) else args  # "the notes of the B7"
+
+
+_SIZES = {"second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "5th": 5, "sixth": 6, "6th": 6, "seventh": 7, "7th": 7}
+_ROOTED = re.compile(rf"\b(?P<kind>major|minor|perfect)[ -](?P<size>{'|'.join(_SIZES)}) (?:up )?(?:from|on|above|over) (?:an? )?{_NAMED}", re.I)
+_NOTE_TO_NOTE = re.compile(rf"(?<![A-Za-z#])([A-G])(#|b|[- ]?(?:sharp|flat)\b)?(?![A-Za-z#\d])\s*(?:(?P<down>down to)|(?:up )?to|→)\s*(?:an? )?([A-G])(#|b|[- ]?(?:sharp|flat)\b)?(?![A-Za-z#\d])")
+
+
+def several_named(message: str, home: str | None, wants_to_hear: bool) -> list[dict[str, Any]]:
+    """Two or more things the message asks to hear, in the order they are named, as part_of_bar's arguments: seventh chords, modes on their own
+    note ("D Dorian"), intervals from a note ("a minor third from D") and pairs of notes ("C to E"). Empty when it names fewer than two, or only
+    modes of one key, which Soggy Notes plays in a row by itself. Read from the person's words, like named_arpeggio."""
+    text = message.replace("♭", "b").replace("♯", "#")
+    if not wants_to_hear and not _TO_HEAR.search(text):
+        return []
+    found: list[tuple[int, dict[str, Any]]] = []
+
+    def take(pattern: re.Pattern[str], make: Callable[[re.Match[str]], dict[str, Any] | None]) -> None:
+        nonlocal text
+        for m in pattern.finditer(text):
+            if (args := make(m)) and args["pattern"]:
+                found.append((m.start(), args))
+        text = pattern.sub(lambda m: "." * len(m[0]), text)  # so nothing in it is taken for something else
+
+    def mode(m: re.Match[str]) -> dict[str, Any] | None:
+        tonic = clean_note(m[1])
+        number = next(i + 1 for i, x in enumerate(MODE_NAMES) if x.lower() == m[2].lower())
+        return _arpeggio(tonic, number, f"{tonic} {MODE_NAMES[number - 1]}") if tonic else None
+
+    def interval(m: re.Match[str]) -> dict[str, Any] | None:
+        name, root = clean_interval(f"{m['kind']} {_SIZES[m['size'].lower()]}"), _chord_root(m["root"], m["sign"])
+        return {"pattern": "interval", "key": _soggy_note(root), "intervals": [name], "modes": [], "title": f"{name.replace('-', ' ')} from {root}"} if name else None
+
+    def chord(m: re.Match[str]) -> dict[str, Any] | None:
+        kind = next(k for k in ("m7b5", "m7", "maj7", "dom") if m[k])
+        return _seventh_chord(_chord_root(m["root"], m["sign"]) + {"m7b5": "-7b5", "m7": "-7", "maj7": "maj7", "dom": "7"}[kind], home)
+
+    take(_TONIC_MODE, mode)
+    take(_ROOTED, interval)
+    if not _PART_OF_CHORD.search(text):  # "the third of C7 and F7" isn't the chords
+        take(_SAID_CHORD, chord)
+    take(_NOTE_TO_NOTE, lambda m: named_interval(m[0]))
+    asked = [args for _, args in sorted(found, key=lambda f: f[0])]
+    one_key = all(a["pattern"] == "arpeggio" for a in asked) and len({_pc(a["key"]) for a in asked}) == 1 and bool(_TONIC_MODE.search(message))
+    return [] if len(asked) < 2 or one_key else asked[:MAX_ITEMS]
+
+
+def in_turn(first: dict[str, Any], *more: dict[str, Any]) -> dict[str, Any]:
+    """Requests that play one after the other: the first, with every one of them in "steps"."""
+    steps = [s for r in (first, *more) for s in r.get("steps") or [{"config": r["config"], "label": r["label"]}]][:MAX_ITEMS]
+    return {**first, "steps": steps, "label": ", then ".join(s["label"] for s in steps)}
 
 
 def _soggy_note(note: str) -> str:

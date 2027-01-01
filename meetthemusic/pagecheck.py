@@ -197,6 +197,18 @@ def joined_staves(img: Image.Image) -> int | None:
     return size if size > 1 and groups.count(size) >= 2 and groups.count(size) * size >= len(page.staves) / 2 else None
 
 
+def count_staves(img: Image.Image) -> int:
+    """How many staves are seen on the page."""
+    page = find_page(_gray(img))
+    return len(page.staves) if page else 0
+
+
+def left_line(ink: np.ndarray, x: float, unit: float, top: float, bottom: float) -> float:
+    """How much of the way from `top` to `bottom` a line runs near `x`, where the staff lines begin: the edge of the paper and the shadow of a fold lie further left."""
+    top, bottom = max(int(top), 0), min(int(bottom), ink.shape[0])
+    return max((_runs_through(ink, c, top, bottom) for c in range(max(int(x - 0.5 * unit), 1), min(int(x + 1.5 * unit), ink.shape[1] - 1))), default=0.0)
+
+
 def joined_at_left(img: Image.Image, staves: list[dict]) -> list[bool] | None:
     """For every staff but the last: does the line at the far left of the music, before the clef, run on to the staff below? That line joins the
     staves that are played together and stops between two rows. `staves` as systems.find_staves gives them. None when the photo doesn't settle it:
@@ -206,24 +218,19 @@ def joined_at_left(img: Image.Image, staves: list[dict]) -> list[bool] | None:
     ink = (ink_of(_gray(img)) > 0).astype(np.uint8)
     usual = float(np.median([s["min_x"] for s in staves]))
 
-    def filled(x: float, unit: float, top: float, bottom: float) -> float:
-        """Looked for only where the staff lines begin: the edge of the paper and the shadow of a fold lie further left."""
-        top, bottom = max(int(top), 0), min(int(bottom), ink.shape[0])
-        return max((_runs_through(ink, c, top, bottom) for c in range(max(int(x - 0.5 * unit), 1), min(int(x + 1.5 * unit), ink.shape[1] - 1))), default=0.0)
-
     covers, ends = [], []
     for s in staves:
         ends.append(s["min_x"] if abs(s["min_x"] - usual) <= 5 * s["unit"] else usual)  # the note reader misses where a staff begins now and then
     for (a, xa), (b, xb) in zip(zip(staves, ends), zip(staves[1:], ends[1:])):
         unit = min(a["unit"], b["unit"])
-        covers.append(filled((xa + xb) / 2, unit, a["bl"] - 0.5 * unit, b["tl"] + 0.5 * unit))
+        covers.append(left_line(ink, (xa + xb) / 2, unit, a["bl"] - 0.5 * unit, b["tl"] + 0.5 * unit))
     joined = [c >= JOINED for c in covers]
     unclear = any(APART <= c < JOINED for c in covers)
     past = False
     if all(joined):  # one row, unless the line runs on above the first staff or below the last
         first, last = staves[0], staves[-1]
-        past = max(filled(ends[0], first["unit"], first["tl"] - 4 * first["unit"], first["tl"] - first["unit"]),
-                   filled(ends[-1], last["unit"], last["bl"] + last["unit"], last["bl"] + 4 * last["unit"])) >= APART
+        past = max(left_line(ink, ends[0], first["unit"], first["tl"] - 4 * first["unit"], first["tl"] - first["unit"]),
+                   left_line(ink, ends[-1], last["unit"], last["bl"] + last["unit"], last["bl"] + 4 * last["unit"])) >= APART
     log_event("left_line", covers=[round(c, 2) for c in covers], unclear=unclear, runs_past=past)
     return None if unclear or past or not any(joined) else joined
 

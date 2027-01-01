@@ -34,7 +34,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .analysis import Analysis, Playback, Weak, analyze
 from .config import Settings, get_settings
-from .soggynotes import ESTIMATE, named_interval, about_this_piece, asks_why, chord_modes, named_arpeggio, offer, accepts_measure, summarize_chord_modes, app_wrote, describe_chord, asked_separate, asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_named, same_notes, summarize_bar_modes, asks_for_every_mode, MODE_NAMES
+from .soggynotes import ESTIMATE, named_interval, about_this_piece, asks_why, chord_modes, named_arpeggio, several_named, in_turn, offer, accepts_measure, summarize_chord_modes, app_wrote, describe_chord, asked_separate, asked_together, build_request as soggy_request, asks_about_modes, bar_modes, describe_bar_modes, home_major_of, key_named, same_notes, summarize_bar_modes, asks_for_every_mode, MODE_NAMES
 from .errors import AppError, ErrorCode
 from .converse import ConverseLLM
 from .local import OllamaLLM
@@ -50,7 +50,7 @@ from . import best, changes, confidence, edits, lines, progress, recheck, retrie
 from .layout import Layout, apply_layout, drop_unprinted_clefs, drop_unproven_changes, fitting_time, from_reading as layout_from_reading
 from .barfix import drop_false_endings, drop_filler, pad_short_bars
 from .pagecheck import PhotoFault
-from .pagecheck import check as check_photo, joined_staves
+from .pagecheck import check as check_photo, count_staves, joined_staves
 from .prepare import printed_text
 from .lines import drop_extra_bars, fit, line_bars, place_chords
 from .notices import warn
@@ -791,7 +791,8 @@ async def _best_of_rows(musicxml: str, reading: VisionReading, image, warnings: 
     every row's solo and piano are then taken from the better reading. (the music, the notes of the second reading if there was one)"""
     fits = await run_in_threadpool(fitting_time, musicxml, layout_from_reading(reading).time)
     beats = _bar_beats(reading) or (fits[0] * 4 / fits[1] if fits else None)  # one row alone can be taken for another time signature
-    if await run_in_threadpool(best.nothing_to_gain, musicxml, beats, reading.measures, max(reading.staves_per_system or 1, 3 if reading.solo_line else 2)):
+    on_page = await run_in_threadpool(count_staves, image) if image is not None else 0
+    if await run_in_threadpool(best.nothing_to_gain, musicxml, beats, reading.measures, max(reading.staves_per_system or 1, 3 if reading.solo_line else 2), on_page):
         progress.expect(5)
         return musicxml, None
     if progress.time_left() < LEAST_FOR_ROWS_S:
@@ -1248,13 +1249,25 @@ async def chat(req: ChatRequest):
     # A seventh chord, or the relative or natural minor, asked for by name: played as its mode's arpeggio, straight from their words.
     small = verdict is not None and (verdict.part_of_bar or bool(verdict.soggy_pattern))
     guess = home_major_of(req.analysis.estimated_key)
-    named, named_reply = None if accepted else named_arpeggio(req.message, guess[0] if guess else None, small), ""
+    home_key = guess[0] if guess else None
+    in_a_row = [] if accepted else several_named(req.message, home_key, small)
+    named, named_reply = None if accepted or in_a_row else named_arpeggio(req.message, home_key, small), ""
+    if in_a_row:  # several things, to hear one after the other
+        for one in in_a_row:
+            together = asked_together(req.message) or (one["pattern"] == "arpeggio" and not asked_separate(req.message))
+            if opened := soggy_request(one["pattern"], one["key"], one["intervals"], one["modes"], together, settings.soggy_notes_url):
+                soggy = in_turn(*([soggy] if soggy else []), {**opened, "label": one["title"], "basis": ""})
+                if one["pattern"] == "arpeggio":
+                    named_reply += ("\n" if named_reply else "") + "- " + describe_chord(one["title"], one["key"], int(one["modes"][0]))
+        log_event("soggy_notes", pattern="several", opened=bool(soggy), label=(soggy or {}).get("label"))
     if named:
         together = asked_together(req.message) or not (named.get("separate") or asked_separate(req.message))
         soggy = soggy_request("arpeggio", named["key"], [], named["modes"], together, settings.soggy_notes_url)
         named_reply = describe_chord(named["title"], named["key"], int(named["modes"][0]))
         log_event("soggy_notes", pattern="arpeggio", opened=bool(soggy), label=named["title"])
-    if soggy:
+    if in_a_row and soggy:
+        part = False
+    elif soggy:
         part, soggy["label"], soggy["basis"] = False, named["title"].strip(",").split(",")[0], ""
     elif verdict is not None and verdict.soggy_pattern and not part:
         key, modes, together, message = verdict.soggy_key, verdict.soggy_modes, verdict.soggy_together and asked_together(req.message), req.message
@@ -1296,7 +1309,7 @@ async def chat(req: ChatRequest):
         soggy_note = ("<app_note>The app worked this out, so state it as fact and explain why it is so: a measure takes its mode from the root of the chord on its downbeat, when every note of that "
                       f"chord is in the key; the mode's number is the scale degree of that root. {worked_out}</app_note>")
     if soggy:
-        kind = "those intervals from that note" if soggy["config"]["pattern"] == "interval" else "that chord" if named_reply else "those modes and no others, by those names, in that key"
+        kind = "those, in that order, and how they differ or follow on from each other" if soggy.get("steps") else "those intervals from that note" if soggy["config"]["pattern"] == "interval" else "that chord" if named_reply else "those modes and no others, by those names, in that key"
         soggy_note = f"<app_note>They want to hear: {soggy['label']}. {ASKS_ITSELF} In a few short sentences, talk about {kind}."
         if named_reply:
             soggy_note += f' The app has already told them: "{named_reply}" That is right; don\'t repeat, correct or doubt it. Say which notes it has and, if this piece has it, where. If it isn\'t in this piece, just say what it is.'
@@ -1380,10 +1393,12 @@ async def chat(req: ChatRequest):
             if not waiting:
                 return []
             r, label, together = waiting
-            several = len(r["config"].get("modes") or r["config"].get("intervals") or []) > 1
-            how = ("with each note played against the root" if by_root else "" if r["config"]["pattern"] == "interval" and not together else "with the notes together" if together else "one note at a time")
+            in_row = len(r.get("steps") or []) > 1
+            several = in_row or len(r["config"].get("modes") or r["config"].get("intervals") or []) > 1
+            how = ("one after the other" if in_row else "with each note played against the root" if by_root else "" if r["config"]["pattern"] == "interval" and not together else "with the notes together" if together else "one note at a time")
             said.append(("" if "".join(said).endswith("\n\n") else "\n\n") + offer([h.content for h in history if h.role == "assistant"], several, how))
-            return [_sse({"type": "text", "text": said[-1]}), _sse({"type": "soggy", "url": r["url"], "origin": r["origin"], "config": r["config"], "label": label})]
+            return [_sse({"type": "text", "text": said[-1]}), _sse({"type": "soggy", "url": r["url"], "origin": r["origin"], "config": r["config"], "label": label,
+                                                                             **({"steps": r["steps"]} if in_row else {})})]
 
         try:
             if named_reply:
@@ -1402,8 +1417,8 @@ async def chat(req: ChatRequest):
             async for event in llm.chat(req.analysis, history, req.message, "\n\n".join(b for b in (soggy_note, bars, format_library(passages) or nothing_found(query)) if b), may_play):  # bars + theory passages
                 if event[0] == "cut_off":
                     cut_off = True
-                elif event[0] == "soggy" and waiting:
-                    continue  # one offer per reply
+                elif event[0] == "soggy" and waiting and soggy:
+                    continue  # the app has already worked out what to play
                 elif event[0] == "soggy":
                     asked = dict(event[1])
                     title, say = asked.pop("title"), asked.pop("say", "")
@@ -1413,7 +1428,10 @@ async def chat(req: ChatRequest):
                         say = describe_chord(title, asked["key"], int(asked["modes"][0]))
                     if opened := soggy_request(**asked, together=together, base_url=settings.soggy_notes_url):
                         log_event("soggy_notes", pattern=asked["pattern"], opened=True, label=title)
-                        waiting, by_root = (opened, title, together), "The intervals include:" in say
+                        opened["label"] = title
+                        if waiting:  # the next of several, to play one after the other
+                            opened = in_turn(waiting[0], opened)
+                        waiting, by_root = (opened, opened["label"], together), "The intervals include:" in say
                         held, part_open = "", True
                         if say:
                             said.append(new_paragraph() + say + "\n\n")

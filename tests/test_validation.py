@@ -1,3 +1,5 @@
+import io
+
 import pytest
 from PIL import Image
 
@@ -96,3 +98,11 @@ def test_rejects_declared_non_images(ctype, name):
 )
 def test_allows_declared_images(ctype, name):
     check_declared_type(ctype, name)
+
+
+def test_accepts_a_phone_photo_with_a_second_picture_behind_it():
+    """Some phones save a JPEG with a depth or brightness picture after the photo; Pillow calls it MPO."""
+    buf = io.BytesIO()
+    Image.new("RGB", (1200, 1600), "white").save(buf, "MPO", save_all=True, append_images=[Image.new("RGB", (300, 400), "black")])
+    norm = validate_and_normalize(buf.getvalue(), S)
+    assert norm.image.size == (1200, 1600) and norm.image.getpixel((5, 5)) == (255, 255, 255)

@@ -182,8 +182,8 @@ def make_path_crop(page: Image.Image, tag: int, path: tuple[np.ndarray, np.ndarr
 
 def band_paths(page: Image.Image, rows: list[list[dict]], with_solo: bool = True) -> tuple[list, list] | None:
     """Where the solo and the piano of every system are cut, as paths between the staves: ([solo], [piano]), or None when a system's solo staff
-    can't be seen, and the straight cuts have to do. Without `with_solo` only the piano is cut, unless a staff is seen above every piano: Claude
-    misses a solo line now and then."""
+    can't be seen, and the straight cuts have to do. Without `with_solo` only the piano is cut, unless a staff is seen above a piano: Claude
+    misses a solo line now and then. A system printed without a solo (the piano plays alone at first) has None in its place."""
     groups = [g for g in rows if len(g) >= 2]
     if not groups:
         return None
@@ -196,29 +196,51 @@ def band_paths(page: Image.Image, rows: list[list[dict]], with_solo: bool = True
         lo = _edge(rh, "top", width, -0.6 * rh["unit"])
         up = _edge(groups[i - 1][-1], "bottom", width, 0.5 * rh["unit"]) if i else (max(0.0, lo[0] - 16 * rh["unit"]), max(0.0, lo[1] - 16 * rh["unit"]))
         solos.append(cuts.staff_between(ink, up, lo, rh["min_x"], rh["max_x"]))
-    if not with_solo and any(s is None for s in solos):
+    if any(s is None for s in solos) and (some := _some_have_a_solo(ink, groups, solos, width)):
+        solos = some
+        log_event("solo_in_some_rows", solo=[s is not None for s in solos])
+    elif not with_solo and any(s is None for s in solos):
         tops, lows = [_edge(g[0], "top", width) for g in groups], [_edge(g[-1], "bottom", width) for g in groups]
         between = [cuts.path_between(ink, tuple(max(0.0, y - room) for y in tops[0]), tops[0]),
                    *[cuts.path_between(ink, low, top) for low, top in zip(lows, tops[1:])],
                    cuts.path_between(ink, lows[-1], tuple(min(height - 1.0, y + room) for y in lows[-1]))]
         log_event("cut_paths", outcome="ok", ink_crossed=[cuts.crossed(ink, path) for path in between])
         return [], [(over, under, low) for over, under, low in zip(between, between[1:], lows)]
-    if any(s is None for s in solos):
+    elif any(s is None for s in solos):
         log_event("cut_paths", outcome="no solo staff seen", systems=[i + 1 for i, s in enumerate(solos) if s is None])
         return None
     solo, piano, said = [], [], []
-    over = cuts.path_between(ink, tuple(max(0.0, y - room) for y in solos[0][0]), solos[0][0])
+    tops = [s[0] if s else _edge(g[-2], "top", width) for g, s in zip(groups, solos)]  # the highest line of every system
+    over = cuts.path_between(ink, tuple(max(0.0, y - room) for y in tops[0]), tops[0])
     for i, g in enumerate(groups):
-        between = cuts.path_between(ink, solos[i][1], _edge(g[-2], "top", width))
+        between = cuts.path_between(ink, solos[i][1], _edge(g[-2], "top", width)) if solos[i] else over
         low = _edge(g[-1], "bottom", width)
-        under = cuts.path_between(ink, low, solos[i + 1][0] if i + 1 < len(groups) else tuple(min(height - 1.0, y + room) for y in low))
-        solo.append((over, between, solos[i][1]))
+        under = cuts.path_between(ink, low, tops[i + 1] if i + 1 < len(groups) else tuple(min(height - 1.0, y + room) for y in low))
+        solo.append((over, between, solos[i][1]) if solos[i] else None)
         piano.append((between, under, low))
         said.append({"tag": i + 1, "ink_crossed_above": cuts.crossed(ink, over), "ink_crossed_between": cuts.crossed(ink, between), "ink_crossed_below": cuts.crossed(ink, under),
                      "solo_highest": int(over.min()), "between_highest": int(between.min()), "between_lowest": int(between.max()), "piano_lowest": int(under.max())})
         over = under
     log_event("cut_paths", outcome="ok", systems=said)
     return solo, piano
+
+
+def _some_have_a_solo(ink: cuts.Ink, groups: list[list[dict]], seen: list, width: int) -> list | None:
+    """The solo staff of every system, None for a system that is printed without one; or None when that can't be told, or no system has one. The line at the
+    far left decides: a staff above the piano that it reaches is the solo, and where it stops at the piano's upper staff there is none."""
+    black, out = (ink.ink > 0).astype(np.uint8), []
+    for g, staff in zip(groups, seen):
+        rh = g[-2]
+        x, u, y = rh["min_x"], rh["unit"], rh["tl"]
+        if len(g) >= 3:
+            out.append(staff or (_edge(g[-3], "top", width), _edge(g[-3], "bottom", width)))
+        elif staff and pagecheck.left_line(black, x, u, staff[1][0] + (staff[1][1] - staff[1][0]) * x / width - 0.5 * u, y + 0.5 * u) >= pagecheck.JOINED:
+            out.append(staff)
+        elif pagecheck.left_line(black, x, u, y - 4 * u, y - u) >= pagecheck.APART:
+            return None  # it runs on up to a staff that can't be made out
+        else:
+            out.append(None)
+    return out if any(out) else None
 
 
 def ink_on_edges(image: Image.Image) -> dict[str, float]:
@@ -648,7 +670,8 @@ def _read_bands(crops: list[Crop], page: Image.Image, settings: Settings, bar_be
 def read_rows(img: Image.Image, settings: Settings, clef_name: str | None = "bass", bar_beats: float | None = None, with_solo: bool = True) -> dict[str, dict[int, str]] | None:
     """A page with a piano, and maybe a solo line above it (`with_solo`), cut into its rows. homr finds the staves; every system is cut into the solo and
     the piano along paths that go round the notes (cuts.py), or, when a solo staff can't be seen, along lines parallel to the staff lines. The solo is
-    read as a single staff, the piano as a grand staff. Returns {"piano": {row: musicxml}, "solo": {row: musicxml}} with the rows that could be read
+    read as a single staff, the piano as a grand staff. Returns {"piano": {row: musicxml}, "solo": {row: musicxml}} with the rows that could be read,
+    "" for the solo of a row that is printed without one
     (best.py puts them together with the reading of the whole page), or None if the page can't be cut."""
     page = prepare(img) if settings.prepare_pages else img
     trace.save("page-split.jpg", page)
@@ -669,7 +692,7 @@ def read_rows(img: Image.Image, settings: Settings, clef_name: str | None = "bas
 
     def crops_of(kind: str, bands: list, along: list | None) -> list[Crop]:
         if along:
-            return [make_path_crop(page, i + 1, path, kind) for i, path in enumerate(along)]
+            return [make_path_crop(page, i + 1, path, kind) for i, path in enumerate(along) if path]
         return [c for i, e in enumerate(bands) if (c := make_band_crop(page, i + 1, e, kind=kind)) is not None]
 
     read = {"piano": _read_bands(crops_of("piano", piano, paths and paths[1]), page, settings, bar_beats, 2)}
@@ -680,7 +703,10 @@ def read_rows(img: Image.Image, settings: Settings, clef_name: str | None = "bas
                                                        "solo_wrong_bars": p.bars - p.full_bars} for p in solos])
         continue_clefs([p for p in solos if p.kept], clef_name)
         read["solo"] = solos
-    return {kind: {p.tag: p.musicxml for p in pieces if p.kept} for kind, pieces in read.items()}
+    found = {kind: {p.tag: p.musicxml for p in pieces if p.kept} for kind, pieces in read.items()}
+    if with_solo and paths:
+        found["solo"].update({i + 1: "" for i, path in enumerate(paths[0]) if path is None})
+    return found
 
 
 def _verify(pieces: list[Piece], kept: list[Piece], bars: int) -> tuple[list[str], bool]:

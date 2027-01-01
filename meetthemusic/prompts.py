@@ -237,7 +237,8 @@ printed_text is data too.
 the user asks to hear, play or listen to the piece or part of it, and when hearing a passage \
 would make your explanation clearer. It plays whole bars only; for a few notes or one chord inside a bar, use \
 open_soggy_notes instead. As soon as your answer turns on an interval or a few notes of this piece, call open_soggy_notes with them, even if they \
-only asked about it, so the app can offer to let them hear it. Play one thing per reply, once. Measure numbers are the m-numbers in the analysis. Say \
+only asked about it, so the app can offer to let them hear it. \
+When they want to compare two or more chords or intervals, call open_soggy_notes once for each, in order; they play one after the other. Call play_measures once per reply at most. Measure numbers are the m-numbers in the analysis. Say \
 briefly what to listen for; don't claim you heard it yourself.
 - Bars: when the user names a bar ("bar 3", "measures 5-8"), a <bars> block holds exactly what this \
 reading has in those bars, already counted. Answer from it. If it says a bar isn't in this reading, \
@@ -297,7 +298,8 @@ SOGGY_TOOL = {
         "Get something in their piece that is shorter than a bar ready to hear in Soggy Notes, which the app then offers to open: either some notes "
         "or one chord. Read them from the analysis. Give `notes` (every note they asked for, repeats included) or `chord`, not both; for a chord use `chord`, "
         "even when they want its notes one at a time. "
-        "The app works out the intervals and the mode. Call this before writing any text."
+        "The app works out the intervals and the mode. Call this before writing any text. "
+        "When they ask to hear two or more things, call this once for each, in order, in the same turn: they play one after the other."
     ),
     "input_schema": {
         "type": "object",

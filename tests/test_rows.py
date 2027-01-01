@@ -42,7 +42,7 @@ def test_uneven_gaps_do_not_split_a_row():
     assert sizes(made) == ([2, 2, 2], "left line")
 
 
-def test_rows_of_two_and_of_three_staves_on_one_page():
+def test_rows_of_two_and_of_three_count_staves_one_page():
     assert sizes(page([2, 2, 2, 3, 3], [60, 80, 90], [95, 110, 120])) == ([2, 2, 2, 3, 3], "left line")
 
 
@@ -81,3 +81,26 @@ def test_a_staff_found_in_two_pieces_is_one():
     half = {**staves[1], "max_x": 800}, {**staves[1], "min_x": 820, "min_y": staves[1]["min_y"] - 10}
     whole = systems.whole_staves([staves[0], half[1], half[0], *staves[2:]])
     assert len(whole) == 4 and (whole[1]["min_x"], whole[1]["max_x"]) == (LEFT, RIGHT)
+
+
+def test_only_the_rows_printed_with_a_solo_have_one():
+    img, staves = page([2, 2, 3, 3], [60, 80, 90], [150, 170])
+    missed = [s for i, s in enumerate(staves) if i not in (4, 7)]  # the note reader saw the piano only
+    rows, _ = systems.page_rows(img, missed)
+    for with_solo in (False, True):  # whatever Claude said about a solo line
+        solo, piano = systems.band_paths(img, rows, with_solo)
+        assert [s is not None for s in solo] == [False, False, True, True] and len(piano) == 4
+        over, under, _ = solo[2]
+        assert over.max() < staves[4]["min_y"] and staves[4]["max_y"] < under.min() and under.max() < staves[5]["min_y"]
+
+
+def test_a_page_for_piano_alone_gets_no_solo():
+    img, staves = page([2, 2, 2], [60, 80], [150, 170])
+    solo, piano = systems.band_paths(img, systems.page_rows(img, staves)[0], False)
+    assert solo == [] and len(piano) == 3
+
+
+def test_every_staff_on_the_photo_is_counted():
+    from meetthemusic.pagecheck import count_staves
+    assert count_staves(page([2, 2, 2, 3, 3], [60, 80, 90], [95, 110, 120])[0]) == 12
+    assert count_staves(Image.new("RGB", (400, 400), "white")) == 0

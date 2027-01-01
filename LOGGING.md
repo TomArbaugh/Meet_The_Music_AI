@@ -60,7 +60,7 @@ Bars are written as `C4:1 E4+G4:0.5 r:0.5`: note, then length in quarter notes. 
 
 These lines say why one such page reads well and another doesn't:
 
-- `whole_page`: whether the first reading was good enough to skip the reading by rows (`enough`), and why not.
+- `whole_page`: whether the first reading was good enough to skip the reading by rows (`enough`), and why not. `staves_missing`: how many more staves the photo shows than were read.
 - `best_of_each`: for every row, which reading was taken (`page` or `row`) and what each held, and `agree`, the share of notes the two have in common (0 to 1).
 - `score`: the share of the notes that can be trusted, and what it comes from.
 - `changes_validated`: the changes of clef, key and time that the note reader detected (bars counted from 0), the lines of the photo Claude was shown, what it saw printed there, and which changes that confirms. `seen` has every look at every line: staff, place, clef, sharps, flats, time. `problem` says why Claude wasn't asked, or why a look failed. It is only there when a change was detected.
@@ -81,6 +81,7 @@ These lines say why one such page reads well and another doesn't:
 - `double_check_done`: what the person was told for each thing.
 - `cut_paths`: the paths the page was cut along, with the share of each that crosses ink. A clean cut is near 0.02, because it crosses the line that joins the staves.
 - `solo_line_found`: Claude saw no solo line, but a staff stands above every piano.
+- `solo_in_some_rows`: only some rows are printed with a solo; which ones (`solo`). The others get rests in its place.
 - `rows_skipped`, `retries_stopped_by_time`: the three minutes were nearly up.
 - `bands_cut`: where every system was cut, and whether the note reader saw its solo staff.
 - `band_read`: one line for each reading of each band, the retries included: the staves seen in it, the beats and notes of every bar, the wrong bars written out, and `ink_on_edges` (near 0 when the cut runs through white paper, more when it goes through notes).

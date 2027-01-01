@@ -751,3 +751,46 @@ def test_the_back_link_in_the_pop_up_can_leave_the_page_but_only_when_it_is_tapp
     html = (Path(main.__file__).parent.parent / "web" / "index.html").read_text()
     allowed = re.search(r'id="soggy-frame"[^>]*sandbox="([^"]*)"', html)[1].split()
     assert "allow-top-navigation-by-user-activation" in allowed and "allow-top-navigation" not in allowed
+
+
+# ---- several things in a row
+
+@pytest.mark.parametrize("message, titles", [
+    ("play C7 and F7", ["C7", "F7"]),
+    ("can I hear Abmaj7 then C7?", ["Abmaj7", "C7"]),
+    ("play a minor third from D and a perfect fifth from G", ["minor 3 from D", "perfect 5 from G"]),
+    ("play D Dorian and then D Aeolian", ["D Dorian", "D Aeolian"]),
+    ("play E to G then a B7", ["E to G (minor 3rd)", "B7"]),
+    ("play C7", []), ("play C7 in bar 11 and bar 12", []), ("why is there a C7 and an F7?", []), ("play the third of C7 and F7", []),
+    ("play D Dorian and E Phrygian", []),  # one key: Soggy Notes plays them in a row by itself
+])
+def test_several_things_are_named_in_order(message, titles):
+    from meetthemusic.soggynotes import several_named
+    assert [a["title"] for a in several_named(message, "Eb", False)] == titles
+
+
+def test_two_chords_make_one_offer_that_plays_them_in_turn(monkeypatch):
+    events, note = _asked_to_play(monkeypatch, "play C7 and then F7")
+    ev = _pop_up(events)
+    assert ev["label"] == "C7, then F7" and [s["label"] for s in ev["steps"]] == ["C7", "F7"]
+    assert [(s["config"]["key"], s["config"]["modes"]) for s in ev["steps"]] == [("F", [5]), ("A#", [5])]
+    assert ev["config"] == ev["steps"][0]["config"]  # a page from before this change still plays the first
+    text = "".join(e.get("text", "") for e in events)
+    assert "- C7 is the Mixolydian arpeggio in the key of F.\n- F7 is" in text and "one after the other" in text
+
+
+def test_one_thing_has_no_steps(monkeypatch):
+    events, _ = _asked_to_play(monkeypatch, "play a C7")
+    assert "steps" not in _pop_up(events)
+
+
+def test_the_chat_model_lines_up_several_sounds_but_plays_the_music_once():
+    from meetthemusic.llm import ToolTurn
+    analysis, _, _ = analyze(scale_musicxml())
+    turn = ToolTurn(analysis, ("play_measures", "open_soggy_notes"))
+    first, second = turn.run("open_soggy_notes", {"chord": "C7"}), turn.run("open_soggy_notes", {"chord": "F7"})
+    assert first[0] and second[0] and [e[2][0] for e in (first, second)] == ["soggy", "soggy"] and "number 2" in second[1]
+    assert not turn.run("open_soggy_notes", {"chord": "F7"})[0]  # the same again
+    assert not turn.run("play_measures", {"first": 1, "last": 2})[0]
+    music = ToolTurn(analysis, ("play_measures", "open_soggy_notes"))
+    assert music.run("play_measures", {"first": 1, "last": 2})[0] and not music.run("open_soggy_notes", {"chord": "C7"})[0]

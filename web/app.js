@@ -151,8 +151,8 @@ $("delete-session").addEventListener("click", async () => {
 
 // ---------- Soggy Notes pop-up (soggynotes.com) ------------------------------------------------------
 // The server decides what to play and builds the address; this only shows it in a frame inside a pop-up.
-let soggy = null; // { origin, config, started } of the request on screen
-let soggyPage = { origin: "", loaded: false, ready: false }; // what the frame holds; it loads out of sight as soon as Soggy Notes is offered
+let soggy = null; // { origin, steps, at, started } of the request on screen: steps play one after the other, `at` is the one playing
+let soggyPage = { origin: "", loaded: false, ready: false, canStop: false }; // what the frame holds; it loads out of sight as soon as Soggy Notes is offered
 const soggyOpener = () => $("soggy-modal");
 
 // Replies name notes by letter only: "C4, E4" becomes "C, E". A 6, 7 or 9 stays, because Eb7 and Ab6 are chords.
@@ -160,12 +160,12 @@ const dropOctaves = (text) => text.replace(/\b([A-G][#b♯♭]?)[1-5]\b/g, "$1")
 
 const soggyOrigin = (event) => { try { return new URL(event.url).origin === event.origin ? event.origin : null; } catch { return null; } };
 
-// Load the page before it is asked for. Safari and DuckDuckGo allow sound only straight after a click, so on the "yes" the page must
-// already be there: waiting for it to load would use the click up.
+// Load the page before it is asked for, so it can play at once. Safari and DuckDuckGo may still block the sound: to them a click on this page
+// doesn't count inside the frame. Soggy Notes then shows "Tap to hear it", and is allowed to play from that tap until it is loaded again.
 function loadSoggy(event, again = false) {
   const origin = soggyOrigin(event);
   if (!origin || (!again && soggyPage.origin === origin)) return;
-  soggyPage = { origin, loaded: false, ready: false };
+  soggyPage = { origin, loaded: false, ready: false, canStop: false };
   $("soggy-frame").src = event.url; // sets the key and pattern; it plays nothing until it is told to
 }
 $("soggy-frame").addEventListener("load", () => { soggyPage.loaded = true; logAction("soggy_loaded", { origin: soggyPage.origin }); });
@@ -176,8 +176,9 @@ function openSoggy(event) {
   if (!origin) return;
   player.stop(); // never play the song over the pop-up
   loadSoggy(event, soggyPage.loaded && !soggyPage.ready); // loaded but silent: it wasn't reachable then, so try again
-  soggy = { origin, config: event.config, started: soggyPage.ready };
-  $("soggy-title").textContent = `Soggy Notes · ${event.label}`;
+  const steps = Array.isArray(event.steps) && event.steps.length ? event.steps : [{ config: event.config, label: event.label }];
+  soggy = { origin, steps, at: 0, started: soggyPage.ready };
+  titleSoggy();
   logAction("soggy_opened", { label: event.label, ready: soggyPage.ready });
   show("soggy-modal", true);
   if (soggyPage.ready) playSoggy();
@@ -187,7 +188,9 @@ function openSoggy(event) {
 function closeSoggy() {
   show("soggy-modal", false);
   logAction("soggy_closed");
-  if (soggy) loadSoggy({ url: `${soggy.origin}/`, origin: soggy.origin }, true); // loading it afresh stops the sound, and has it ready for next time
+  clearTimeout(soggyNext);
+  if (soggy && soggyPage.canStop) $("soggy-frame").contentWindow?.postMessage({ type: "ear-trainer:stop" }, soggy.origin);
+  else if (soggy) loadSoggy({ url: `${soggy.origin}/`, origin: soggy.origin }, true); // an older Soggy Notes: loading it afresh stops the sound
   soggy = null;
 }
 
@@ -203,19 +206,35 @@ const YES = /^\W*(?:yes|yeah|yep|yup|sure|ok|okay|please|go ahead|do it|open (?:
 $("soggy-close").addEventListener("click", closeSoggy);
 $("soggy-modal").addEventListener("pointerdown", (e) => { if (e.target === $("soggy-modal")) closeSoggy(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("soggy-modal").classList.contains("hidden")) closeSoggy(); });
-function playSoggy() {
-  if (!soggy) return;
-  player.stop();
-  logAction("soggy_play", { pattern: soggy.config.pattern, key: soggy.config.key || null, playback: soggy.config.playback || null });
-  $("soggy-frame").contentWindow?.postMessage({ type: "ear-trainer:configure", ...soggy.config, play: true }, soggy.origin);
+const SOGGY_GAP_MS = 500; // the silence between two things that play in a row
+let soggyNext = 0;
+function titleSoggy() {
+  const { steps, at } = soggy;
+  $("soggy-title").textContent = `Soggy Notes · ${steps[at].label}${steps.length > 1 ? ` (${at + 1} of ${steps.length})` : ""}`;
 }
-$("soggy-replay").addEventListener("click", playSoggy);
+function playSoggy(at = 0) {
+  if (!soggy) return;
+  clearTimeout(soggyNext);
+  player.stop();
+  soggy.at = at;
+  titleSoggy();
+  const { config } = soggy.steps[at];
+  logAction("soggy_play", { step: at + 1, of: soggy.steps.length, pattern: config.pattern, key: config.key || null, playback: config.playback || null });
+  $("soggy-frame").contentWindow?.postMessage({ type: "ear-trainer:configure", ...config, play: true }, soggy.origin);
+}
+$("soggy-replay").addEventListener("click", () => playSoggy());
 
 // Soggy Notes says "ready" when it has loaded. If they already said yes, start the sound then, once. (Starting on load, from the
 // address, let two starts overlap in development: the second stopped the first note, so only the upper note was heard.)
 window.addEventListener("message", (e) => {
-  if (e.origin !== soggyPage.origin || e.source !== $("soggy-frame").contentWindow || e.data?.type !== "ear-trainer:ready") return;
+  if (e.origin !== soggyPage.origin || e.source !== $("soggy-frame").contentWindow) return;
+  if (e.data?.type === "ear-trainer:done" && soggy && soggy.at + 1 < soggy.steps.length) { // that one has played: on to the next
+    clearTimeout(soggyNext);
+    soggyNext = setTimeout(() => playSoggy(soggy ? soggy.at + 1 : 0), SOGGY_GAP_MS);
+  }
+  if (e.data?.type !== "ear-trainer:ready") return;
   soggyPage.ready = true;
+  soggyPage.canStop = e.data.canStop === true;
   logAction("soggy_ready", { waiting: !!soggy });
   if (!soggy || soggy.started) return;
   soggy.started = true;
@@ -249,6 +268,13 @@ function setView(view) {
 $("view-switch").addEventListener("click", () => setView(document.body.dataset.view === "chat" ? "music" : "chat"));
 $("chat-to-music").addEventListener("click", () => setView("music"));
 document.body.dataset.view = "music";
+
+// The player shows the song, the bar and ▶ ■. The rest (bars, tempo, chords, swing and feel) waits behind its Options button.
+$("np-more").addEventListener("click", () => {
+  const open = nowPlaying.classList.toggle("more");
+  $("np-more").setAttribute("aria-expanded", String(open));
+  logAction("player_options", { open });
+});
 
 // The player, over the bottom of the chat on a phone. There isn't room for it and the keyboard, so each puts the other away.
 function setPlayerOut(out) {
@@ -1125,7 +1151,7 @@ $("chat-form").addEventListener("submit", async (e) => {
         const event = JSON.parse(line.slice(6));
         if (event.type === "text") { reply += event.text; bubble.innerHTML = renderMarkdown(dropOctaves(reply)); }
         else if (event.type === "sources") sources = event.sources || [];
-        else if (event.type === "soggy") { offer = { url: event.url, origin: event.origin, config: event.config, label: event.label }; loadSoggy(offer); }
+        else if (event.type === "soggy") { offer = { url: event.url, origin: event.origin, config: event.config, label: event.label, ...(event.steps ? { steps: event.steps } : {}) }; loadSoggy(offer); }
         else if (event.type === "edit" || event.type === "recheck") change = event;
         else if (event.type === "open_anyway") openNow = true;
         else if (event.type === "error") failed = event;
