@@ -2,6 +2,4 @@
 pytest>=8
 httpx>=0.27
 # Traces for Phoenix (meetthemusic/tracing.py), used on this computer to record chats for the demo
-openinference-instrumentation-anthropic==3.4.3
-opentelemetry-sdk==1.46.2
 opentelemetry-exporter-otlp-proto-http==1.46.2

@@ -501,12 +501,16 @@ async function shrink(file) {
   } catch { return file; }
 }
 
+// A private Phoenix (an optional copy that only this browser has the key to). Only chats and corrections name it, and only once it is ready.
+const CHATS = new Set(["/api/chat", "/api/edit"]);
+const ownPhoenix = { url: "", key: "" };
+
 // Every message to the server goes out with the SHA-256 of its body: CloudFront signs requests to the function with it, and Lambda refuses one without.
-async function post(url, body, signal) {
+async function post(url, body, signal, extra = {}) {
   const packed = new Response(body); // a form becomes the bytes that are sent, with the boundary in its type
   const bytes = await packed.arrayBuffer();
   const type = body instanceof FormData ? packed.headers.get("Content-Type") : "application/json";
-  return fetch(url, { method: "POST", signal, body: bytes, headers: { "Content-Type": type, "x-amz-content-sha256": await sha256(bytes) } });
+  return fetch(url, { method: "POST", signal, body: bytes, headers: { "Content-Type": type, "x-amz-content-sha256": await sha256(bytes), ...(ownPhoenix.key && CHATS.has(url) ? { "x-phoenix-copy": ownPhoenix.key } : {}), ...extra } });
 }
 
 // A picture the server sent as base64 text. Not fetch("data:…"): the live site's security policy (connect-src) blocks that.
@@ -1218,6 +1222,7 @@ $("chat-form").addEventListener("submit", async (e) => {
   if (document.body.dataset.view === "music" && phone.matches) $("view-switch").classList.add("unread"); // answered while you were looking at the music
   updateSwitch();
   if (!phone.matches) $("chat-input").focus();
+  recheckOwnPhoenix();
 });
 
 // Reopen the most recent piece, if any.
@@ -1234,3 +1239,72 @@ siteHealth.then((h) => {
   link.href = h.observability;
   link.hidden = false;
 }).catch(() => { /* no answer: nothing to link to */ });
+
+// ---- A Phoenix of one's own: started on request, deleted after 31 minutes without a chat or a real click in it (deploy/phoenix/private/keeper.py).
+const OWN_KEY = "own-phoenix";
+const OWN_SAYS = {
+  none: ["Trace my chats", "Opens your own Phoenix, with the full prompt and reply of each chat from then on. Other visitors can't see it. Deleted after 31 minutes without use."],
+  starting: ["Starting…", "Setting up your private Phoenix. This can take half a minute."],
+  ready: ["Open my Phoenix", "Your chats from now on, with what you type, go to your private Phoenix. Deleted after 31 minutes without use."],
+  gone: ["Trace my chats", "Your private Phoenix has expired and was deleted, with the chats in it. You can start a new one."],
+  full: ["Trace my chats", "All private copies are in use right now. Please try again later."],
+  yours: ["Trace my chats", "A copy is already open from your network. Please try again when it has expired."],
+  failed: ["Trace my chats", "That didn't work. Please try again in a minute."],
+};
+function showOwnPhoenix(state) {
+  const [label, note] = OWN_SAYS[state];
+  $("own-phoenix-go").textContent = label;
+  $("own-phoenix-go").disabled = state === "starting";
+  $("own-phoenix-go").dataset.state = state;
+  $("own-phoenix-note").textContent = note;
+}
+function forgetOwnPhoenix(state) {
+  ownPhoenix.key = "";
+  try { localStorage.removeItem(OWN_KEY); } catch { /* storage is blocked */ }
+  showOwnPhoenix(state);
+}
+async function checkOwnPhoenix(key) { // "starting", "ready", "gone", or "unknown" when there is no answer
+  try {
+    const res = await post("/api/private-phoenix/status", "{}", undefined, { "x-phoenix-copy": key });
+    return res.ok ? (await res.json()).state : "unknown";
+  } catch { return "unknown"; }
+}
+async function waitForOwnPhoenix(key) {
+  showOwnPhoenix("starting");
+  for (let i = 0; i < 60; i++) {
+    const state = await checkOwnPhoenix(key);
+    if (state === "gone") return forgetOwnPhoenix("failed");
+    if (state === "ready") { ownPhoenix.key = key; return showOwnPhoenix("ready"); }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  forgetOwnPhoenix("failed");
+}
+async function recheckOwnPhoenix() {
+  if (ownPhoenix.key && (await checkOwnPhoenix(ownPhoenix.key)) === "gone") forgetOwnPhoenix("gone");
+}
+$("own-phoenix-go").addEventListener("click", async () => {
+  if (ownPhoenix.key) { // the key goes in the body of a form, so it is in no address and no history
+    const form = Object.assign(document.createElement("form"), { method: "post", action: `${ownPhoenix.url}/open`, target: "_blank" });
+    form.append(Object.assign(document.createElement("input"), { type: "hidden", name: "key", value: ownPhoenix.key }));
+    document.body.append(form);
+    form.submit();
+    form.remove();
+    return;
+  }
+  showOwnPhoenix("starting");
+  let made = { state: "failed" };
+  try { const res = await post("/api/private-phoenix", "{}"); if (res.ok) made = await res.json(); } catch { /* no answer */ }
+  if (made.state !== "starting") return showOwnPhoenix(made.state);
+  try { localStorage.setItem(OWN_KEY, made.key); } catch { /* storage is blocked: it lasts as long as this page */ }
+  waitForOwnPhoenix(made.key);
+});
+siteHealth.then((h) => {
+  if (!h.private_phoenix) return;
+  ownPhoenix.url = h.private_phoenix;
+  $("own-phoenix").hidden = false;
+  showOwnPhoenix("none");
+  let kept = "";
+  try { kept = localStorage.getItem(OWN_KEY) || ""; } catch { /* storage is blocked */ }
+  if (kept) checkOwnPhoenix(kept).then((state) => (state === "gone" ? forgetOwnPhoenix("gone") : waitForOwnPhoenix(kept)));
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) recheckOwnPhoenix(); });
+}).catch(() => { /* no answer: no button */ });

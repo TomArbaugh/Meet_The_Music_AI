@@ -1,0 +1,35 @@
+<style>
+  #copy-note { position: fixed; right: 16px; bottom: 16px; z-index: 1000; padding: 7px 16px; border-radius: 999px; font: 600 13px system-ui, sans-serif; color: #a6f5ec; background: #34244a; border: 1px solid #a6f5ec; box-shadow: 0 4px 14px rgba(0, 0, 0, .35); }
+  @media (max-width: 760px) { #copy-note { right: auto; left: 64px; font-size: 11px; } }
+</style>
+<div id="copy-note" role="status">Private copy</div>
+<script>
+  // Tells the server about real use, and nothing else: an open tab, a page that loads itself again and Phoenix's own refreshing don't keep a copy.
+  (() => {
+    const EVERY_MS = 30000;
+    const note = document.getElementById("copy-note");
+    let told = 0, endsAt = 0, asking = false;
+    const ended = () => { location.replace("/"); }; // the server answers with the page that says it has expired, and the chats are off the screen
+    async function ask(path, options) {
+      if (asking) return;
+      asking = true;
+      try {
+        const res = await fetch(path, options);
+        if (res.status === 410) return ended();
+        if (res.ok) { endsAt = Date.now() + (await res.json()).seconds_left * 1000; show(); }
+      } catch { /* offline: the next one tells */ } finally { asking = false; }
+    }
+    function show() {
+      const minutes = Math.max(0, Math.ceil((endsAt - Date.now()) / 60000));
+      note.textContent = `Private copy · deleted in ${minutes} min unless used`;
+    }
+    function really(e) {
+      if (!e.isTrusted || document.visibilityState !== "visible" || Date.now() - told < EVERY_MS) return;
+      told = Date.now();
+      ask("/keeper/used", { method: "POST", headers: { "X-Really-Used": "1" } });
+    }
+    for (const kind of ["pointerdown", "keydown", "wheel", "touchstart"]) addEventListener(kind, really, { capture: true, passive: true });
+    setInterval(() => ask("/keeper/left"), 20000);
+    ask("/keeper/left");
+  })();
+</script>

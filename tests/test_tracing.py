@@ -149,3 +149,65 @@ def test_production_never_sends_chats_to_phoenix_but_can_link_to_the_demo():
         Settings(**good, phoenix_url="https://p.example")
     with pytest.raises(ValueError, match="MT_OBSERVABILITY_URL"):
         Settings(**good, observability_url="http://p.example")
+
+
+# ---- private copies: a visitor's chats go to their own Phoenix, and nobody else's are recorded
+
+KEY_A, KEY_B = "a" * 43, "b" * 43
+
+
+@pytest.fixture
+def private():
+    import httpx
+    arrived = []
+
+    def keeper(request):
+        arrived.append((request.headers["x-phoenix-copy"], request.headers["authorization"], request.content))
+        return httpx.Response(200)
+
+    tracing.start_private(Settings(_env_file=None, private_phoenix_url="https://copies.test", private_phoenix_key="k" * 40), httpx.MockTransport(keeper))
+    yield arrived
+    from openinference.instrumentation.anthropic import AnthropicInstrumentor
+    AnthropicInstrumentor().uninstrument()
+    tracing._provider = tracing._tracer = tracing._private = tracing._settings = None
+
+
+async def call_with(key, path="/api/chat", app=streamed):
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+    await tracing.TraceRequests(app)({"type": "http", "method": "POST", "path": path, "headers": [(b"x-phoenix-copy", key.encode())] if key else []}, None, send)
+    return sent
+
+
+def test_each_visitors_chat_goes_to_their_own_copy_only(private):
+    async def both():
+        await asyncio.gather(call_with(KEY_A), call_with(KEY_B))
+    asyncio.run(both())
+    assert sorted(k for k, _, _ in private) == [KEY_A, KEY_B] and all(a == "Bearer " + "k" * 40 for _, a, _ in private)
+    for _, _, body in private:
+        assert b"Which key?" in body and b"note reader" in body and PHOTO[:200].encode() not in body
+    assert not tracing._private.waiting
+
+
+def test_a_visitor_without_a_copy_is_not_recorded(private):
+    for key, path in (("", "/api/chat"), ("not a key", "/api/chat"), (KEY_A, "/api/analyze"), (KEY_A, "/api/recheck")):
+        asyncio.run(call_with(key, path))
+    assert private == [] and not tracing._private.waiting
+
+
+def test_a_visitor_who_leaves_early_leaves_nothing_behind(private):
+    async def leaves(scope, receive, send):
+        await ask_about_a_photo()
+        raise RuntimeError("gone")
+    with pytest.raises(RuntimeError):
+        asyncio.run(call_with(KEY_A, app=leaves))
+    assert len(private) == 1 and not tracing._private.waiting
+
+
+def test_production_needs_a_key_for_private_copies():
+    good = dict(_env_file=None, env="production", signing_secret="s" * 40, visitor_max_songs=30, visitor_max_usd=0.5, budget_table="t", private_phoenix_url="https://p.example:8443")
+    Settings(**good, private_phoenix_key="k" * 40)
+    with pytest.raises(ValueError, match="MT_PRIVATE_PHOENIX_URL"):
+        Settings(**good)

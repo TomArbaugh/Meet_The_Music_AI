@@ -91,19 +91,30 @@ The reply says, for everything that was checked, what changed or that nothing di
 
 Every step writes a log line, and in development the files behind each reading are kept in `.data/readings/`. [LOGGING.md](LOGGING.md) shows how to trace a wrong note to the step that made it, and how to grade a set of photos.
 
-## Phoenix (a public demo of the traces)
+## Phoenix (a public demo, and private copies)
 
-[Phoenix](https://arize.com/docs/phoenix) shows every Claude call in a chat with its full prompt, reply, tokens and time. `phoenix.meetthemusic.live` is a read-only copy holding chats we picked: anyone can look, nobody can add, change or delete. **Visitors' chats are never sent to Phoenix**; production refuses to start with `MT_PHOENIX_URL` set.
+[Phoenix](https://arize.com/docs/phoenix) shows every Claude call in a chat with its full prompt, reply, tokens and time. `phoenix.meetthemusic.live` is a read-only copy holding chats we picked: anyone can look, nobody can add, change or delete. **Visitors' chats are never sent to it**; production refuses to start with `MT_PHOENIX_URL` set. A visitor can ask for a private copy of their own (below).
 
 1. **Record:** `deploy/phoenix/record.sh` opens the app at `http://localhost:8002` and a Phoenix at `http://localhost:6006`, both on this computer only (needs Docker). Each photo, recheck, edit or chat message becomes one trace (`meetthemusic/tracing.py`). Photos are left out.
 2. **Pick:** in that Phoenix, delete the chats you don't want.
-3. **Publish:** `deploy/phoenix/setup.sh phoenix.meetthemusic.live` lists what is left, asks, and puts it on a 1 GB Lightsail server ($7 a month) with HTTPS. The full prompts can be read by everyone. Run it again to replace the chats.
+3. **Publish:** `deploy/phoenix/setup.sh phoenix.meetthemusic.live` lists what is left, asks, and puts it on a 2 GB Lightsail server, `phoenix-2gb` ($12 a month), with HTTPS. The full prompts can be read by everyone. Run it again to replace the chats.
 4. **Link to it:** `OBSERVABILITY_URL=https://phoenix.meetthemusic.live deploy/deploy.sh you@example.com` shows **Check Observability** on the live site. Later deploys keep it; `OBSERVABILITY_URL=` takes it off.
 
 - **Read-only** is Phoenix's `--read-only`, a hidden option, so check that it still refuses changes before moving to a new version. Caddy also blocks everything but the pages and `/graphql`. The chats are inside the image (`deploy/phoenix/Dockerfile`), so a restart always gives the same ones.
 - **Links on Phoenix's pages** (**Try Meet the Music**, **Back to TomArbaugh.com**) come from `deploy/phoenix/button.html`, which also makes Phoenix show all dates instead of the last 7 days.
 - **The notice** by the upload box and the chat is about the app's own log, which keeps the AI's replies for 30 days (Logs, below).
-- **Remove it:** deploy with `OBSERVABILITY_URL=`, then delete the server `phoenix` and its fixed address `phoenix-address` in Lightsail (an address left without a server costs money).
+- **Remove it:** deploy with `OBSERVABILITY_URL=`, then delete the server `phoenix-2gb` and its fixed address `phoenix-address` in Lightsail (an address left without a server costs money).
+
+### Private copies
+
+**Trace my chats** gives a visitor a Phoenix of their own. From then on their chats and corrections (never photos) are sent to it, with what they type, and nobody else's are. `deploy/phoenix/private/keeper.py` runs on the same server, at port 8443, and starts one Phoenix process per visitor, each with its own folder.
+
+- **Who can see it:** only the browser that asked, which holds the key. Other visitors can't; whoever runs the server could.
+- **Looking only:** the keeper lets through reading, and refuses every change, Phoenix's API and its playground. The copies have no way out to the internet.
+- **Deleted after 31 minutes without use**, folder and all. Use is a chat, or a real click, key press, touch or scroll in a Phoenix tab that is being looked at (`private/use.html`). An open tab, a reload and Phoenix's own refreshing don't count. Every copy ends after 4 hours.
+- **Two at a time**, one per visitor's address; about 430 MB each. For more: a bigger server (`PHOENIX_SIZE=medium_3_0`, another `PHOENIX_NAME`) and higher `COPIES` and `mem_limit` in `compose.yaml`.
+- **Turn it on:** `deploy/phoenix/setup.sh` makes the server and the key (`/meetthemusic/phoenix-key`), then `PRIVATE_PHOENIX_URL=https://phoenix.meetthemusic.live:8443 deploy/deploy.sh you@example.com`. Later deploys keep it; `PRIVATE_PHOENIX_URL=` takes the button off.
+- Deleting a copy doesn't touch the app's own log (Logs, below).
 
 ## Theory library
 
@@ -136,7 +147,7 @@ Chat can look up explanations in a built-in library of [Open Music Theory, 2nd e
 | `meetthemusic/analysis.py` | music21: key, meter, Roman numerals, reading-quality score, playback timings |
 | `meetthemusic/llm.py` | Claude (Anthropic API or Bedrock): vision, topic guard, chat with `play_measures` tool |
 | `meetthemusic/prompts.py` | All prompts and the tool definition |
-| `meetthemusic/tracing.py` | Development: records each request's Claude calls in Phoenix, without photos |
+| `meetthemusic/tracing.py` | Records Claude calls in Phoenix, without photos: in development every request, live only the chats of a visitor with a private copy |
 | `meetthemusic/signing.py` | HMAC-signs analyses so the browser can't alter the "facts" sent back to chat |
 | `web/` | Static front end: IndexedDB storage, score view (OpenSheetMusicDisplay), synth, chat |
 

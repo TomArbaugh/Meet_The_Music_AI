@@ -50,6 +50,10 @@ CERTIFICATE_ARN="${CERTIFICATE_ARN-$(saved CertificateArn)}"
 OBSERVABILITY_URL="${OBSERVABILITY_URL-$(saved ObservabilityUrl)}"
 [[ -z "$OBSERVABILITY_URL" ]] || echo "  - link to the Phoenix demo at $OBSERVABILITY_URL"
 
+# Private Phoenix copies for visitors who ask (deploy/phoenix/setup.sh makes the server and the key). Kept too; PRIVATE_PHOENIX_URL= takes the button off.
+PRIVATE_PHOENIX_URL="${PRIVATE_PHOENIX_URL-$(saved PrivatePhoenixUrl)}"
+[[ -z "$PRIVATE_PHOENIX_URL" ]] || echo "  - offer visitors a private Phoenix at $PRIVATE_PHOENIX_URL"
+
 # The Claude sign-in. Checked first, before anything is built or made.
 RULE="${FEDERATION_RULE_ID:-}" ORG="${CLAUDE_ORGANIZATION_ID:-}" SERVICE="${SERVICE_ACCOUNT_ID:-}" WORKSPACE="${WORKSPACE_ID:-}"
 if [[ "$LLM_PROVIDER" == "anthropic" ]]; then
@@ -106,7 +110,7 @@ done
 
 # The stack's settings, none of them secret.
 ALERT_EMAIL="$ALERT_EMAIL" PREFIX="$PREFIX" LLM_PROVIDER="$LLM_PROVIDER" BEDROCK_REGION="$BEDROCK_REGION" IMAGE="$IMAGE" \
-RULE="$RULE" ORG="$ORG" SERVICE="$SERVICE" WORKSPACE="$WORKSPACE" DOMAIN_NAME="$DOMAIN_NAME" CERTIFICATE_ARN="$CERTIFICATE_ARN" OBSERVABILITY_URL="$OBSERVABILITY_URL" \
+RULE="$RULE" ORG="$ORG" SERVICE="$SERVICE" WORKSPACE="$WORKSPACE" DOMAIN_NAME="$DOMAIN_NAME" CERTIFICATE_ARN="$CERTIFICATE_ARN" OBSERVABILITY_URL="$OBSERVABILITY_URL" PRIVATE_PHOENIX_URL="$PRIVATE_PHOENIX_URL" \
 python3 - "$WORK/params.json" <<'PY'
 import json, os, sys
 e = os.environ.get
@@ -120,6 +124,7 @@ params = {
     "MaxUploadMb": e("MAX_UPLOAD_MB") or "5", "Embeddings": e("EMBEDDINGS") or "onnx",
     "DomainName": e("DOMAIN_NAME") or "", "CertificateArn": e("CERTIFICATE_ARN") or "",
     "ObservabilityUrl": e("OBSERVABILITY_URL") or "",
+    "PrivatePhoenixUrl": e("PRIVATE_PHOENIX_URL") or "",
     "SoggyNotesUrl": e("SOGGY_NOTES_URL") or "https://www.soggynotes.com",
 }
 json.dump([f"{k}={v}" for k, v in params.items()], open(sys.argv[1], "w"))

@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any, AsyncIterator, Literal
 
+import httpx
 from fastapi import FastAPI, File, Form, Request, UploadFile
 from PIL import Image
 from fastapi.exceptions import RequestValidationError
@@ -80,6 +81,7 @@ log_event("library_loaded", passages=len(library.passages))
 log_event("server_started", env=settings.env, llm_provider=settings.llm_provider, vision_model=settings.vision_model, chat_model=settings.chat_model,
           embeddings=settings.embeddings, soggy_notes=settings.soggy_notes_url, log_dir=settings.log_dir or None)
 tracing.start(settings)
+tracing.start_private(settings)
 _llm: LLM | ConverseLLM | OllamaLLM | None = None
 
 
@@ -131,7 +133,7 @@ def _security_headers() -> dict[str, str]:
         "Content-Security-Policy": (
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
             "font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
-            f"frame-src {soggy_origin}; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+            f"frame-src {soggy_origin}; object-src 'none'; base-uri 'none'; form-action 'self'{' ' + settings.private_phoenix_url.rstrip('/') if settings.private_phoenix_url else ''}; frame-ancestors 'none'"
         ),
         "Strict-Transport-Security": "max-age=63072000",
         "X-Content-Type-Options": "nosniff",
@@ -153,6 +155,7 @@ async def request_context(request: Request, call_next):
             request.method == "POST"
             and request.url.path.startswith("/api/")
             and request.url.path != "/api/client-log"  # its own limit, so logging never uses up a visitor's messages
+            and not request.url.path.startswith("/api/private-phoenix")  # the same
             and _rate_limited(client, settings.rate_limit_per_minute)
         ):
             err = AppError(ErrorCode.RATE_LIMITED, "Too many requests. Please wait a minute.")
@@ -216,7 +219,52 @@ async def health(load: bool = False) -> dict[str, Any]:
     if load:  # the visit that keeps the live site awake: Lambda only works during a request, so this one stays until the search model is loaded
         await asyncio.to_thread(library.wait_for_model, HEALTH_LOAD_S)
     return {"status": "ok", "llm_provider": settings.llm_provider, "client_log": CLIENT_LOG,
-            "observability": settings.observability_url or settings.phoenix_url or None}  # the page links to it
+            "observability": settings.observability_url or settings.phoenix_url or None,  # the page links to it
+            "private_phoenix": settings.private_phoenix_url.rstrip("/") or None}
+
+
+# --- A Phoenix of one's own (deploy/phoenix/private/keeper.py) --------------------------------
+
+_COPY_STARTS_PER_MINUTE, _COPY_CHECKS_PER_MINUTE = 4, 60
+
+
+async def _keeper(path: str, **kw) -> httpx.Response:
+    if not settings.private_phoenix_url:
+        raise AppError(ErrorCode.INVALID_REQUEST, "Private Phoenix copies are not set up here.")
+    headers = {"authorization": f"Bearer {settings.private_phoenix_key}", **kw.pop("headers", {})}
+    async with httpx.AsyncClient(timeout=8) as http:
+        return await http.post(settings.private_phoenix_url.rstrip("/") + path, headers=headers, **kw)
+
+
+@app.post("/api/private-phoenix")
+async def private_phoenix_start(request: Request) -> dict[str, Any]:
+    """Start a private Phoenix for this visitor. Its key goes to their browser and is kept nowhere else."""
+    client = _client_key(request)
+    if _rate_limited("copy:" + client, _COPY_STARTS_PER_MINUTE):
+        return {"state": "failed"}
+    try:
+        made = await _keeper("/keeper/start", json={"visitor": client})
+    except httpx.HTTPError as err:
+        log_event("private_phoenix", logging.WARNING, outcome="no answer", error=type(err).__name__)
+        return {"state": "failed"}
+    outcome = {201: "starting", 503: "full", 409: "yours"}.get(made.status_code, "failed")
+    log_event("private_phoenix", outcome=outcome)
+    return {"state": outcome, **({"key": made.json()["key"]} if outcome == "starting" else {})}
+
+
+@app.post("/api/private-phoenix/status")
+async def private_phoenix_status(request: Request) -> dict[str, Any]:
+    """Whether the visitor's copy is starting, ready or gone. Asking doesn't count as use."""
+    if _rate_limited("copies:" + _client_key(request), _COPY_CHECKS_PER_MINUTE):
+        return {"state": "unknown"}
+    key = request.headers.get(tracing.COPY, "")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{43}", key):
+        return {"state": "gone"}
+    try:
+        found = await _keeper("/keeper/status", headers={tracing.COPY: key})
+        return found.json() if found.status_code == 200 else {"state": "unknown"}
+    except httpx.HTTPError:
+        return {"state": "unknown"}
 
 
 # --- What the page itself did (development only) -------------------------------------------

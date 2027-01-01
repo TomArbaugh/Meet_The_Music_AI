@@ -1,6 +1,11 @@
-"""Traces for Phoenix, on this computer only (deploy/phoenix/record.sh): each photo, recheck, edit or chat message becomes one trace, with every Claude call inside it.
+"""Traces for Phoenix, in one of two ways.
 
-Off unless MT_PHOENIX_URL is set, which production refuses. Photos are never sent: they are taken out here, before anything leaves the app.
+On this computer (deploy/phoenix/record.sh): each photo, recheck, edit or chat message becomes one trace, with every Claude call inside it.
+
+Off unless MT_PHOENIX_URL is set, which production refuses.
+
+On the live site (MT_PRIVATE_PHOENIX_URL): only for a visitor who asked for a private copy, and only their chats and corrections. Each message then names
+their copy in a header (COPY), and its trace goes there and nowhere else. For everyone else nothing is recorded at all. Photos are never sent: they are taken out here, before anything leaves the app.
 
 So that a trace isn't lost if the app stops right after an answer, TraceRequests holds back
 the empty message that closes the answer until the trace is out. A streamed answer is all on the page by then; any other waits for the close.
@@ -13,7 +18,10 @@ import logging
 import re
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Iterator
+
+import httpx
 
 from .config import Settings
 from .logging_setup import log_event
@@ -26,21 +34,85 @@ _PHOTO = re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}")  # base64: no word, chord or 
 _provider: Any = None
 _tracer: Any = None
 _rest_until = 0.0
+COPY = "x-phoenix-copy"
+PRIVATE = {"/api/edit": "edit song", "/api/chat": "chat"}
+_private: "VisitorSpans | None" = None
+_settings: Settings | None = None
 
 
 def without_photos(value: Any) -> Any:
     return _PHOTO.sub("[photo]", value) if isinstance(value, str) else value
 
 
-def start(settings: Settings, exporter: Any = None) -> bool:
+class VisitorSpans:
+    """Keeps the steps of a visitor's message together until it is answered, then sends them to that visitor's copy. Steps of any other trace are dropped."""
+
+    def __init__(self, url: str, key: str, transport: Any = None):
+        self.url, self.key, self.transport = url.rstrip("/"), key, transport
+        self.waiting: dict[int, list] = {}
+
+    def on_start(self, span: Any, parent_context: Any = None) -> None: ...
+    def _on_ending(self, span: Any) -> None: ...
+    def shutdown(self) -> None: ...
+
+    def force_flush(self, timeout_millis: int = 0) -> bool:
+        return True
+
+    def on_end(self, span: Any) -> None:
+        if (steps := self.waiting.get(span.context.trace_id)) is not None:
+            steps.append(span)
+
+    async def send(self, trace_id: int, copy: str) -> None:
+        from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
+        steps = self.waiting.pop(trace_id, None)
+        if not steps:
+            return
+        try:
+            body = await asyncio.to_thread(lambda: encode_spans(steps).SerializeToString())
+            async with httpx.AsyncClient(timeout=SEND_S, transport=self.transport) as http:
+                sent = await asyncio.wait_for(http.post(f"{self.url}/v1/traces", content=body, headers={"authorization": f"Bearer {self.key}", COPY: copy}), SEND_S)
+            if sent.status_code != 200:
+                log_event("private_trace_not_sent", logging.WARNING, status=sent.status_code)
+        except (httpx.HTTPError, TimeoutError) as exc:
+            log_event("private_trace_not_sent", logging.WARNING, error=type(exc).__name__)
+
+
+def _copy_named(scope: Any) -> str | None:
+    """The private copy this message is to be traced in, if the visitor has one."""
+    if not (_settings and _settings.private_phoenix_url) or scope.get("path") not in PRIVATE:
+        return None
+    named = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k.lower() == COPY.encode()), "")
+    return named if re.fullmatch(r"[A-Za-z0-9_-]{43}", named) else None
+
+
+_untraced: ContextVar[bool] = ContextVar("untraced", default=False)
+
+
+def start_private(settings: Settings, transport: Any = None) -> None:
+    """Get ready to trace for visitors who ask. Nothing is loaded until the first of them does."""
+    global _settings
+    _settings = settings if settings.private_phoenix_url and not settings.phoenix_url else None
+    if _settings and transport is not None:
+        _load_private(transport)
+
+
+def _load_private(transport: Any = None) -> bool:
+    global _private
+    if _private is None and _settings is not None:
+        made = VisitorSpans(_settings.private_phoenix_url, _settings.private_phoenix_key, transport)
+        if start(_settings, processor=made):
+            _private = made
+    return _private is not None
+
+
+def start(settings: Settings, exporter: Any = None, processor: Any = None) -> bool:
     """Turn tracing on, if a Phoenix address is set. A problem here is logged and never stops the app."""
     global _provider, _tracer
-    if not settings.phoenix_url or _provider is not None:
+    if not (settings.phoenix_url or processor) or _provider is not None:
         return _provider is not None
     try:
         from openinference.instrumentation import TraceConfig
         from openinference.instrumentation.anthropic import AnthropicInstrumentor
-        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import TracerProvider
         from opentelemetry.sdk.trace.export import BatchSpanProcessor
@@ -50,10 +122,11 @@ def start(settings: Settings, exporter: Any = None) -> bool:
             def mask(self, key, value, **kwargs):
                 return without_photos(super().mask(key, value, **kwargs))
 
-        if exporter is None:
+        if exporter is None and processor is None:
+            from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
             exporter = OTLPSpanExporter(endpoint=settings.phoenix_url.rstrip("/") + "/v1/traces", timeout=SEND_S)
         provider = TracerProvider(resource=Resource.create({"service.name": "meetthemusic", "openinference.project.name": settings.phoenix_project}))
-        provider.add_span_processor(BatchSpanProcessor(exporter))
+        provider.add_span_processor(processor or BatchSpanProcessor(exporter))
         AnthropicInstrumentor().instrument(tracer_provider=provider, config=NoPhotos(hide_input_images=True))
         _provider, _tracer = provider, provider.get_tracer("meetthemusic")
     except Exception as exc:  # noqa: BLE001
@@ -66,7 +139,7 @@ def start(settings: Settings, exporter: Any = None) -> bool:
 @contextmanager
 def step(name: str, kind: str = "CHAIN", **attributes: Any) -> Iterator[None]:
     """A step that isn't a Claude call, shown in the trace with how long it took."""
-    if _tracer is None:
+    if _tracer is None or _untraced.get():
         yield
         return
     with _tracer.start_as_current_span(name, attributes={"openinference.span.kind": kind, **attributes}):
@@ -97,19 +170,27 @@ async def _send_now() -> None:
 
 
 class TraceRequests:
-    """One trace per request in TRACED, streamed answers included."""
+    """One trace per request in TRACED, streamed answers included. With private copies, one per message of a visitor who has one."""
 
     def __init__(self, app):
         self.app = app
 
     async def __call__(self, scope, receive, send):
         name = TRACED.get(scope.get("path", "")) if scope["type"] == "http" and scope.get("method") == "POST" else None
+        copy = _copy_named(scope) if name else None
+        if copy and not _load_private():
+            copy = None
+        if _private is not None and not copy:
+            return await self._untraced(scope, receive, send)
         if _tracer is None or name is None:
             return await self.app(scope, receive, send)
         from opentelemetry import context, trace
         from opentelemetry.trace import Status, StatusCode
 
-        span = _tracer.start_span(name, attributes={"openinference.span.kind": "CHAIN"})
+        span = _tracer.start_span(name, context=context.Context() if copy else None, attributes={"openinference.span.kind": "CHAIN"})
+        trace_id = span.get_span_context().trace_id
+        if copy:
+            _private.waiting[trace_id] = []
         token = context.attach(trace.set_span_in_context(span))
 
         async def traced_send(message):
@@ -127,7 +208,7 @@ class TraceRequests:
                 if message.get("body"):  # give the visitor the answer first, and only its closing after the trace
                     await send({**message, "more_body": True})
                     message = {**message, "body": b""}
-                await _send_now()
+                await (_private.send(trace_id, copy) if copy else _send_now())
             await send(message)
 
         try:
@@ -135,4 +216,17 @@ class TraceRequests:
         finally:
             if span.is_recording():  # the visitor left before the end; this goes out with the next trace
                 span.end()
+            if copy:  # empty unless the visitor left before the end
+                await _private.send(trace_id, copy)
+            context.detach(token)
+
+    async def _untraced(self, scope, receive, send):
+        """A visitor without a copy: nothing is recorded, not even in memory."""
+        from opentelemetry import context
+        from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY
+        token, mark = context.attach(context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True)), _untraced.set(True)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _untraced.reset(mark)
             context.detach(token)

@@ -143,6 +143,11 @@ class Settings(BaseSettings):
     # The public demo: a read-only Phoenix with chats we picked. The page links to it; nothing is sent there. Empty = no link.
     observability_url: str = ""
 
+    # Private copies (deploy/phoenix/private/keeper.py): a visitor can ask for a Phoenix of their own, and only then are their chats sent there. The
+    # key lets the app in; the site keeps it encrypted, like the signing secret. Both empty = no such button.
+    private_phoenix_url: str = ""
+    private_phoenix_key: str = ""
+
     log_level: str = "INFO"
     # Development: a copy of the log is kept in this folder, and the files behind each reading next to it (.data/readings/). Empty turns
     # both off. Production keeps no files: its log goes to CloudWatch.
@@ -183,7 +188,9 @@ class Settings(BaseSettings):
         if not self.soggy_notes_url.startswith("https://"):
             problems.append("MT_SOGGY_NOTES_URL must be an https:// address in production")
         if self.phoenix_url:
-            problems.append("MT_PHOENIX_URL is development only: visitors' chats aren't sent to Phoenix")
+            problems.append("MT_PHOENIX_URL is development only: a visitor's chats go to Phoenix only when they ask, to their own copy (MT_PRIVATE_PHOENIX_URL)")
+        if self.private_phoenix_url and not (self.private_phoenix_url.startswith("https://") and len(self.private_phoenix_key) >= 32):
+            problems.append("MT_PRIVATE_PHOENIX_URL must be an https:// address, with MT_PRIVATE_PHOENIX_KEY of at least 32 characters")
         if self.observability_url and not self.observability_url.startswith("https://"):
             problems.append("MT_OBSERVABILITY_URL must be an https:// address in production")
         if problems:
@@ -193,6 +200,7 @@ class Settings(BaseSettings):
 
 # Parameter name (under the prefix) -> the environment variable the app reads it from.
 ENCRYPTED_SECRETS = {"signing-secret": "MT_SIGNING_SECRET"}
+PHOENIX_SECRET = {"phoenix-key": "MT_PRIVATE_PHOENIX_KEY"}  # only needed when MT_PRIVATE_PHOENIX_URL is set
 
 
 def load_encrypted_secrets(prefix: str, client: Any = None, environ: Any = None) -> list[str]:
@@ -200,7 +208,7 @@ def load_encrypted_secrets(prefix: str, client: Any = None, environ: Any = None)
     them in the environment for this process only. Returns the names loaded, never the values. A variable that is already
     set wins, so a developer can override one. Run once, when the server starts."""
     environ = os.environ if environ is None else environ
-    wanted = {f"{prefix.rstrip('/')}/{name}": var for name, var in ENCRYPTED_SECRETS.items() if var not in environ}
+    wanted = {f"{prefix.rstrip('/')}/{name}": var for name, var in {**ENCRYPTED_SECRETS, **(PHOENIX_SECRET if environ.get("MT_PRIVATE_PHOENIX_URL") else {})}.items() if var not in environ}
     if not wanted:
         return []
     if client is None:

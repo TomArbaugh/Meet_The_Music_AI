@@ -13,12 +13,26 @@ services:
       PHOENIX_ENABLE_MCP_SERVER: "false"
       PHOENIX_ALLOWED_SANDBOX_PROVIDERS: NONE       # it never needs to run code
     logging: {options: {max-size: 10m, max-file: "3"}}
+  private:     # a Phoenix for each visitor who asks, deleted after 31 minutes without use. Nothing is kept: no volume, and each copy's folder goes with it
+    build: {context: ., dockerfile: private/Dockerfile}
+    image: phoenix-private
+    restart: unless-stopped
+    init: true
+    environment: {KEEPER_KEY: "${KEEPER_KEY}", COPIES: "2"}
+    networks: [shut_in]     # no way out to the internet or to the server's own AWS address
+    mem_limit: 1200m        # a copy takes about 430 MB. If this is full a copy is stopped, and the demo goes on
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    logging: {options: {max-size: 10m, max-file: "3"}}
   caddy:     # gets and renews the HTTPS certificate by itself
     image: caddy@sha256:ba5419d52b77fc3e52d78418342ed27f009d9d36dbae790d12a5dfbbde1b4ab7
     restart: unless-stopped
-    ports: ["80:80", "443:443"]
+    ports: ["80:80", "443:443", "8443:8443"]
+    networks: [default, shut_in]
     environment: {PHOENIX_DOMAIN: "${PHOENIX_DOMAIN}"}
     volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "caddy_data:/data"]
     logging: {options: {max-size: 10m, max-file: "3"}}
+networks:
+  shut_in: {internal: true}
 volumes:
   caddy_data:

@@ -13,8 +13,8 @@ if ! docker compose version >/dev/null 2>&1; then
   apt-get -o DPkg::Lock::Timeout=300 update -q >/dev/null
   apt-get -o DPkg::Lock::Timeout=300 install -y -q docker.io docker-buildx docker-compose-v2 unattended-upgrades >/dev/null
 fi
-install -d -m 700 /opt/phoenix
-(cd "$NEW" && install -m 644 compose.yaml Caddyfile Dockerfile add_button.py button.html demo.db /opt/phoenix/)
+install -d -m 700 /opt/phoenix /opt/phoenix/private
+(cd "$NEW" && install -m 644 compose.yaml Caddyfile Dockerfile add_button.py button.html demo.db /opt/phoenix/ && install -m 644 private/* /opt/phoenix/private/)
 install -m 600 "$NEW/env" /opt/phoenix/.env
 printf ".env\n" > /opt/phoenix/.dockerignore
 cd /opt/phoenix

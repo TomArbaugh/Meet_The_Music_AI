@@ -28,6 +28,7 @@ Parameters:
   CertificateArn: {Type: String, Default: "", Description: "ACM certificate for DomainName and www.DomainName, made in us-east-1 (CloudFront only reads certificates from there)."}
   LambdaCapUsd: {Type: Number, Default: 15, Description: "The site is switched off for the rest of the month (UTC) when Lambda has cost this much, minus $1 kept back. See LambdaCap."}
   ObservabilityUrl: {Type: String, Default: "", Description: "The Phoenix demo the page links to (deploy/phoenix/), such as https://phoenix.meetthemusic.live. Empty = no link."}
+  PrivatePhoenixUrl: {Type: String, Default: "", Description: "Where visitors can get a Phoenix of their own (deploy/phoenix/private/), such as https://phoenix.meetthemusic.live:8443. Empty = not offered. Needs phoenix-key under SecretsPrefix."}
   ReservedConcurrency:
     Type: Number
     Default: -1
@@ -130,6 +131,7 @@ Resources:
           MT_RATE_LIMIT_PER_MINUTE: "20"
           MT_LOG_LEVEL: INFO
           MT_OBSERVABILITY_URL: !Ref ObservabilityUrl   # a link only: nothing is sent there
+          MT_PRIVATE_PHOENIX_URL: !Ref PrivatePhoenixUrl   # gets the chats of a visitor who asked for it, and only theirs
       FunctionUrlConfig:
         AuthType: AWS_IAM     # only requests signed by our CloudFront get in (UrlFromCdn, InvokeFromCdn below)
         InvokeMode: RESPONSE_STREAM

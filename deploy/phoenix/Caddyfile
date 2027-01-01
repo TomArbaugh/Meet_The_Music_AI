@@ -13,5 +13,16 @@
 		not path /graphql
 	}
 	respond @changes 403
-	reverse_proxy phoenix:6006
+	reverse_proxy phoenix:6006 {
+		header_up -Cookie   # a visitor's key to a private copy (below) is none of the demo's business
+	}
+}
+
+# Private copies, one per visitor (private/keeper.py), at a port of their own. The keeper decides who may see what.
+{$PHOENIX_DOMAIN}:8443 {
+	header Strict-Transport-Security "max-age=63072000"
+	request_body {
+		max_size 5MB
+	}
+	reverse_proxy private:8000
 }
