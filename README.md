@@ -112,7 +112,7 @@ Every step writes a log line, and in development the files behind each reading a
 - **Who can see it:** only the browser that asked, which holds the key. Other visitors can't; whoever runs the server could.
 - **Looking only:** the keeper lets through reading, and refuses every change, Phoenix's API and its playground. The copies have no way out to the internet.
 - **Deleted after 31 minutes without use**, folder and all. Use is a chat, or a real click, key press, touch or scroll in a Phoenix tab that is being looked at (`private/use.html`). An open tab, a reload and Phoenix's own refreshing don't count. Every copy ends after 4 hours.
-- **Two at a time**, one per visitor's address; about 430 MB each. For more: a bigger server (`PHOENIX_SIZE=medium_3_0`, another `PHOENIX_NAME`) and higher `COPIES` and `mem_limit` in `compose.yaml`.
+- **Two at a time**, for anyone: two computers on the same internet connection can each have one. About 430 MB each. For more: a bigger server (`PHOENIX_SIZE=medium_3_0`, another `PHOENIX_NAME`) and higher `COPIES` and `mem_limit` in `compose.yaml`.
 - **Turn it on:** `deploy/phoenix/setup.sh` makes the server and the key (`/meetthemusic/phoenix-key`), then `PRIVATE_PHOENIX_URL=https://phoenix.meetthemusic.live:8443 deploy/deploy.sh you@example.com`. Later deploys keep it; `PRIVATE_PHOENIX_URL=` takes the button off.
 - Deleting a copy doesn't touch the app's own log (Logs, below).
 

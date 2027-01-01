@@ -50,7 +50,6 @@ assert len(KEY) >= 32
 @dataclass
 class Copy:
     hash: str
-    visitor: str
     port: int
     folder: Path
     process: asyncio.subprocess.Process
@@ -92,7 +91,7 @@ async def end(copy: Copy, why: str) -> None:
     say("ended", why=why, minutes=round((time.monotonic() - copy.began) / 60, 1), folder_gone=not copy.folder.exists())
 
 
-async def begin(visitor: str) -> str:
+async def begin() -> str:
     key = secrets.token_urlsafe(32)
     port = next(p for p in range(7001, 7001 + COPIES) if p not in {c.port for c in copies.values()})
     folder = Path(tempfile.mkdtemp(prefix="copy-"))
@@ -102,7 +101,7 @@ async def begin(visitor: str) -> str:
         env={**keep, "HOME": str(folder), "TMPDIR": str(folder), "PHOENIX_WORKING_DIR": str(folder), "PHOENIX_HOST": "127.0.0.1", "PHOENIX_PORT": str(port),
              "PHOENIX_GRPC_PORT": str(port + 100), "PHOENIX_ENABLE_AUTH": "false", "PHOENIX_TELEMETRY_ENABLED": "false", "PHOENIX_DISABLE_AGENT_ASSISTANT": "true",
              "PHOENIX_ENABLE_MCP_SERVER": "false", "PHOENIX_ALLOWED_SANDBOX_PROVIDERS": "NONE"})
-    copy = copies[hashed(key)] = Copy(hashed(key), visitor, port, folder, process)
+    copy = copies[hashed(key)] = Copy(hashed(key), port, folder, process)
     with contextlib.suppress(OSError):  # if memory runs out, a copy goes, not this
         Path(f"/proc/{process.pid}/oom_score_adj").write_text("800")
     say("started", port=port)
@@ -139,16 +138,13 @@ def from_app(request: Request) -> bool:
 async def start(request: Request) -> Response:
     if not from_app(request):
         return JSONResponse({"error": "no"}, 403)
-    visitor = str((await request.json()).get("visitor", ""))[:64]
     async with changing:
         for copy in [c for c in copies.values() if c.left() <= 0 or c.process.returncode is not None]:
             await end(copy, "time is up")
-        if visitor and any(c.visitor == visitor for c in copies.values()):
-            return JSONResponse({"error": "yours"}, 409)
         if len(copies) >= COPIES:
             say("full")
             return JSONResponse({"error": "full"}, 503)
-        return JSONResponse({"key": await begin(visitor)}, 201)
+        return JSONResponse({"key": await begin()}, 201)
 
 
 async def status(request: Request) -> Response:

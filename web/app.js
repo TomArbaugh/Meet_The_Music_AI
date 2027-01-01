@@ -1248,7 +1248,6 @@ const OWN_SAYS = {
   ready: ["Open my Phoenix", "Your chats from now on, with what you type, go to your private Phoenix. Deleted after 31 minutes without use."],
   gone: ["Trace my chats", "Your private Phoenix has expired and was deleted, with the chats in it. You can start a new one."],
   full: ["Trace my chats", "All private copies are in use right now. Please try again later."],
-  yours: ["Trace my chats", "A copy is already open from your network. Please try again when it has expired."],
   failed: ["Trace my chats", "That didn't work. Please try again in a minute."],
 };
 function showOwnPhoenix(state) {

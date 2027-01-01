@@ -239,15 +239,14 @@ async def _keeper(path: str, **kw) -> httpx.Response:
 @app.post("/api/private-phoenix")
 async def private_phoenix_start(request: Request) -> dict[str, Any]:
     """Start a private Phoenix for this visitor. Its key goes to their browser and is kept nowhere else."""
-    client = _client_key(request)
-    if _rate_limited("copy:" + client, _COPY_STARTS_PER_MINUTE):
+    if _rate_limited("copy:" + _client_key(request), _COPY_STARTS_PER_MINUTE):
         return {"state": "failed"}
     try:
-        made = await _keeper("/keeper/start", json={"visitor": client})
+        made = await _keeper("/keeper/start")
     except httpx.HTTPError as err:
         log_event("private_phoenix", logging.WARNING, outcome="no answer", error=type(err).__name__)
         return {"state": "failed"}
-    outcome = {201: "starting", 503: "full", 409: "yours"}.get(made.status_code, "failed")
+    outcome = {201: "starting", 503: "full"}.get(made.status_code, "failed")
     log_event("private_phoenix", outcome=outcome)
     return {"state": outcome, **({"key": made.json()["key"]} if outcome == "starting" else {})}
 
