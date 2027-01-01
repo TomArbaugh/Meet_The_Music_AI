@@ -39,7 +39,7 @@ Bars are written as `C4:1 E4+G4:0.5 r:0.5`: note, then length in quarter notes. 
 | 8. Sharps and flats | `c08_signs`, and where the key was put back | `homr_output`, `reading_stage` |
 | 9. Bars numbered correctly | `c09_bar_numbers` | `systems_order`, `system` |
 | 10. Beats in each bar | `c10_beats`: bars that don't add up | `short_bars_reread`, `reread_band`, `bars_tidied` |
-| 11. Staves joined | `c11_staves_joined`: Claude's count and the app's | `staves_joined` (Claude's answer and what the photo shows), `staves_found`, `system_groups` |
+| 11. Staves joined | `c11_staves_joined`: Claude's count and the app's | `staves_joined` (Claude's answer and what the photo shows), `staves_found`, `left_line` (how much of each gap the line before the clef fills), `system_groups` (the rows, and whether the left line or the gaps decided) |
 | 12. Rests | `c12_rests`: printed, hidden, and empty bars | `reading_stage`, `bars_tidied` |
 
 ## Other problems
@@ -60,6 +60,7 @@ Bars are written as `C4:1 E4+G4:0.5 r:0.5`: note, then length in quarter notes. 
 
 These lines say why one such page reads well and another doesn't:
 
+- `whole_page`: whether the first reading was good enough to skip the reading by rows (`enough`), and why not.
 - `best_of_each`: for every row, which reading was taken (`page` or `row`) and what each held, and `agree`, the share of notes the two have in common (0 to 1).
 - `score`: the share of the notes that can be trusted, and what it comes from.
 - `changes_validated`: the changes of clef, key and time that the note reader detected (bars counted from 0), the lines of the photo Claude was shown, what it saw printed there, and which changes that confirms. `seen` has every look at every line: staff, place, clef, sharps, flats, time. `problem` says why Claude wasn't asked, or why a look failed. It is only there when a change was detected.

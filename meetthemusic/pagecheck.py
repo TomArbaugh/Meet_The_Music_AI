@@ -165,8 +165,9 @@ def _runs_through(ink: np.ndarray, x: int, top: int, bottom: int) -> float:
 
 def joined_staves(img: Image.Image) -> int | None:
     """How many staves are joined in each system, when the page shows it beyond doubt. Joined: a line runs unbroken from one staff to the next
-    at both ends of the staves, in two or more groups of the same size. (One end isn't enough: on a curled page the shadow of the fold can run
-    past every staff.) 1: nothing near a joining line is seen at the left of any staff. None: the photo doesn't settle it."""
+    at their left end, in two or more groups of the same size. The right end says nothing: a solo line above a piano is often not joined to it there.
+    (The shadow of a fold runs past every staff, which makes one group.) 1: nothing near a joining line is seen at the left of any staff.
+    None: the photo doesn't settle it."""
     gray = _gray(img)
     page = find_page(gray)
     if page is None or len(page.staves) < 4:
@@ -183,11 +184,10 @@ def joined_staves(img: Image.Image) -> int | None:
 
     groups, most = [1], 0.0
     for a, b in zip(page.staves, page.staves[1:]):
-        left, right = max(a.left, b.left), min(a.right, b.right)
-        at_left = held(a, b, left + 2 * space, left + 5 * space, range(max(min(a.left, b.left) - 2 * space, 1), left + 3 * space))
+        left = max(a.left, b.left)
+        at_left = held(a, b, left + 2 * space, left + 5 * space, range(max(min(a.left, b.left) - space // 2, 1), left + 3 * space))
         most = max(most, at_left)
-        if at_left >= JOINED and held(a, b, right - 5 * space, right - 2 * space,
-                                      range(right - 3 * space, min(max(a.right, b.right) + 2 * space, ink.shape[1] - 1))) >= JOINED:
+        if at_left >= JOINED:
             groups[-1] += 1
         else:
             groups.append(1)
@@ -195,6 +195,37 @@ def joined_staves(img: Image.Image) -> int | None:
         return 1
     size = max(groups)
     return size if size > 1 and groups.count(size) >= 2 and groups.count(size) * size >= len(page.staves) / 2 else None
+
+
+def joined_at_left(img: Image.Image, staves: list[dict]) -> list[bool] | None:
+    """For every staff but the last: does the line at the far left of the music, before the clef, run on to the staff below? That line joins the
+    staves that are played together and stops between two rows. `staves` as systems.find_staves gives them. None when the photo doesn't settle it:
+    a gap that is neither filled nor open, or a line that runs past everything (the shadow of a fold, or the edge of the paper)."""
+    if len(staves) < 2:
+        return None
+    ink = (ink_of(_gray(img)) > 0).astype(np.uint8)
+    usual = float(np.median([s["min_x"] for s in staves]))
+
+    def filled(x: float, unit: float, top: float, bottom: float) -> float:
+        """Looked for only where the staff lines begin: the edge of the paper and the shadow of a fold lie further left."""
+        top, bottom = max(int(top), 0), min(int(bottom), ink.shape[0])
+        return max((_runs_through(ink, c, top, bottom) for c in range(max(int(x - 0.5 * unit), 1), min(int(x + 1.5 * unit), ink.shape[1] - 1))), default=0.0)
+
+    covers, ends = [], []
+    for s in staves:
+        ends.append(s["min_x"] if abs(s["min_x"] - usual) <= 5 * s["unit"] else usual)  # the note reader misses where a staff begins now and then
+    for (a, xa), (b, xb) in zip(zip(staves, ends), zip(staves[1:], ends[1:])):
+        unit = min(a["unit"], b["unit"])
+        covers.append(filled((xa + xb) / 2, unit, a["bl"] - 0.5 * unit, b["tl"] + 0.5 * unit))
+    joined = [c >= JOINED for c in covers]
+    unclear = any(APART <= c < JOINED for c in covers)
+    past = False
+    if all(joined):  # one row, unless the line runs on above the first staff or below the last
+        first, last = staves[0], staves[-1]
+        past = max(filled(ends[0], first["unit"], first["tl"] - 4 * first["unit"], first["tl"] - first["unit"]),
+                   filled(ends[-1], last["unit"], last["bl"] + last["unit"], last["bl"] + 4 * last["unit"])) >= APART
+    log_event("left_line", covers=[round(c, 2) for c in covers], unclear=unclear, runs_past=past)
+    return None if unclear or past or not any(joined) else joined
 
 
 def line_depth(evened: np.ndarray, lines: np.ndarray, staves: list[Staff], space: float) -> float:

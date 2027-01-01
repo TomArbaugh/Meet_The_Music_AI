@@ -628,29 +628,29 @@ def _staff(top, bottom, slant=0):
 
 
 def test_solo_bands_are_the_space_above_each_pianos_top_staff():
-    from meetthemusic.systems import solo_bands
+    from meetthemusic.systems import solo_bands, system_groups
     # system 1: piano only found (solo missed); system 2: solo found plus piano
     staves = [_staff(257, 348), _staff(369, 464), _staff(999, 1067), _staff(1134, 1215), _staff(1254, 1329)]
-    bands = solo_bands(staves, 100)
+    bands = solo_bands(system_groups(staves), 100)
     assert len(bands) == 2
     assert 1100 < bands[1][2] < 1134  # the cut sits just above the piano's top staff
     assert bands[1][0] > 464  # and starts under the system above
 
 
 def test_the_cuts_follow_the_slant_of_the_staff_lines():
-    from meetthemusic.systems import piano_bands, solo_bands
+    from meetthemusic.systems import piano_bands, solo_bands, system_groups
     staves = [_staff(1000, 1060, slant=40), _staff(1120, 1180, slant=40), _staff(1600, 1660, slant=40), _staff(1720, 1780, slant=40)]
-    up, upr, lo, lor = piano_bands(staves, 100)[0]
+    up, upr, lo, lor = piano_bands(system_groups(staves), 100)[0]
     assert abs((lor - lo) - 40) < 1 and abs((upr - up) - 40) < 1  # both edges tilt as the staves do
     assert up < 1000 and lo > 1180  # the piano band takes in both staves
-    solo = solo_bands(staves, 100)[0]
+    solo = solo_bands(system_groups(staves), 100)[0]
     assert abs((solo[3] - solo[2]) - 40) < 1  # the solo band's lower edge sits on the piano's top line, tilted the same
 
 
 def test_overlapping_staff_boxes_do_not_make_one_giant_system():
-    from meetthemusic.systems import solo_bands
+    from meetthemusic.systems import solo_bands, system_groups
     staves = [_staff(257, 348), _staff(369, 464), _staff(639, 731), _staff(759, 851), _staff(999, 1067), _staff(1134, 1215), _staff(1254, 1329), _staff(1570, 1639), _staff(1680, 1766), _staff(1941, 2066), _staff(2056, 2199)]
-    assert len(solo_bands(staves, 100)) == 5  # one box touches the next (a negative gap); the systems are still told apart
+    assert len(solo_bands(system_groups(staves), 100)) == 5  # one box touches the next (a negative gap); the systems are still told apart
 
 
 def test_clef_changes_inside_the_solo_line_are_kept():

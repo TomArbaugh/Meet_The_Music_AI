@@ -161,9 +161,40 @@ def join(rows: list[list[Row]], bar_beats: float | None = None, write=None) -> s
     return write(score) if write else GeneralObjectExporter(score).parse().decode("utf-8")
 
 
-def best_of_each(page_xml: str, pieces: dict[str, dict[int, str]], bar_beats: float | None) -> Best | None:
+def _filled_out(m: stream.Measure) -> bool:
+    """Whether hidden rests make up the end of this bar: a bar that was read short is filled with them when the music is written out."""
+    seen = [n for n in m.recurse().notesAndRests if not (n.isRest and n.style.hideObjectOnPrint)]
+    return max((float(n.getOffsetInHierarchy(m) + n.duration.quarterLength) for n in seen), default=0.0) < _length(m) - 0.01
+
+
+def nothing_to_gain(page_xml: str, bar_beats: float | None, expected: int | None, staves: int) -> bool:
+    """Whether the reading of a whole page with `staves` staves to a row is so good that the rows needn't be read: every bar of every staff adds up,
+    there are as many as Claude counted, and no staff of a row came out empty (the whole page often misses a small solo staff)."""
+    _score, parts = parts_of(page_xml)
+    rows = [measure("page", line, bar_beats) for line in rows_of(parts)]
+    good = (len(parts) >= max(staves, 2) and bool(expected) and sum(r.bars for r in rows) == expected and not any(r.wrong for r in rows)
+            and all(len(bars) == r.bars and any(map(_notes, bars)) and not any(map(_filled_out, bars)) for r in rows for bars in r.staves))
+    log_event("whole_page", enough=good, staves=len(parts), bars=[r.bars for r in rows], wrong=sum(r.wrong for r in rows), expected=expected)
+    return good
+
+
+def keep_page(page: list[Row], rows: list[Row], expected: int | None) -> bool:
+    """Two readings that don't have the same rows can't be mixed: whether the whole page's is the one to keep. The one nearer to the number of bars Claude
+    counted, then the one with more bars that add up, then more notes. When one has more staves than the other, the bars that add up decide, less those there are too many of."""
+    def sums(read: list[Row]) -> tuple[int, int, int, int]:
+        return max((len(r.staves) for r in read), default=0), sum(r.bars for r in read), sum(r.good for r in read), sum(r.notes for r in read)
+    (staves, bars, *page_has), (its_staves, its_bars, *rows_have) = sums(page), sums(rows)
+    if expected and staves == its_staves and abs(bars - expected) != abs(its_bars - expected):
+        return abs(bars - expected) < abs(its_bars - expected)
+    if expected:
+        page_has[0] -= staves * max(0, bars - expected)
+        rows_have[0] -= its_staves * max(0, its_bars - expected)
+    return page_has >= rows_have
+
+
+def best_of_each(page_xml: str, pieces: dict[str, dict[int, str]], bar_beats: float | None, expected: int | None = None) -> Best | None:
     """A page with a piano, and maybe a solo line above it. `pieces`: what the reading by rows gave, {"piano": {row: musicxml}, "solo": {...}}, rows counted
-    from 1. None when the rows give nothing to choose from, and the whole page's reading stays as it is."""
+    from 1. `expected`: the bars Claude counted on the page. None when the rows give nothing better, and the whole page's reading stays as it is."""
     count = max((t for read in pieces.values() for t in read), default=0)
     if not count:
         return None
@@ -204,6 +235,13 @@ def best_of_each(page_xml: str, pieces: dict[str, dict[int, str]], bar_beats: fl
             chosen = [read["piano"][0] if len(read["piano"]) == 1 else better(*read["piano"])]
         rows.append(chosen)
         taken.append({"row": tag, "same_bars": agree, **{kind: {"taken": c.source, **{r.source: [r.bars, r.good, r.wrong, r.notes] for r in read[kind]}} for kind, c in zip(read, chosen)}})
+    if len(whole) != count:
+        page = [measure("page", line, bar_beats) for line in whole]
+        together = [Row("row", [s for r in row for s in r.staves], max(r.bars for r in row), sum(r.good for r in row), sum(r.wrong for r in row), sum(r.notes for r in row)) for row in rows]
+        if keep_page(page, together, expected):
+            log_event("best_of_each", outcome="the whole page is better", page_rows=len(whole), rows=count, expected=expected,
+                      page=[[r.bars, r.good, r.wrong, r.notes] for r in page], row_read=[[r.bars, r.good, r.wrong, r.notes] for r in together])
+            return None
     agree = in_common(both)
     log_event("best_of_each", outcome="ok", page_rows=len(whole), rows=count, page_staves=len(parts), agree=agree, taken=taken, columns="bars, good bars, wrong bars, notes")
     chosen = [r for row in rows for r in row]

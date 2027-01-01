@@ -61,6 +61,29 @@ def test_a_row_neither_reading_has_leaves_the_whole_page_as_it_is():
     assert best.best_of_each(music([[FULL]], [[FULL]]), {"piano": {}}, 4) is None
 
 
+def test_a_whole_page_that_is_right_is_not_read_again():
+    good = music([[FULL, FULL], [FULL]], [[FULL, FULL], [FULL]])
+    assert best.nothing_to_gain(good, 4, 3, 2)
+    assert not best.nothing_to_gain(good, 4, 4, 2)  # a bar short of what Claude counted
+    assert not best.nothing_to_gain(good, 4, None, 2)  # nothing to compare with
+    assert not best.nothing_to_gain(good, 4, 3, 3)  # the solo staff is missing
+    assert not best.nothing_to_gain(music([[FULL, SHORT], [FULL]], [[FULL, FULL], [FULL]]), 4, 3, 2)  # a bar doesn't add up
+    assert not best.nothing_to_gain(music([[REST, REST], [FULL]], [[FULL, FULL], [FULL]]), 4, 3, 2)  # a staff of a row came out empty
+
+
+def test_a_reading_of_one_row_never_replaces_the_whole_page():
+    page = music(*[[[FULL] * 4, [FULL] * 3, [FULL] * 4]] * 2)
+    one_row = {"piano": {1: music([[FULL] * 4], [[FULL] * 4])}}
+    assert best.best_of_each(page, one_row, 4, 11) is None and best.best_of_each(page, one_row, 4) is None
+
+
+def test_rows_replace_a_whole_page_that_was_read_wrong():
+    rows = {"piano": {t: music([[FULL] * 2], [[FULL] * 2]) for t in (1, 2, 3)}}
+    page = music([[FULL] * 4] * 4)  # every staff taken for a row of its own
+    got = best.best_of_each(page, rows, 4, 6)
+    assert got is not None and got.bars_per_line == [2, 2, 2] and got.from_rows == 3
+
+
 def _row(good, wrong, notes, bars=4):
     return best.Row("", [], bars, good, wrong, notes)
 

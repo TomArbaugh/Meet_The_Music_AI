@@ -180,15 +180,15 @@ def make_path_crop(page: Image.Image, tag: int, path: tuple[np.ndarray, np.ndarr
     return Crop(tag=tag, top=top, bottom=int(path[1].max()), image=image, path=path, kind=kind)
 
 
-def band_paths(page: Image.Image, staves: list[dict], with_solo: bool = True) -> tuple[list, list] | None:
+def band_paths(page: Image.Image, rows: list[list[dict]], with_solo: bool = True) -> tuple[list, list] | None:
     """Where the solo and the piano of every system are cut, as paths between the staves: ([solo], [piano]), or None when a system's solo staff
     can't be seen, and the straight cuts have to do. Without `with_solo` only the piano is cut, unless a staff is seen above every piano: Claude
     misses a solo line now and then."""
-    groups = [g for g in system_groups(staves) if len(g) >= 2]
+    groups = [g for g in rows if len(g) >= 2]
     if not groups:
         return None
     width, height = page.size
-    ink = cuts.Ink(page, float(np.median([st["unit"] for st in staves])))
+    ink = cuts.Ink(page, float(np.median([st["unit"] for g in rows for st in g])))
     room = 12 * ink.unit
     solos = []
     for i, g in enumerate(groups):
@@ -565,6 +565,34 @@ def system_groups(staves: list[dict]) -> list[list[dict]]:
     return groups
 
 
+def whole_staves(staves: list[dict]) -> list[dict]:
+    """The staves, with one that was found in two pieces side by side put back together."""
+    out: list[dict] = []
+    for st in staves:
+        prev = out[-1] if out else None
+        beside = prev and (st["min_x"] >= prev["max_x"] or st["max_x"] <= prev["min_x"])
+        level = prev and min(prev["max_y"], st["max_y"]) - max(prev["min_y"], st["min_y"]) > 0.4 * min(prev["max_y"] - prev["min_y"], st["max_y"] - st["min_y"])
+        if beside and level:
+            left, right = (prev, st) if prev["min_x"] < st["min_x"] else (st, prev)
+            out[-1] = {"min_x": left["min_x"], "max_x": right["max_x"], "min_y": min(prev["min_y"], st["min_y"]), "max_y": max(prev["max_y"], st["max_y"]),
+                       "tl": left["tl"], "bl": left["bl"], "tr": right["tr"], "br": right["br"], "unit": (prev["unit"] + st["unit"]) / 2}
+        else:
+            out.append(st)
+    return out
+
+
+def page_rows(page: Image.Image, staves: list[dict]) -> tuple[list[list[dict]], str]:
+    """(the staves grouped into rows, what decided it). The line at the far left of the music joins the staves of a row; the gaps between the staves
+    decide only when that line can't be made out."""
+    joined = pagecheck.joined_at_left(page, staves)
+    if joined is None:
+        return system_groups(staves), "gaps"
+    groups = [[staves[0]]]
+    for st, on in zip(staves[1:], joined):
+        (groups[-1].append(st) if on else groups.append([st]))
+    return groups, "left line"
+
+
 def _edge(st: dict, which: str, width: float, shift: float = 0.0) -> tuple[float, float]:
     """A staff's top or bottom line, carried across the whole page width (it is slanted), moved by `shift`: (y at the left, y at the right)."""
     y0, y1 = (st["tl"], st["tr"]) if which == "top" else (st["bl"], st["br"])
@@ -572,12 +600,12 @@ def _edge(st: dict, which: str, width: float, shift: float = 0.0) -> tuple[float
     return y0 + (0 - st["min_x"]) * slope + shift, y0 + (width - st["min_x"]) * slope + shift
 
 
-def solo_bands(staves: list[dict], width: float) -> list[tuple[float, float, float, float]]:
+def solo_bands(groups: list[list[dict]], width: float) -> list[tuple[float, float, float, float]]:
     """Where the solo line of each system sits, as a band between two slanted lines: from just under the system above to just over the
     piano's top staff. homr often misses the solo staff (its notes are heavy) but finds the piano's two staves; the last two staves of
     a system are the piano. The cuts run parallel to the staff lines, so a tilted page is cut as cleanly as a level one."""
     bands, previous = [], None
-    for g in system_groups(staves):
+    for g in groups:
         if len(g) < 2:
             continue
         rh = g[-2]
@@ -590,11 +618,11 @@ def solo_bands(staves: list[dict], width: float) -> list[tuple[float, float, flo
     return bands
 
 
-def piano_bands(staves: list[dict], width: float) -> list[tuple[float, float, float, float]]:
+def piano_bands(groups: list[list[dict]], width: float) -> list[tuple[float, float, float, float]]:
     """The piano of each system (its last two staves) as a band between two slanted lines, a little above the upper staff and below
     the lower one. The solo line above is left out."""
     bands = []
-    for g in system_groups(staves):
+    for g in groups:
         if len(g) >= 2:
             up, lo = _edge(g[-2], "top", width, -0.5 * g[-2]["unit"]), _edge(g[-1], "bottom", width, 0.8 * g[-1]["unit"])
             bands.append((up[0], up[1], lo[0], lo[1]))
@@ -624,17 +652,17 @@ def read_rows(img: Image.Image, settings: Settings, clef_name: str | None = "bas
     (best.py puts them together with the reading of the whole page), or None if the page can't be cut."""
     page = prepare(img) if settings.prepare_pages else img
     trace.save("page-split.jpg", page)
-    staves = find_staves(page, settings)
-    groups = [g for g in system_groups(staves) if len(g) >= 2]
-    solo, piano = solo_bands(staves, page.size[0]) if with_solo else [], piano_bands(staves, page.size[0])
-    log_event("system_groups", staves_per_system=[len(g) for g in system_groups(staves)], solo_bands=len(solo), piano_bands=len(piano))
+    rows, by = page_rows(page, whole_staves(find_staves(page, settings)))
+    groups = [g for g in rows if len(g) >= 2]
+    solo, piano = solo_bands(rows, page.size[0]) if with_solo else [], piano_bands(rows, page.size[0])
+    log_event("system_groups", staves_per_system=[len(g) for g in rows], by=by, solo_bands=len(solo), piano_bands=len(piano))
     if with_solo and len(solo) == len(piano):  # where each system was cut, and whether the note reader saw its solo staff at all (it finds most by the gap above the piano)
         log_event("bands_cut", systems=[{"tag": i + 1, "solo_staff_seen": len(g) >= 3, "staff_space": round(g[-1]["unit"], 1), "solo_height": round(((a[2] - a[0]) + (a[3] - a[1])) / 2),
                                          "piano_height": round(((b[2] - b[0]) + (b[3] - b[1])) / 2)} for i, (g, a, b) in enumerate(zip(groups, solo, piano))])
     if not piano or (with_solo and len(solo) != len(piano)):
         log_event("split_failed", reason="no piano was found" if not piano else f"{len(solo)} solo bands and {len(piano)} piano bands")
         return None
-    paths = band_paths(page, staves, with_solo)
+    paths = band_paths(page, rows, with_solo)
     if paths and paths[0] and not with_solo:
         log_event("solo_line_found", systems=len(paths[0]))
         with_solo, clef_name = True, None  # the clef Claude named may be the piano's

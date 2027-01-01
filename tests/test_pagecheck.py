@@ -161,8 +161,8 @@ def test_the_fixed_photo_is_the_one_that_is_read(client):
     assert abs(lean(np.asarray(read[1].convert("L")))) < 0.7
 
 
-def systems_page(size, groups=2, both=True) -> Image.Image:
-    """Staves in groups, held together by a line at both ends (or only on the left)."""
+def systems_page(size, groups=2, both=True, shadow=False) -> Image.Image:
+    """Staves in groups, held together by a line at both ends (or only on the left), and maybe the shadow of a fold down the left side."""
     img, space = Image.new("RGB", (1800, 2400), (205, 200, 190)), 14
     d = ImageDraw.Draw(img)
     for i in range(size * groups):
@@ -172,11 +172,14 @@ def systems_page(size, groups=2, both=True) -> Image.Image:
         if (i + 1) % size:
             for x in (150, 1650) if both else (150,):
                 d.line([(x, y0), (x, y0 + 17 * space)], fill=(25, 25, 25), width=3)
+    if shadow:
+        d.line([(145, 0), (145, 2400)], fill=(25, 25, 25), width=6)
     return img
 
 
-def test_staves_joined_at_both_ends_are_counted():
+def test_joined_staves_are_counted_by_the_line_at_their_left():
     assert pagecheck.joined_staves(systems_page(4)) == 4 and pagecheck.joined_staves(systems_page(2, 5)) == 2
+    assert pagecheck.joined_staves(systems_page(3, 3, both=False)) == 3  # a solo line above a piano is often not joined to it at the right
 
 
 def test_staves_with_nothing_between_them_are_single():
@@ -184,6 +187,6 @@ def test_staves_with_nothing_between_them_are_single():
 
 
 def test_staves_that_are_not_surely_joined_are_left_to_claude():
-    assert pagecheck.joined_staves(systems_page(4, both=False)) is None  # the shadow of a fold runs down one side
+    assert pagecheck.joined_staves(systems_page(4, shadow=True)) is None  # the shadow of a fold runs past every staff
     assert pagecheck.joined_staves(systems_page(4, 1)) is None  # one group is not a pattern
     assert pagecheck.joined_staves(Image.new("RGB", (900, 900), "white")) is None

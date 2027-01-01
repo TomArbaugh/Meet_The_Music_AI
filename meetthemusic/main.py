@@ -787,24 +787,27 @@ def _bar_beats(reading) -> float | None:
 
 
 async def _best_of_rows(musicxml: str, reading: VisionReading, image, warnings: list[str], evidence: confidence.Evidence) -> tuple[str, list[list[int]] | None]:
-    """A page with a piano, and maybe a solo line above it, cut into its rows and read again; every row's solo and piano are then taken from the better
-    reading. (the music, the notes of the second reading if there was one)"""
+    """A page with a piano, and maybe a solo line above it. Unless the first reading is as good as it can be, the page is cut into its rows and read again;
+    every row's solo and piano are then taken from the better reading. (the music, the notes of the second reading if there was one)"""
+    fits = await run_in_threadpool(fitting_time, musicxml, layout_from_reading(reading).time)
+    beats = _bar_beats(reading) or (fits[0] * 4 / fits[1] if fits else None)  # one row alone can be taken for another time signature
+    if await run_in_threadpool(best.nothing_to_gain, musicxml, beats, reading.measures, max(reading.staves_per_system or 1, 3 if reading.solo_line else 2)):
+        progress.expect(5)
+        return musicxml, None
     if progress.time_left() < LEAST_FOR_ROWS_S:
         log_event("rows_skipped", seconds_left=round(progress.time_left(), 1))
         return musicxml, None
     staves = await run_in_threadpool(lambda: len(best.parts_of(musicxml)[1]))
-    fits = await run_in_threadpool(fitting_time, musicxml, layout_from_reading(reading).time)
-    beats = _bar_beats(reading) or (fits[0] * 4 / fits[1] if fits else None)  # one row alone can be taken for another time signature
     try:
         with timed("omr_rows") as log:
             pieces = await run_in_threadpool(read_rows, image, settings, reading.clef or "bass", beats, bool(reading.solo_line) or staves == 3)
             log.update(read={kind: len(rows) for kind, rows in pieces.items()} if pieces else None)
-        chosen = await run_in_threadpool(best.best_of_each, musicxml, pieces, beats) if pieces else None
+        chosen = await run_in_threadpool(best.best_of_each, musicxml, pieces, beats, reading.measures) if pieces else None
     except AppError as err:  # the whole page's reading stands
         log_event("rows_failed", logging.WARNING, error=err.code.value)
         chosen = None
     if chosen is None:
-        warn(warnings, "Read as a whole page only", "the page couldn't be cut into its rows")
+        warn(warnings, "Read as a whole page only", "reading the page by its rows gave nothing better")
         return musicxml, None
     if "solo" in pieces:
         reading.solo_line = True
