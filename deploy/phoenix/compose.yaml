@@ -13,7 +13,7 @@ services:
       PHOENIX_ENABLE_MCP_SERVER: "false"
       PHOENIX_ALLOWED_SANDBOX_PROVIDERS: NONE       # it never needs to run code
     logging: {options: {max-size: 10m, max-file: "3"}}
-  private:     # a Phoenix for each visitor who asks, deleted after 31 minutes without use. Nothing is kept: no volume, and each copy's folder goes with it
+  private:     # holds visitors' chats in memory, and a Phoenix for each who asks to see theirs. Deleted after 31 minutes without use: no volume, and each copy's folder goes with it
     build: {context: ., dockerfile: private/Dockerfile}
     image: phoenix-private
     restart: unless-stopped

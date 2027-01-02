@@ -1,9 +1,9 @@
 """Read a page one system at a time, then put the systems back together in order.
 
 This is the fall back for a page whose bar count came out wrong (Claude counted the bars on the page; the first reading found a
-different number). It costs one extra homr run to find the staves plus one run per system, so it is not the first choice.
+different number). It costs one homr run per system, so it is not the first choice, and lines the first reading got right are not read again.
 
-  1. homr finds where the staves are (nothing is read yet).
+  1. The first reading noted where the staves are. Without that, homr is asked for them alone.
   2. The page is cut into one crop per staff, top to bottom. Each crop gets a number (its tag).
   3. homr reads each crop on its own, so it cannot pair staves into grand staves or drop a system.
   4. The readings are put back together in tag order into one part, and the bars are numbered 1..N.
@@ -33,7 +33,7 @@ from music21 import converter, layout, stream
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 from PIL import Image, ImageOps
 
-from . import changes, cuts, omr, pagecheck, progress, retries, trace
+from . import changes, cuts, omr, pagecheck, progress, retries, starts, trace
 from .config import Settings
 from .errors import AppError, ErrorCode
 from .layout import Layout, apply_layout, closing_clef
@@ -66,6 +66,7 @@ class Piece:
     musicxml: str | None = None
     from_tag: int | None = None  # the tag homr's own log says it processed
     clef_printed: bool | None = None  # whether homr saw a clef at the start of the line (it misses many)
+    settled: bool = False  # read under the clef and key that are known to be at its start (starts.py)
     strayed: bool = False  # the cut took in a neighbouring staff and homr read that too
     kept: bool = False
     first_bar: int | None = None
@@ -79,6 +80,7 @@ class SystemsResult:
     pieces: list[Piece]
     order_ok: bool
     order_checks: list[str] = field(default_factory=list)
+    again: str | None = None  # when only some lines were read again: those lines alone, as far as they could be read
 
     @property
     def dropped(self) -> list[int]:
@@ -108,7 +110,12 @@ def find_staves(img: Image.Image, settings: Settings) -> list[dict]:
         if not sidecar.exists():
             return []
         found = json.loads(sidecar.read_text(encoding="utf-8"))
-    sx, sy = img.size[0] / found["image_w"], img.size[1] / found["image_h"]
+    return placed(found, img.size)
+
+
+def placed(found: dict, size: tuple[int, int]) -> list[dict]:
+    """The staves homr_run.py wrote down, in the pixels of a picture of this size."""
+    sx, sy = size[0] / found["image_w"], size[1] / found["image_h"]
     out = []
     for b in found["staffs"]:
         top, bottom = b["min_y"] * sy, b["max_y"] * sy
@@ -274,11 +281,12 @@ _PROCESSING = re.compile(r"Processing\s+\S*system-(\d+)\.png")
 
 def _read_crop(crop: Crop, settings: Settings, bar_beats: float | None = None, staves: int = 1) -> Piece:
     piece = Piece(tag=crop.tag, top=crop.top)
+    told, all_told = starts.for_row(crop.kind, crop.tag)  # the clef and key its staves are known to start with
     with tempfile.TemporaryDirectory(prefix="mt-system-") as tmp:
         path = Path(tmp) / f"system-{crop.tag:02d}.png"  # the tag is in the file name homr is given
         path.write_bytes(omr.to_png_bytes(crop.image))
         sidecar = Path(tmp) / "staves.json"
-        env = {**os.environ, "MT_STAFF_JSON": str(sidecar), "MT_STAVES_PER_SYSTEM": str(staves), **({"MT_PAGE_LAYOUT": json.dumps(crop.layout)} if crop.layout else {})}  # 1: a single staff; 2: a grand staff is kept together
+        env = {**os.environ, "MT_STAFF_JSON": str(sidecar), "MT_STAVES_PER_SYSTEM": str(staves), **told, **({"MT_PAGE_LAYOUT": json.dumps(crop.layout)} if crop.layout else {})}  # 1: a single staff; 2: a grand staff is kept together
         try:
             started = time.perf_counter()
             proc = progress.run(omr._homr_command(settings, path), timeout=settings.homr_timeout_s, cwd=tmp, env=env)
@@ -290,7 +298,8 @@ def _read_crop(crop: Crop, settings: Settings, bar_beats: float | None = None, s
         said = _PROCESSING.findall(proc.stdout + proc.stderr)
         piece.from_tag = int(said[-1]) if said else None
         found = json.loads(sidecar.read_text(encoding="utf-8"))["staffs"] if sidecar.exists() else []
-        piece.clef_printed = found[0].get("clef") if found else None
+        piece.settled = all_told
+        piece.clef_printed = True if all_told else found[0].get("clef") if found else None
         if crop.inside is not None:
             piece.strayed = any(not crop.inside[0] <= (b["min_y"] + b["max_y"]) / 2 <= crop.inside[1] for b in found)
         xml_path = path.with_suffix(".musicxml")
@@ -299,6 +308,19 @@ def _read_crop(crop: Crop, settings: Settings, bar_beats: float | None = None, s
             return piece
         piece.musicxml = xml_path.read_text(encoding="utf-8")
         trace.save(f"crop-{crop.tag}.musicxml", piece.musicxml)
+    _count(piece, bar_beats)
+    _log_band(crop, piece, found, bar_beats)
+    return piece
+
+
+def _as_read(crop: Crop, xml: str, bar_beats: float | None) -> Piece:
+    """A line of the first reading, as if it had been read from its crop."""
+    piece = Piece(tag=crop.tag, top=crop.top, musicxml=xml, from_tag=crop.tag, clef_printed=True)
+    _count(piece, bar_beats)
+    return piece
+
+
+def _count(piece: Piece, bar_beats: float | None) -> None:
     score = converter.parse(piece.musicxml)
     parts = list(score.parts) if hasattr(score, "parts") and len(score.parts) else [score]
     piece.parts = len(parts)
@@ -308,8 +330,6 @@ def _read_crop(crop: Crop, settings: Settings, bar_beats: float | None = None, s
     piece.notes = len(main.recurse().notes)
     # A full bar is one that fills the time signature Claude read from the photo (or, with none, the one homr read for that crop).
     piece.full_bars = sum(1 for m in bars if abs(m.duration.quarterLength - (bar_beats or m.barDuration.quarterLength)) < 1e-6)
-    _log_band(crop, piece, found, bar_beats)
-    return piece
 
 
 def _stitch(pieces: list[Piece]) -> tuple[str, int]:
@@ -333,13 +353,16 @@ def _stitch(pieces: list[Piece]) -> tuple[str, int]:
 
 
 def read_by_systems(img: Image.Image, settings: Settings, bar_beats: float | None = None, staves: list[dict] | None = None, clef_name: str | None = None,
-                    clef_once: bool = False, printed: dict | None = None, page_lines: tuple[int, ...] = ()) -> SystemsResult | None:
+                    clef_once: bool = False, printed: dict | None = None, page_lines: tuple[int, ...] = (),
+                    good: dict[int, str] | None = None) -> SystemsResult | None:
     """The page read system by system and put back together, or None if no staves could be found or nothing could be read.
     `img` is the page the reader works on (turned upright). `bar_beats` is the length of a bar in quarter notes from the time
     signature Claude read (4 for 4/4); a crop with no bar of that length is not music and is left out, unless there are exactly as many crops as
     one of `page_lines`, the lines of music Claude and the first reading counted (then every crop is one, and may belong to a piece in another time). `clef_name` is the clef Claude
     read at the start of the page; `clef_once` says the page prints its clef on the first line only. `printed` is the clef and key homr saw at the
-    start of the page: on a page that prints them once, every line opens with them and the key's sharps and flats are put back."""
+    start of the page: on a page that prints them once, every line opens with them and the key's sharps and flats are put back.
+    `good`: {tag: musicxml} of the lines the first reading got right, which are taken from it and not read again."""
+    good = good or {}
     with timed("systems_find") as note:
         page = prepare(img) if settings.prepare_pages else img
         staves = find_staves(page, settings) if staves is None else staves
@@ -347,14 +370,17 @@ def read_by_systems(img: Image.Image, settings: Settings, bar_beats: float | Non
     if not staves:
         return None
     crops = make_crops(page, staves)
+    starts.rows({("line", i + 1): [starts.of_staff(st)] for i, st in enumerate(staves)})
     if printed and clef_once and printed["one_key"]:
         for c in crops:
             c.layout = printed
-    contexts = [contextvars.copy_context() for _ in crops]
-    with timed("systems_read") as note, ThreadPoolExecutor(max_workers=min(len(crops), 4)) as pool:
-        pieces = list(pool.map(lambda c, crop: c.run(_read_crop, crop, settings, bar_beats), contexts, crops))
-        note["crops"] = len(pieces)
-    reread_bad_bars(pieces, crops, page, settings, bar_beats)
+    wanted = [c for c in crops if c.tag not in good]
+    contexts = [contextvars.copy_context() for _ in wanted]
+    with timed("systems_read") as note, ThreadPoolExecutor(max_workers=max(1, min(len(wanted), 4))) as pool:
+        read = list(pool.map(lambda c, crop: c.run(_read_crop, crop, settings, bar_beats), contexts, wanted))
+        note.update(crops=len(read), lines=[c.tag for c in wanted], left_as_read=sorted(good))
+    reread_bad_bars(read, wanted, page, settings, bar_beats)
+    pieces = sorted([*read, *(_as_read(c, good[c.tag], bar_beats) for c in crops if c.tag in good)], key=lambda p: p.tag)
     for p in pieces:
         p.kept = p.musicxml is not None and (p.full_bars > 0 or (len(pieces) in page_lines and p.notes >= MIN_LINE_NOTES))
         log_event("system", tag=p.tag, top=p.top, bars=p.bars, full_bars=p.full_bars, notes=p.notes, parts=p.parts, from_tag=p.from_tag, kept=p.kept)
@@ -362,11 +388,13 @@ def read_by_systems(img: Image.Image, settings: Settings, bar_beats: float | Non
     if not kept:
         return None
     continue_clefs(kept, clef_name, clef_once)
-    xml, bars = _stitch(kept)
+    fresh = [p for p in kept if p.tag not in good]
+    again = _stitch(fresh)[0] if good and fresh else None
+    xml, bars = _stitch(kept)  # after the lines read again were stitched alone, as it numbers the bars of the page
     checks, ok = _verify(pieces, kept, bars)
     trace.fact(bars_per_line=[p.bars for p in kept])
     log_event("systems_order", ok=ok, checks=checks, order=[[p.tag, p.first_bar, p.last_bar] for p in kept])
-    return SystemsResult(musicxml=xml, bars=bars, pieces=pieces, order_ok=ok, order_checks=checks)
+    return SystemsResult(musicxml=xml, bars=bars, pieces=pieces, order_ok=ok, order_checks=checks, again=again)
 
 
 # homr's reading of a band depends on exactly where the cut is made, so a band with a bad bar is cut again a little differently.
@@ -441,7 +469,7 @@ def reread_bad_bars(pieces: list[Piece], crops: list[Crop], page: Image.Image, s
                 log_event("reread_band", kind=by_tag[tag].kind, tag=tag, recut=list(move), bars=again.bars, full_bars=again.full_bars, had_bars=p.bars, had_full_bars=p.full_bars,
                           target=targets.get(tag), strayed=again.strayed, used=used, refused=refused)
                 if used:
-                    for f in ("bars", "full_bars", "notes", "parts", "musicxml", "from_tag", "clef_printed"):
+                    for f in ("bars", "full_bars", "notes", "parts", "musicxml", "from_tag", "clef_printed", "settled"):
                         setattr(p, f, getattr(again, f))
                     improved.add(tag)
                     if after == (0, 0):
@@ -479,7 +507,7 @@ MAX_LINES_REREAD = 3
 
 
 def refill_short_bars(xml: str, img: Image.Image, settings: Settings, bar_beats: float | None, printed: dict | None = None,
-                      without: list[int] | None = None) -> tuple[str, list[int]]:
+                      without: list[int] | None = None, staves: list[dict] | None = None) -> tuple[str, list[int]]:
     """(the music with short bars filled in, their numbers). For a single-line page: a bar that comes out short has lost a note, so its line
     is cut out a few ways and read again. A reading is used only if the bar now adds up, still holds every note it had, in order, and the
     rest of the line reads as it did before; of those, the one with the least silence wins (a lost note can also come back as a rest).
@@ -506,7 +534,9 @@ def refill_short_bars(xml: str, img: Image.Image, settings: Settings, bar_beats:
         log_event("short_bars_skipped", reason="no retries left for this photo", short=numbers_short)
         return xml, []
     page = prepare(img) if settings.prepare_pages else img
-    crops = make_crops(page, find_staves(page, settings))
+    staves = find_staves(page, settings) if staves is None else staves
+    crops = make_crops(page, staves)
+    starts.rows({("line", i + 1): [starts.of_staff(st)] for i, st in enumerate(staves)})
     if without and len(crops) == len(lines) + len(without):
         crops = [c for i, c in enumerate(crops) if i not in without]
     if len(crops) != len(lines):
@@ -560,10 +590,10 @@ def refill_short_bars(xml: str, img: Image.Image, settings: Settings, bar_beats:
 def continue_clefs(pieces: list[Piece], first_clef: str | None, clef_once: bool = False) -> None:
     """Lines read one at a time, put under the right clef. The first opens with the page's clef (`first_clef`). Where the page prints
     its clef on the first line only (`clef_once`), a later line carries on with the clef the line before ended in, unless a clef was
-    seen at its start. Everywhere else a line keeps the clef homr read, since homr misses many clefs that are there."""
+    seen at its start. A line whose start is settled is left alone. Everywhere else a line keeps the clef homr read, since homr misses many clefs that are there."""
     carried = first_clef
     for i, p in enumerate(pieces):
-        forced = bool(carried and (i == 0 or (clef_once and p.clef_printed is False)))
+        forced = bool(carried and not p.settled and (i == 0 or (clef_once and p.clef_printed is False)))
         said: list[str] = []
         if forced:
             p.musicxml, said = apply_layout(p.musicxml, Layout(clef=carried))
@@ -667,16 +697,20 @@ def _read_bands(crops: list[Crop], page: Image.Image, settings: Settings, bar_be
     return pieces
 
 
-def read_rows(img: Image.Image, settings: Settings, clef_name: str | None = "bass", bar_beats: float | None = None, with_solo: bool = True) -> dict[str, dict[int, str]] | None:
+def read_rows(img: Image.Image, settings: Settings, clef_name: str | None = "bass", bar_beats: float | None = None, with_solo: bool = True,
+              staves: list[dict] | None = None, good: dict[int, int] | None = None, page_rows_read: int = 0) -> dict[str, dict[int, str]] | None:
     """A page with a piano, and maybe a solo line above it (`with_solo`), cut into its rows. homr finds the staves; every system is cut into the solo and
     the piano along paths that go round the notes (cuts.py), or, when a solo staff can't be seen, along lines parallel to the staff lines. The solo is
     read as a single staff, the piano as a grand staff. Returns {"piano": {row: musicxml}, "solo": {row: musicxml}} with the rows that could be read,
     "" for the solo of a row that is printed without one
-    (best.py puts them together with the reading of the whole page), or None if the page can't be cut."""
+    (best.py puts them together with the reading of the whole page), or None if the page can't be cut.
+    `staves`: where they are, if the first reading noted it. `good`: {row: bars} of the rows the reading of the whole page got right, out of its
+    `page_rows_read` rows. They aren't read again, and are left out of the answer, as long as the page is cut into that many rows too."""
     page = prepare(img) if settings.prepare_pages else img
     trace.save("page-split.jpg", page)
-    rows, by = page_rows(page, whole_staves(find_staves(page, settings)))
+    rows, by = page_rows(page, whole_staves(find_staves(page, settings) if staves is None else staves))
     groups = [g for g in rows if len(g) >= 2]
+    good = good if good and len(groups) == len(rows) == page_rows_read else {}  # a page cut another way: its rows can't be matched
     solo, piano = solo_bands(rows, page.size[0]) if with_solo else [], piano_bands(rows, page.size[0])
     log_event("system_groups", staves_per_system=[len(g) for g in rows], by=by, solo_bands=len(solo), piano_bands=len(piano))
     if with_solo and len(solo) == len(piano):  # where each system was cut, and whether the note reader saw its solo staff at all (it finds most by the gap above the piano)
@@ -690,22 +724,33 @@ def read_rows(img: Image.Image, settings: Settings, clef_name: str | None = "bas
         log_event("solo_line_found", systems=len(paths[0]))
         with_solo, clef_name = True, None  # the clef Claude named may be the piano's
 
+    told: dict[tuple[str, int], list] = {}
+    for i, g in enumerate(groups):
+        upper = g[-2]
+        told["piano", i + 1] = [starts.of_staff(st) for st in g[-2:]]
+        above = (groups[i - 1][-1]["bl"] + upper["unit"]) if i else 0.0
+        told["solo", i + 1] = [starts.of_staff(g[-3]) if len(g) >= 3 else starts.between(upper["min_x"], above, upper["tl"] - upper["unit"])]
+    starts.rows(told)
+
     def crops_of(kind: str, bands: list, along: list | None) -> list[Crop]:
         if along:
-            return [make_path_crop(page, i + 1, path, kind) for i, path in enumerate(along) if path]
-        return [c for i, e in enumerate(bands) if (c := make_band_crop(page, i + 1, e, kind=kind)) is not None]
+            return [make_path_crop(page, i + 1, path, kind) for i, path in enumerate(along) if path and i + 1 not in good]
+        return [c for i, e in enumerate(bands) if i + 1 not in good and (c := make_band_crop(page, i + 1, e, kind=kind)) is not None]
 
     read = {"piano": _read_bands(crops_of("piano", piano, paths and paths[1]), page, settings, bar_beats, 2)}
     if with_solo:
         targets = {p.tag: p.bars for p in read["piano"] if p.kept}
-        solos = _read_bands(crops_of("solo", solo, paths and paths[0]), page, settings, bar_beats, 1, targets)
+        bands = crops_of("solo", solo, paths and paths[0])
+        solos = _read_bands(bands, page, settings, bar_beats, 1, targets) if bands else []
         log_event("solo_and_piano_compared", systems=[{"tag": p.tag, "solo_bars": p.bars, "piano_bars": targets.get(p.tag), "match": p.bars == targets.get(p.tag),
                                                        "solo_wrong_bars": p.bars - p.full_bars} for p in solos])
         continue_clefs([p for p in solos if p.kept], clef_name)
         read["solo"] = solos
     found = {kind: {p.tag: p.musicxml for p in pieces if p.kept} for kind, pieces in read.items()}
     if with_solo and paths:
-        found["solo"].update({i + 1: "" for i, path in enumerate(paths[0]) if path is None})
+        found["solo"].update({i + 1: "" for i, path in enumerate(paths[0]) if path is None and i + 1 not in good})
+    if good:
+        log_event("rows_left_as_read", rows=sorted(good))
     return found
 
 

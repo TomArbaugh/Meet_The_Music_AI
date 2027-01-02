@@ -210,3 +210,65 @@ def test_a_reading_under_90_is_turned_down_with_an_apology(monkeypatch):
     assert r.status_code == 422 and r.json()["error"]["message"] == "I'm sorry, this picture cannot be read"
     assert _post(monkeypatch, bad, min_score=50).status_code == 200
     assert _post(monkeypatch, music([[FULL, FULL]])).status_code == 200
+
+
+# ---- only what was read wrong is read again ----
+
+def test_the_rows_that_are_right_are_left_alone_and_taken_from_the_page():
+    page = music([[FULL, FULL], [SHORT, FULL], [FULL, FULL]], [[FULL, FULL]] * 3)
+    assert best.good_rows(page, 4, [2, 2, 2], 2) == ({1: 2, 3: 2}, 3)
+    assert best.good_rows(page, 4, [2, 2, 3], 2)[0] == {1: 2}  # Claude counted another number of bars there
+    assert best.good_rows(page, 4, [2, 2], 2)[0] == {} and best.good_rows(page, 4, [2, 2, 2], 3)[0] == {} and best.good_rows(page, 4, [2, 2, 2], 2, on_page=7)[0] == {}
+    got = best.best_of_each(page, {"piano": {2: music([[FULL, FULL]], [[FULL, FULL]])}}, 4, good={1: 2, 3: 2})
+    assert got.bars_per_line == [2, 2, 2] and [t["piano"]["taken"] for t in got.taken] == ["page", "row", "page"]
+    assert [[len(b) for b in staff] for staff in names(got.musicxml)] == [[4] * 6] * 2
+
+
+def test_the_lines_that_are_right_are_not_read_again(monkeypatch):
+    from PIL import Image
+    from meetthemusic import lines, systems
+    from meetthemusic.config import get_settings
+    short, page = (music([[FULL, FULL], [bar, FULL], [FULL, FULL]]) for bar in (SHORT, [("C3", 1)] * 5))
+    assert set(best.lines_as_xml(short, {1, 2, 3}, 4)) == {1, 3}
+    right = lines.good_lines(page, "bass", [2, 2, 2])
+    assert right == {1, 3} and lines.good_lines(page, "bass", [2, 2]) == set() and lines.good_lines(page, "bass", [2, 2, 1]) == {1}
+    good, asked, img = best.lines_as_xml(page, right, 4), [], Image.new("RGB", (400, 400), "white")
+
+    def read(crop, settings, beats=None, staves=1):
+        asked.append(crop.tag)
+        piece = systems.Piece(tag=crop.tag, top=crop.top, musicxml=music([[FULL, FULL]]), from_tag=crop.tag, clef_printed=True)
+        systems._count(piece, beats)
+        return piece
+    monkeypatch.setattr(systems, "_read_crop", read)
+    monkeypatch.setattr(systems, "make_crops", lambda p, s: [systems.Crop(i, 100 * i, 100 * i + 100, img) for i in (1, 2, 3)])
+    monkeypatch.setattr(systems, "prepare", lambda p: p)
+    got = systems.read_by_systems(img, get_settings(), 4.0, [{}] * 3, "bass", good=good)
+    assert asked == [2] and got.order_ok and got.bars == 6
+    assert sum(map(len, best.voices_of(got.again))) == 8  # only the line that was read again can count as found twice
+    assert [[len(b) for b in staff] for staff in names(got.musicxml)] == [[4] * 6]
+
+
+def test_a_check_that_is_too_slow_is_left_out(monkeypatch):
+    import asyncio
+    from meetthemusic import main, progress
+
+    async def ask(seconds, fails=False):
+        await asyncio.sleep(seconds)
+        if fails:
+            raise ValueError("no")
+        return seconds
+
+    async def both():
+        return await main._in_time([ask(0), ask(5), ask(0, True)], 4.0)
+    monkeypatch.setattr(progress, "until_the_end", lambda: 4.1)
+    done, late, failed = asyncio.run(both())
+    assert done == 0 and isinstance(late, TimeoutError) and isinstance(failed, ValueError)
+    monkeypatch.setattr(progress, "until_the_end", lambda: 1.0)  # no time at all: not asked to wait
+    assert isinstance(asyncio.run(main._in_time([ask(5)], 4.0))[0], TimeoutError)
+
+
+def test_a_row_where_the_clef_changes_is_read_again_though_its_bars_add_up():
+    score = converter.parse(music([[FULL, FULL]] * 4, [[FULL, FULL]] * 4))
+    score.parts[0].getElementsByClass(stream.Measure)[2].insert(0, clef.TrebleClef())  # the second row; the third and fourth go on under it
+    page = GeneralObjectExporter(score).parse().decode()
+    assert set(best.good_rows(page, 4, [2] * 4, 2)[0]) == {1, 3, 4}

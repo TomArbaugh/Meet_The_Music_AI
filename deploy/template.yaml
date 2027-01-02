@@ -131,7 +131,7 @@ Resources:
           MT_RATE_LIMIT_PER_MINUTE: "20"
           MT_LOG_LEVEL: INFO
           MT_OBSERVABILITY_URL: !Ref ObservabilityUrl   # a link only: nothing is sent there
-          MT_PRIVATE_PHOENIX_URL: !Ref PrivatePhoenixUrl   # gets the chats of a visitor who asked for it, and only theirs
+          MT_PRIVATE_PHOENIX_URL: !Ref PrivatePhoenixUrl   # holds each visitor's chats for that visitor
       FunctionUrlConfig:
         AuthType: AWS_IAM     # only requests signed by our CloudFront get in (UrlFromCdn, InvokeFromCdn below)
         InvokeMode: RESPONSE_STREAM

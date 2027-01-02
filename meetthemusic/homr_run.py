@@ -13,6 +13,9 @@ What this does, per staff (read top to bottom, separately for each voice of a gr
   - Nothing was found there -> the decoder's opening symbols are set to the previous staff's clef and key
     signature, so the notes are decoded under them.
 
+A staff whose clef and key the app already settled from a picture of its start (starts.py, MT_STARTS) is read under those, whatever shapes
+homr finds there.
+
 On a page of single lines (MT_PAGE_LAYOUT is set) it also puts back the sharps and flats of the key that homr forgot (key_signs.py),
 and reports the clef and key it saw printed at the start of the page (MT_LAYOUT_JSON).
 
@@ -37,7 +40,7 @@ LEFT_ZONE_UNITS = 12  # how far from the staff's left end a clef or key shape st
 
 CLEF_NAMES = {"clef_F4": "bass", "clef_G2": "treble", "clef_C3": "alto", "clef_C4": "tenor"}
 
-STATE = SimpleNamespace(page=None, printed=None, guess=None, music_seen=False, held=None, sharps=None, heads=[], ink=None, boxes=[], voice_of={}, carry={}, force=None, steps=[], to_input=None, input_shape=None)
+STATE = SimpleNamespace(page=None, printed=None, guess=None, music_seen=False, held=None, sharps=None, heads=[], ink=None, boxes=[], found=None, voice_of={}, carry={}, known={}, force=None, steps=[], to_input=None, input_shape=None)
 
 _ANCHOR = "lift_token = detokenize(lift_sample, self.inv_lift_vocab)"
 _HOOK = """\
@@ -75,6 +78,56 @@ def _opening(steps):
     return leading[: ends[-1] + 1] if ends else []
 
 
+def _settled_opening(there: list) -> list:
+    """The decoder steps that say this clef and key, for one staff, or for the two of a grand staff (which homr writes as one, with one key)."""
+    from homr.transformer.configs import Config  # noqa: PLC0415
+
+    say = Config().rhythm_vocab
+    shapes = {name: shape for shape, name in CLEF_NAMES.items()}
+    steps = []
+    for lower, one in enumerate(there):
+        if lower:
+            steps.append(((say["chord"], 0, 0, 0, 0, 0), "chord"))
+        shape = shapes[one["clef"]]
+        steps.append(((say[shape], 1, 1, 1, 1, 3 if lower else 1), shape))  # 1 and 3: the upper and the lower staff
+    sign = f"keySignature_{there[-1]['sharps']}"
+    return [*steps, ((say[sign], 0, 0, 0, 0, 0), sign)]
+
+
+def _settled(rows, back) -> dict:
+    """{staff: its settled opening} for the staves the app knows the start of (MT_STARTS): told by their place on the page, or, for a piece
+    cut from it, by their order."""
+    told = json.loads(os.environ.get("MT_STARTS") or "null")
+    if not told:
+        return {}
+    halves = {id(st): (list(st.split()) if getattr(st, "is_grandstaff", False) else [st]) for row in rows for st in row.staffs}
+    singles = sorted((one for some in halves.values() for one in some), key=lambda one: one.min_y)
+    found = {}
+    if told["by"] == "order":
+        if len(singles) == len(told["starts"]):
+            found = {id(one): start for one, start in zip(singles, told["starts"])}
+    else:
+        for one in singles:
+            left = min(one.grid, key=lambda p: p.x)
+            x, y = back(left.x, (left.y[0] + left.y[-1]) / 2)
+            space = abs(back(0, float(one.average_unit_size))[1] - back(0, 0)[1])
+            away = [(abs(_height(s["line"], x) - y), i) for i, s in enumerate(told["starts"])]
+            if away and min(away)[0] < 2 * space:
+                found[id(one)] = told["starts"][min(away)[1]]
+    there = {staff: [found.get(id(one)) for one in some] for staff, some in halves.items()}
+    return {staff: _settled_opening(some) for staff, some in there.items() if all(some)}
+
+
+def _height(line, x: float) -> float:
+    """Where a line given by its points, left to right, is at x."""
+    if x <= line[0][0]:
+        return line[0][1]
+    for (x0, y0), (x1, y1) in zip(line, line[1:]):
+        if x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / max(x1 - x0, 1e-6)
+    return line[-1][1]
+
+
 def _has_clef_shape(staff) -> bool:
     unit = staff.average_unit_size
     for box in STATE.boxes:
@@ -99,7 +152,7 @@ def _clef_at_start(staff) -> bool:
     )
 
 
-def _put_back_key(index: int, staff, symbols: list, opening: list, printed: bool) -> list:
+def _put_back_key(index: int, staff, symbols: list, opening: list, printed: bool, settled: bool = False) -> list:
     """One line of a single-line page: notes the clef and key printed at the start of the music, then restores the key's sharps and
     flats (see key_signs.py)."""
     from homr.simple_logging import eprint
@@ -120,7 +173,7 @@ def _put_back_key(index: int, staff, symbols: list, opening: list, printed: bool
             STATE.sharps = read
         elif cut_out or CLEF_NAMES.get(clef) == STATE.page.get("clef"):
             STATE.sharps = STATE.page.get("sharps")  # homr saw nothing printed (or this line is cut out): the page's key
-    if printed and _clef_at_start(staff) and read is not None and read != STATE.sharps:
+    if (settled or printed and _clef_at_start(staff)) and read is not None and read != STATE.sharps:
         STATE.sharps = read  # the line prints a new key
         if STATE.printed and not first:
             STATE.printed["one_key"] = False
@@ -167,7 +220,13 @@ def install() -> None:
                 out.extend(MultiStaff([half], []) for half in (halves or (staff,)))
         return sorted(out, key=lambda r: r.staffs[0].min_y)
 
+    def _singles(st):
+        halves = st.split() if getattr(st, "is_grandstaff", False) else None
+        return list(halves) if halves else [st]
+
     def repair_unless_single_staves(debug, staffs):
+        # Every staff on the page, before the repair below regroups them or drops one: the page is cut into its rows along these.
+        STATE.found = [one for row in staffs for st in row.staffs for one in _singles(st)]
         if os.environ.get("MT_STAVES_PER_SYSTEM") != "1":
             return repair_systems(debug, staffs)
         # One staff per system (Claude read that from the photo): homr's grouping into grand staffs and its repair of "systems with
@@ -183,8 +242,8 @@ def install() -> None:
         eprint(f"Staves: MT_STAVES_PER_SYSTEM={os.environ.get('MT_STAVES_PER_SYSTEM')!r}; homr found {len(staffs)} rows")
         for line in _describe(staffs):
             eprint("Staves: found", line)
-        sidecar = os.environ.get("MT_STAFF_JSON")
-        if sidecar:
+        sidecar, everything = os.environ.get("MT_STAFF_JSON"), os.environ.get("MT_ALL_STAVES_JSON")
+        if sidecar or everything:
             # Where homr found each staff (in the pixels of the image it worked on), top to bottom, so the page can be cut into systems.
             shape = STATE.input_shape if STATE.to_input and STATE.input_shape is not None else (args[0].shape if args and hasattr(args[0], "shape") else kwargs["image"].shape)
             def _back(x, y):
@@ -202,14 +261,19 @@ def install() -> None:
                         "tl": float(tl), "bl": float(bl), "tr": float(tr), "br": float(br), "unit": float(unit),
                         "clef": _clef_at_start(st)}
 
-            def _singles(st):
-                halves = st.split() if getattr(st, "is_grandstaff", False) else None
-                return list(halves) if halves else [st]
+            def _write(name, singles):
+                boxes = sorted((_box(one) for one in singles), key=lambda b: b["min_y"])
+                with open(name, "w", encoding="utf-8") as f:
+                    json.dump({"image_h": int(shape[0]), "image_w": int(shape[1]), "staffs": boxes}, f)
+                eprint(f"Staves: wrote the positions of {len(boxes)} staves to {name}")
 
-            boxes = sorted((_box(one) for row in staffs for st in row.staffs for one in _singles(st)), key=lambda b: b["min_y"])
-            with open(sidecar, "w", encoding="utf-8") as f:
-                json.dump({"image_h": int(shape[0]), "image_w": int(shape[1]), "staffs": boxes}, f)
-            eprint(f"Staves: wrote the positions of {len(boxes)} staves to {sidecar}")
+            if everything and STATE.found is not None:
+                try:
+                    _write(everything, STATE.found)
+                except Exception as exc:  # noqa: BLE001 - only saves a second look for the staves
+                    eprint(f"Staves: could not note them all ({exc})")
+            if sidecar:
+                _write(sidecar, [one for row in staffs for st in row.staffs for one in _singles(st)])
             if os.environ.get("MT_DETECT_ONLY") == "1":
                 raise SystemExit(0)  # the caller only wanted to know where the staves are
         if os.environ.get("MT_STAVES_PER_SYSTEM") == "1":
@@ -219,6 +283,11 @@ def install() -> None:
             for line in _describe(apart):
                 eprint("Staves: now", line)
             staffs = apart
+        try:
+            STATE.known = _settled(staffs, lambda x, y: STATE.to_input((x, y)) if STATE.to_input else (x, y))
+        except Exception as exc:  # noqa: BLE001 - without them homr reads the starts itself
+            STATE.known = {}
+            eprint(f"Staves: the settled starts could not be used ({exc})")
         STATE.voice_of = {id(s): v for row in staffs for v, s in enumerate(row.staffs)}
         STATE.carry = {}
         STATE.page = json.loads(os.environ.get("MT_PAGE_LAYOUT") or "null")
@@ -241,9 +310,10 @@ def install() -> None:
         staff = args[2] if len(args) > 2 else kwargs["staff"]  # noqa: PLR2004
         index = args[1] if len(args) > 1 else kwargs["index"]
         voice = STATE.voice_of.get(id(staff), 0)
-        printed = _has_clef_shape(staff)
-        carried = STATE.carry.get(voice)
-        forced = carried is not None and not printed
+        settled = STATE.known.get(id(staff))
+        printed = bool(settled) or _has_clef_shape(staff)
+        carried = settled or STATE.carry.get(voice)
+        forced = carried is not None and (bool(settled) or not printed)
         STATE.force = [ids for ids, _ in carried] if forced else None
         STATE.steps = []
         try:
@@ -252,12 +322,15 @@ def install() -> None:
             STATE.force = None
         opening = _opening(STATE.steps)
         names = [r for _, r in opening if r != "chord"]
-        if forced:
+        if settled:
+            STATE.carry[voice] = settled
+            eprint(f"Staff {index}: settled before, {', '.join(names)}")
+        elif forced:
             eprint(f"Staff {index}: no clef or key printed at its start, keeping the previous ones ({', '.join(names)})")
         elif names and names[0].startswith("clef"):
             STATE.carry[voice] = opening
             eprint(f"Staff {index}: reads {', '.join(names)}" + (" (printed)" if printed else " (first staff)"))
-        return _put_back_key(index, staff, result, opening, printed) if STATE.page else result
+        return _put_back_key(index, staff, result, opening, printed, bool(settled)) if STATE.page else result
 
     decoder_inference.ScoreDecoder.generate = generate
     main_module.predict_symbols = predict_symbols_and_keep_clefs

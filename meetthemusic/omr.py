@@ -22,7 +22,7 @@ from .analysis import parse_musicxml, reading_quality
 from .prepare import prepare
 from .config import Settings
 from .errors import AppError, ErrorCode
-from . import progress, trace
+from . import progress, starts, trace
 from .logging_setup import log_event, timed
 from .orientation import axis_candidates, rotate
 from .validation import to_png_bytes
@@ -41,6 +41,7 @@ class OmrAttempt:
     error: str | None = None
     printed: dict | None = None  # the clef and key homr saw printed at the start of a single-line page
     key_guess: int | None = None  # the key it read there without being sure anything is printed
+    staves: dict | None = None  # where every staff on the page is, for cutting it into rows (systems.placed)
 
     @property
     def usable(self) -> bool:
@@ -56,6 +57,7 @@ class OmrResult:
     attempts: list[OmrAttempt] = field(default_factory=list)
     printed: dict | None = None
     key_guess: int | None = None
+    staves: dict | None = None
 
 
 _TELLING = ("Staff ", "Staffs ", "Staves:", "Systems after", "Found ", "No staffs", "Time signature", "homr_run:", "Traceback")
@@ -77,21 +79,21 @@ def _homr_command(settings: Settings, path: Path) -> list[str]:
     return [str(python), str(Path(__file__).with_name("homr_run.py")), str(path)]
 
 
-def run_homr(img: Image.Image, settings: Settings, staves: int | None = None, page_layout: dict | None = None) -> tuple[str | None, int, str, dict | None]:
-    """Run homr on one image. Returns (musicxml or None, staffs found, log tail, printed layout). `staves` is the number of staves per system
+def run_homr(img: Image.Image, settings: Settings, staves: int | None = None, page_layout: dict | None = None, rotation: int = 0) -> tuple[str | None, int, str, dict | None, dict | None]:
+    """Run homr on one image. Returns (musicxml or None, staffs found, log tail, printed layout, where every staff is, as homr_run.py writes it). `staves` is the number of staves per system
     the page has (read from the photo); 1 tells homr not to pair staves into grand staves. `page_layout` (single-line pages only) is the
-    clef and key Claude read; homr then puts back the sharps and flats it forgot, and what it saw printed is returned last."""
+    clef and key Claude read; homr then puts back the sharps and flats it forgot, and what it saw printed is returned too."""
     with tempfile.TemporaryDirectory(prefix="mt-omr-") as tmp:
         path = Path(tmp) / "page.png"
         path.write_bytes(to_png_bytes(img))
-        report = Path(tmp) / "layout.json"
+        report, everything = Path(tmp) / "layout.json", Path(tmp) / "all-staves.json"
         try:
             started = time.perf_counter()
             proc = progress.run(
                 _homr_command(settings, path),
                 timeout=settings.homr_timeout_s,
                 cwd=tmp,
-                env={**os.environ, **({"MT_STAVES_PER_SYSTEM": str(staves)} if staves else {}),
+                env={**os.environ, "MT_ALL_STAVES_JSON": str(everything), **starts.for_page(rotation), **({"MT_STAVES_PER_SYSTEM": str(staves)} if staves else {}),
                      **({"MT_PAGE_LAYOUT": json.dumps(page_layout), "MT_LAYOUT_JSON": str(report)} if page_layout else {})},
             )
         except subprocess.TimeoutExpired as exc:
@@ -104,17 +106,18 @@ def run_homr(img: Image.Image, settings: Settings, staves: int | None = None, pa
         xml_path = path.with_suffix(".musicxml")
         xml = xml_path.read_text(encoding="utf-8") if proc.returncode == 0 and xml_path.exists() else None
         printed = json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
-        return xml, staffs, output[-2000:], printed
+        found = json.loads(everything.read_text(encoding="utf-8")) if everything.exists() else None
+        return xml, staffs, output[-2000:], printed, found
 
 
 def _attempt(img: Image.Image, rotation: int, settings: Settings, staves: int | None = None, page_layout: dict | None = None) -> OmrAttempt:
     with timed("omr_attempt", rotation=rotation) as log:
         page = prepare(img) if settings.prepare_pages else img
         trace.save(f"page-{rotation}.jpg", page)
-        xml, staffs, tail, printed = run_homr(page, settings, staves, page_layout)
+        xml, staffs, tail, printed, found = run_homr(page, settings, staves, page_layout, rotation)
         trace.save(f"page-{rotation}.musicxml", xml)
         guess = (printed or {}).get("key_guess")
-        attempt = OmrAttempt(rotation=rotation, musicxml=xml, staffs=staffs, printed=printed if guess is None else None, key_guess=guess)
+        attempt = OmrAttempt(rotation=rotation, musicxml=xml, staffs=staffs, printed=printed if guess is None else None, key_guess=guess, staves=found)
         if xml is None:
             attempt.error = "no staffs found" if "No staffs found" in tail else "homr failed"
         else:
@@ -193,4 +196,5 @@ def read_music(img: Image.Image, settings: Settings, upside_down_hint: bool | No
         attempts=attempts,
         printed=best.printed,
         key_guess=best.key_guess,
+        staves=best.staves,
     )

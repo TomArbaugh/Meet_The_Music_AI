@@ -143,8 +143,8 @@ class Settings(BaseSettings):
     # The public demo: a read-only Phoenix with chats we picked. The page links to it; nothing is sent there. Empty = no link.
     observability_url: str = ""
 
-    # Private copies (deploy/phoenix/private/keeper.py): a visitor can ask for a Phoenix of their own, and only then are their chats sent there. The
-    # key lets the app in; the site keeps it encrypted, like the signing secret. Both empty = no such button.
+    # Private copies (deploy/phoenix/private/keeper.py): visitors' chats are held there, each under its own visitor's key, for that visitor to look at, and
+    # deleted after 31 minutes without use. The key below lets this app send them.
     private_phoenix_url: str = ""
     private_phoenix_key: str = ""
 
@@ -188,7 +188,7 @@ class Settings(BaseSettings):
         if not self.soggy_notes_url.startswith("https://"):
             problems.append("MT_SOGGY_NOTES_URL must be an https:// address in production")
         if self.phoenix_url:
-            problems.append("MT_PHOENIX_URL is development only: a visitor's chats go to Phoenix only when they ask, to their own copy (MT_PRIVATE_PHOENIX_URL)")
+            problems.append("MT_PHOENIX_URL is development only: visitors' chats go only to their own private copy (MT_PRIVATE_PHOENIX_URL)")
         if self.private_phoenix_url and not (self.private_phoenix_url.startswith("https://") and len(self.private_phoenix_key) >= 32):
             problems.append("MT_PRIVATE_PHOENIX_URL must be an https:// address, with MT_PRIVATE_PHOENIX_KEY of at least 32 characters")
         if self.observability_url and not self.observability_url.startswith("https://"):

@@ -170,14 +170,15 @@ def private():
     from openinference.instrumentation.anthropic import AnthropicInstrumentor
     AnthropicInstrumentor().uninstrument()
     tracing._provider = tracing._tracer = tracing._private = tracing._settings = None
+    tracing._rest_until = 0.0
 
 
-async def call_with(key, path="/api/chat", app=streamed):
+async def call_with(key, path="/api/chat", app=streamed, chat=""):
     sent = []
 
     async def send(message):
         sent.append(message)
-    await tracing.TraceRequests(app)({"type": "http", "method": "POST", "path": path, "headers": [(b"x-phoenix-copy", key.encode())] if key else []}, None, send)
+    await tracing.TraceRequests(app)({"type": "http", "method": "POST", "path": path, "headers": ([(b"x-phoenix-copy", key.encode())] if key else []) + ([(b"x-phoenix-chat", chat.encode())] if chat else [])}, None, send)
     return sent
 
 
@@ -191,7 +192,7 @@ def test_each_visitors_chat_goes_to_their_own_copy_only(private):
     assert not tracing._private.waiting
 
 
-def test_a_visitor_without_a_copy_is_not_recorded(private):
+def test_a_message_without_a_key_is_not_recorded(private):
     for key, path in (("", "/api/chat"), ("not a key", "/api/chat"), (KEY_A, "/api/analyze"), (KEY_A, "/api/recheck")):
         asyncio.run(call_with(key, path))
     assert private == [] and not tracing._private.waiting
@@ -211,3 +212,25 @@ def test_production_needs_a_key_for_private_copies():
     Settings(**good, private_phoenix_key="k" * 40)
     with pytest.raises(ValueError, match="MT_PRIVATE_PHOENIX_URL"):
         Settings(**good)
+
+
+def test_a_chats_messages_are_kept_together(private):
+    chat = "0b6c3f0e-1111-4222-8333-944444444444"
+    asyncio.run(call_with(KEY_A, chat=chat))
+    asyncio.run(call_with(KEY_A, chat="no good/../"))
+    assert b"session.id" in private[0][2] and chat.encode() in private[0][2]
+    assert b"session.id" not in private[1][2]
+
+
+def test_a_keeper_that_does_not_answer_is_left_alone_for_a_while(private):
+    import httpx
+    asked = []
+
+    def dead(request):
+        asked.append(1)
+        raise httpx.ConnectError("no")
+    asyncio.run(call_with(KEY_A))
+    tracing._private.transport = httpx.MockTransport(dead)
+    for _ in range(3):
+        assert asyncio.run(call_with(KEY_B))[-1]["more_body"] is False
+    assert len(asked) == 1 and not tracing._private.waiting

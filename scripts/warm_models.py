@@ -41,6 +41,13 @@ def main() -> None:
         print(result.stdout[-500:], result.stderr[-1500:])
     # The reader may find nothing on a blank page; what matters is that its model files are now on disk.
     print("homr:", get_settings().homr_bin)
+    # homr's reader on the starts of the staves (meetthemusic/starts.py): the image must not ship if it can't run there.
+    from meetthemusic import starts  # noqa: PLC0415
+
+    seen = starts.look(page, None, get_settings())
+    if not seen:
+        raise SystemExit("the starts of the staves couldn't be read")
+    print("starts read:", len(seen))
 
 
 if __name__ == "__main__":

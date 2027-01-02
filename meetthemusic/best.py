@@ -193,6 +193,43 @@ def nothing_to_gain(page_xml: str, bar_beats: float | None, expected: int | None
     return good
 
 
+def _rows_with_changes(rows: list[list[Bars]]) -> set[int]:
+    """The rows (from 1) in which the clef, key or time of a staff changes. A misread one moves every note after it while the bars still add up,
+    so the numbers can't tell that such a row is right."""
+    out: set[int] = set()
+    now: dict[tuple[int, str], object] = {}
+    for tag, row in enumerate(rows, 1):
+        for k, bars in enumerate(row):
+            for m in bars:
+                for x in sorted(m.recurse().getElementsByClass((clef.Clef, key.KeySignature, meter.TimeSignature)), key=lambda x: float(x.getOffsetInHierarchy(m))):
+                    kind, says = ("clef", (x.sign, x.line, x.octaveChange)) if isinstance(x, clef.Clef) else ("key", x.sharps) if isinstance(x, key.KeySignature) else ("time", x.ratioString)
+                    if now.get((k, kind), says) != says:
+                        out.add(tag)
+                    now[k, kind] = says
+    return out
+
+
+def good_rows(page_xml: str, bar_beats: float | None, printed: list[int], staves: int, on_page: int = 0) -> tuple[dict[int, int], int]:
+    """({row: its bars} for the rows, counted from 1, that needn't be read again, how many rows were read): every bar of every staff adds up, no staff came out
+    empty, no clef, key or time changes and there are as many bars as Claude counted on that line. None of them when the rows can't be matched to the lines Claude saw, or a staff is missing."""
+    _score, parts = parts_of(page_xml)
+    lines = rows_of(parts)
+    if len(parts) != max(staves, 2) or len(lines) != len(printed) or on_page > len(parts) * len(lines):
+        return {}, len(lines)
+    rows, changing = [measure("page", line, bar_beats) for line in lines], _rows_with_changes(lines)
+    return {i: r.bars for i, (r, want) in enumerate(zip(rows, printed), 1) if i not in changing and r.bars == want and not r.wrong and all(
+        len(bars) == r.bars and any(map(_notes, bars)) and not any(map(_filled_out, bars)) for bars in r.staves)}, len(lines)
+
+
+def lines_as_xml(page_xml: str, wanted: set[int], bar_beats: float | None) -> dict[int, str]:
+    """{line: its music}, for some lines (counted from 1) of a page with one staff to a row. Without those where a short bar was filled out with hidden rests
+    or the clef, key or time changes."""
+    _score, parts = parts_of(page_xml)
+    rows = rows_of(parts[:1])
+    wanted = wanted - _rows_with_changes(rows)
+    return {i: join([[Row("page", line)]], bar_beats) for i, line in enumerate(rows, 1) if i in wanted and not any(map(_filled_out, line[0]))}
+
+
 def keep_page(page: list[Row], rows: list[Row], expected: int | None) -> bool:
     """Two readings that don't have the same rows can't be mixed: whether the whole page's is the one to keep. The one nearer to the number of bars Claude
     counted, then the one with more bars that add up, then more notes. When one has more staves than the other, the bars that add up decide, less those there are too many of."""
@@ -207,12 +244,14 @@ def keep_page(page: list[Row], rows: list[Row], expected: int | None) -> bool:
     return page_has >= rows_have
 
 
-def best_of_each(page_xml: str, pieces: dict[str, dict[int, str]], bar_beats: float | None, expected: int | None = None) -> Best | None:
+def best_of_each(page_xml: str, pieces: dict[str, dict[int, str]], bar_beats: float | None, expected: int | None = None, good: dict[int, int] | None = None) -> Best | None:
     """A page with a piano, and maybe a solo line above it. `pieces`: what the reading by rows gave, {"piano": {row: musicxml}, "solo": {...}}, rows counted
-    from 1; a solo that is "" isn't printed on that row. `expected`: the bars Claude counted on the page. None when the rows give nothing better, and the whole page's reading stays as it is."""
+    from 1; a solo that is "" isn't printed on that row. `expected`: the bars Claude counted on the page. None when the rows give nothing better, and the whole page's reading stays as it is.
+    `good`: the rows (from 1) the whole page's reading got right; those that weren't read again are taken from it."""
     count = max((t for read in pieces.values() for t in read), default=0)
     if not count:
         return None
+    count = max(count, *(good or [0]))
     score, parts = parts_of(page_xml)
     whole = rows_of(parts)
     kept = [score]

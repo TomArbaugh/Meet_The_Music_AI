@@ -491,7 +491,7 @@ def _bar_count_route(monkeypatch, said, first_bars, by_systems_bars, staves_per_
         async def vision(self, jpeg):
             return reading
 
-    def fake_systems(image, settings, bar_beats=None, staves=None, clef_name=None, clef_once=False, printed=None, page_lines=None):
+    def fake_systems(image, settings, bar_beats=None, staves=None, clef_name=None, clef_once=False, printed=None, page_lines=None, good=None):
         called["systems"] += 1
         called["beats"] = bar_beats
         if second is None:

@@ -4,8 +4,9 @@ On this computer (deploy/phoenix/record.sh): each photo, recheck, edit or chat m
 
 Off unless MT_PHOENIX_URL is set, which production refuses.
 
-On the live site (MT_PRIVATE_PHOENIX_URL): only for a visitor who asked for a private copy, and only their chats and corrections. Each message then names
-their copy in a header (COPY), and its trace goes there and nowhere else. For everyone else nothing is recorded at all. Photos are never sent: they are taken out here, before anything leaves the app.
+On the live site (MT_PRIVATE_PHOENIX_URL): chats and corrections only, from the first message. Each names its visitor by a key their browser made (COPY), and the
+trace waits under that key at the keeper (deploy/phoenix/private/keeper.py) until they ask to see it, or is deleted there. CHAT says which chat it belongs to, so
+Phoenix shows the messages together. Photos are never sent: they are taken out here, before anything leaves the app.
 
 So that a trace isn't lost if the app stops right after an answer, TraceRequests holds back
 the empty message that closes the answer until the trace is out. A streamed answer is all on the page by then; any other waits for the close.
@@ -34,7 +35,7 @@ _PHOTO = re.compile(r"[A-Za-z0-9+/]{1000,}={0,2}")  # base64: no word, chord or 
 _provider: Any = None
 _tracer: Any = None
 _rest_until = 0.0
-COPY = "x-phoenix-copy"
+COPY, CHAT = "x-phoenix-copy", "x-phoenix-chat"
 PRIVATE = {"/api/edit": "edit song", "/api/chat": "chat"}
 _private: "VisitorSpans | None" = None
 _settings: Settings | None = None
@@ -65,7 +66,8 @@ class VisitorSpans:
     async def send(self, trace_id: int, copy: str) -> None:
         from opentelemetry.exporter.otlp.proto.common.trace_encoder import encode_spans
         steps = self.waiting.pop(trace_id, None)
-        if not steps:
+        global _rest_until
+        if not steps or time.monotonic() < _rest_until:
             return
         try:
             body = await asyncio.to_thread(lambda: encode_spans(steps).SerializeToString())
@@ -74,22 +76,27 @@ class VisitorSpans:
             if sent.status_code != 200:
                 log_event("private_trace_not_sent", logging.WARNING, status=sent.status_code)
         except (httpx.HTTPError, TimeoutError) as exc:
-            log_event("private_trace_not_sent", logging.WARNING, error=type(exc).__name__)
+            _rest_until = time.monotonic() + REST_S  # the next visitors don't wait for it
+            log_event("private_trace_not_sent", logging.WARNING, error=type(exc).__name__, rest_s=REST_S)
+
+
+def _header(scope: Any, name: str, shape: str) -> str | None:
+    said = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k.lower() == name.encode()), "")
+    return said if re.fullmatch(shape, said) else None
 
 
 def _copy_named(scope: Any) -> str | None:
-    """The private copy this message is to be traced in, if the visitor has one."""
+    """The key this message's trace is kept under for its visitor."""
     if not (_settings and _settings.private_phoenix_url) or scope.get("path") not in PRIVATE:
         return None
-    named = next((v.decode("latin-1") for k, v in scope.get("headers", []) if k.lower() == COPY.encode()), "")
-    return named if re.fullmatch(r"[A-Za-z0-9_-]{43}", named) else None
+    return _header(scope, COPY, r"[A-Za-z0-9_-]{43}")
 
 
 _untraced: ContextVar[bool] = ContextVar("untraced", default=False)
 
 
 def start_private(settings: Settings, transport: Any = None) -> None:
-    """Get ready to trace for visitors who ask. Nothing is loaded until the first of them does."""
+    """Get ready to trace visitors' chats. Nothing is loaded until the first message."""
     global _settings
     _settings = settings if settings.private_phoenix_url and not settings.phoenix_url else None
     if _settings and transport is not None:
@@ -170,7 +177,7 @@ async def _send_now() -> None:
 
 
 class TraceRequests:
-    """One trace per request in TRACED, streamed answers included. With private copies, one per message of a visitor who has one."""
+    """One trace per request in TRACED, streamed answers included. With private copies, one per chat message that comes with a key."""
 
     def __init__(self, app):
         self.app = app
@@ -187,7 +194,8 @@ class TraceRequests:
         from opentelemetry import context, trace
         from opentelemetry.trace import Status, StatusCode
 
-        span = _tracer.start_span(name, context=context.Context() if copy else None, attributes={"openinference.span.kind": "CHAIN"})
+        chat = _header(scope, CHAT, r"[A-Za-z0-9-]{8,64}")
+        span = _tracer.start_span(name, context=context.Context() if copy else None, attributes={"openinference.span.kind": "CHAIN", **({"session.id": chat} if chat else {})})
         trace_id = span.get_span_context().trace_id
         if copy:
             _private.waiting[trace_id] = []
@@ -221,7 +229,7 @@ class TraceRequests:
             context.detach(token)
 
     async def _untraced(self, scope, receive, send):
-        """A visitor without a copy: nothing is recorded, not even in memory."""
+        """A message without a key: nothing is recorded, not even in memory."""
         from opentelemetry import context
         from opentelemetry.context import _SUPPRESS_INSTRUMENTATION_KEY
         token, mark = context.attach(context.set_value(_SUPPRESS_INSTRUMENTATION_KEY, True)), _untraced.set(True)

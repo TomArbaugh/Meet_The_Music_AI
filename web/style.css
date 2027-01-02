@@ -206,10 +206,10 @@ body.dragging .dropzone { border-color: var(--gold, #ffc857); }
 .sources a { color: var(--teal); text-decoration: none; }
 .sources a:hover, .sources a:focus-visible { text-decoration: underline; }
 .traced-note { margin: .5rem 0 0; font-size: .78rem; color: var(--muted); }
-#own-phoenix { display: flex; align-items: center; gap: .6rem; margin: .6rem 0 0; }
+#own-phoenix { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .6rem; margin: .6rem 0 0; }
 #own-phoenix[hidden] { display: none; }
 #own-phoenix-go { flex: none; padding: .35rem .8rem; font-size: .82rem; }
-#own-phoenix-note { margin: 0; font-size: .78rem; color: var(--muted); }
+#own-phoenix-note { flex: 1 1 15rem; margin: 0; font-size: .78rem; color: var(--muted); }
 .credit { margin: .5rem 0 0; font-size: .78rem; color: var(--muted); }
 .credit a { color: var(--teal); }
 

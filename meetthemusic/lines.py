@@ -200,6 +200,19 @@ def needs_second_look(first: Fit, printed: list[int], expected: int) -> str:
     return ""
 
 
+def good_lines(xml: str, clef: str | None, printed: list[int]) -> set[int]:
+    """The lines (counted from 1) that needn't be read again: every bar adds up and stands under the page's clef, and there are as many as Claude counted.
+    None when the lines can't be matched to the ones Claude counted."""
+    lines = line_bars(xml)
+    if len(lines) != len(printed):
+        return set()
+    bars = [b for line in lines for b in line]
+    home = clef or (bars[0].clef if bars else None)
+    under_it = any(home is None or b.clef is None or b.clef.startswith(home) for b in bars)  # if not one is, the clef was misread, not the bars
+    return {i for i, (line, want) in enumerate(zip(lines, printed), 1) if len(line) == want
+            and all(b.fits and not b.empty and (not under_it or home is None or b.clef is None or b.clef.startswith(home)) for b in line)}
+
+
 MOST_NOTES = 0.85
 
 

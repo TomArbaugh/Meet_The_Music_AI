@@ -69,6 +69,12 @@ def time_left() -> float:
     return now.limit - now.keep_back - (time.monotonic() - now.started)
 
 
+def until_the_end() -> float:
+    """Seconds until the reading is stopped, the part kept back included; infinite when it has no limit."""
+    now = _progress.get()
+    return float("inf") if now is None or now.limit is None else now.limit - (time.monotonic() - now.started)
+
+
 def keep_back(seconds: float) -> None:
     """From here on the note reader stops this many seconds before the time is up, so what has been read already can still be finished and shown."""
     if now := _progress.get():

@@ -7,11 +7,11 @@
   <title>Meet the Music</title>
   <link rel="preload" href="/fonts/shrikhand-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="/fonts/fonts.css">
-  <link rel="stylesheet" href="style.css?v=37">
+  <link rel="stylesheet" href="style.css?v=38">
   <script src="/vendor/opensheetmusicdisplay-3.0.0.min.js" defer></script>
   <script src="log.js?v=2" defer></script>
   <script src="playback.js?v=12" defer></script>
-  <script src="app.js?v=58" defer></script>
+  <script src="app.js?v=59" defer></script>
 </head>
 <body>
   <div class="liquid" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
@@ -88,8 +88,8 @@
       </form>
       <p class="traced-note">Your chat is recorded for up to 30 days for evaluation of the AI system. Please leave out personal details.</p>
       <div id="own-phoenix" hidden>
-        <button type="button" id="own-phoenix-go" class="ghost">Trace my chats</button>
-        <p id="own-phoenix-note" aria-live="polite"></p>
+        <button type="button" id="own-phoenix-go" class="ghost" disabled>See this chat in Phoenix</button>
+        <p id="own-phoenix-note">The full prompt, reply, cost and time behind each message. Only you can open it. Deleted after 31 minutes without use.</p>
       </div>
       <div id="chat-edge">
         <button type="button" id="chat-to-music" class="ghost">‹ Sheet music</button>

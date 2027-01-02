@@ -107,12 +107,13 @@ Every step writes a log line, and in development the files behind each reading a
 
 ### Private copies
 
-**Trace my chats** gives a visitor a Phoenix of their own. From then on their chats and corrections (never photos) are sent to it, with what they type, and nobody else's are. `deploy/phoenix/private/keeper.py` runs on the same server, at port 8443, and starts one Phoenix process per visitor, each with its own folder.
+**See this chat in Phoenix** opens a visitor's own Phoenix on the chat they are in. Every chat message and correction (never a photo) is sent to the server from the first one, with what they type, under a key their browser made. `deploy/phoenix/private/keeper.py`, at port 8443, holds it in memory and puts it into a Phoenix only when its visitor presses the button.
 
-- **Who can see it:** only the browser that asked, which holds the key. Other visitors can't; whoever runs the server could.
+- **Who can see it:** only the browser that made the key. Other visitors can't; whoever runs the server could.
 - **Looking only:** the keeper lets through reading, and refuses every change, Phoenix's API and its playground. The copies have no way out to the internet.
-- **Deleted after 31 minutes without use**, folder and all. Use is a chat, or a real click, key press, touch or scroll in a Phoenix tab that is being looked at (`private/use.html`). An open tab, a reload and Phoenix's own refreshing don't count. Every copy ends after 4 hours.
-- **Two at a time**, for anyone: two computers on the same internet connection can each have one. About 430 MB each. For more: a bigger server (`PHOENIX_SIZE=medium_3_0`, another `PHOENIX_NAME`) and higher `COPIES` and `mem_limit` in `compose.yaml`.
+- **Deleted after 31 minutes without use**, opened or not. Use is a chat, or a real click, key press, touch or scroll in a Phoenix tab that is being looked at (`private/use.html`). An open tab, a reload and Phoenix's own refreshing don't count. Every copy ends after 4 hours.
+- **Two open at a time**, for anyone, about 430 MB each. Both are kept running and empty so that they open at once; each is used by one visitor and then deleted. If both are taken, the chats stay held and a page says when a place comes free. For more: a bigger server (`PHOENIX_SIZE=medium_3_0`, another `PHOENIX_NAME`) and higher `COPIES` and `mem_limit` in `compose.yaml`.
+- **Deploy the server and the site together** (`setup.sh`, then `deploy.sh`) when `keeper.py` changes.
 - **Turn it on:** `deploy/phoenix/setup.sh` makes the server and the key (`/meetthemusic/phoenix-key`), then `PRIVATE_PHOENIX_URL=https://phoenix.meetthemusic.live:8443 deploy/deploy.sh you@example.com`. Later deploys keep it; `PRIVATE_PHOENIX_URL=` takes the button off.
 - Deleting a copy doesn't touch the app's own log (Logs, below).
 
@@ -127,6 +128,7 @@ Chat can look up explanations in a built-in library of [Open Music Theory, 2nd e
 - No examples: the chat prompt tells the model not to give, quote or point to the book's examples; examples come from the analysis of the piece or the model's own knowledge.
 - Photo check: before any note is read, and before any model is paid for, `meetthemusic/pagecheck.py` finds the staves and measures the photo. It puts right what it can, and only on a page that shows that fault: a page leaning 4 degrees or more is turned straight, a dim one is lit evenly, and a faint, far one is cropped from the full-size photo. If the photo is too blurry, has no staff lines to be seen, has heavy glare, or cuts off the side of the page, it answers `RETAKE_PHOTO` with what to do. The page has no way around it (the form field `anyway=true` skips the check, for tests). Turn it off with `MT_CHECK_PHOTOS=false`.
 - Page preparation: before the music reader sees a page, `meetthemusic/prepare.py` paints over printed words (titles, lyrics, credits, other languages) found by a local text finder (RapidOCR), keeping the words in `meetthemusic/music_terms.txt` (crescendo, ritardando...), numbers, and anything it isn't sure is a word. Nothing is cropped or resized. Turn it off with `MT_PREPARE_PAGES=false`. The reader itself runs through `meetthemusic/homr_run.py`, which carries the clef and key signature from the first staff to staves that print none.
+- Clef and key at the start of every staff (`meetthemusic/starts.py`, `starts_reader.py`): each staff's start is cut out along the white between the staves and read on its own by homr, first as it is, then softly sharpened if homr is less than 85% sure of the clef. Claude is only asked about the clef where homr is still unsure; homr always has the last word on the key. The notes are then read under those clefs and keys. The time signature comes from adding up the beats in the bars. On 14 test photos this got 75 of 82 clearly printed clefs and keys right with homr alone and 78 with Claude's clef check, with no wrong answers among them (`grading/left_side`, `app_check.py`).
 - Known weakness: questions that aren't about theory ("play bars 2-3", "what chord is in bar 3") can still pull in a loosely related passage, because the search has no hand-written rules for them. `tests/retrieval_cases.py` holds the test questions.
 - To rebuild the library: save the pages with `.venv/bin/python -I scripts/fetch_libretexts.py <empty folder>` (about 12 minutes: LibreTexts asks for one request every 5 seconds), then `.venv/bin/python -I scripts/build_library.py <that folder> kb/omt2.jsonl`, then `.venv/bin/python scripts/build_embeddings.py`.
 
@@ -147,7 +149,7 @@ Chat can look up explanations in a built-in library of [Open Music Theory, 2nd e
 | `meetthemusic/analysis.py` | music21: key, meter, Roman numerals, reading-quality score, playback timings |
 | `meetthemusic/llm.py` | Claude (Anthropic API or Bedrock): vision, topic guard, chat with `play_measures` tool |
 | `meetthemusic/prompts.py` | All prompts and the tool definition |
-| `meetthemusic/tracing.py` | Records Claude calls in Phoenix, without photos: in development every request, live only the chats of a visitor with a private copy |
+| `meetthemusic/tracing.py` | Records Claude calls in Phoenix, without photos: in development every request, live only chats, held for their own visitor |
 | `meetthemusic/signing.py` | HMAC-signs analyses so the browser can't alter the "facts" sent back to chat |
 | `web/` | Static front end: IndexedDB storage, score view (OpenSheetMusicDisplay), synth, chat |
 
