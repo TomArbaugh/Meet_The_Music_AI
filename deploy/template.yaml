@@ -128,6 +128,7 @@ Resources:
           MT_EMBEDDINGS: !Ref Embeddings
           MT_SOGGY_NOTES_URL: !Ref SoggyNotesUrl
           MT_READERS_AT_ONCE: "1"   # four at once run out of memory at this MemorySize, and one at a time is as fast on 1.7 CPUs
+          MT_SLOW_SERVER_MS: "55"   # a normal server should take 39 to 48 and a slow one 63 to 72 (worked out from the photo checks of 1 January 2027; see server_speed in the log)
           MT_RATE_LIMIT_PER_MINUTE: "20"
           MT_LOG_LEVEL: INFO
           MT_OBSERVABILITY_URL: !Ref ObservabilityUrl   # a link only: nothing is sent there

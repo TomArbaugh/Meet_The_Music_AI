@@ -165,9 +165,8 @@ td:nth-child(3) { color: var(--teal); }
 .eq i:nth-child(4) { animation-delay: -.15s; background: var(--gold); }
 @keyframes eq { from { height: 3px; } to { height: 12px; } }
 .np-controls { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
-#now-playing:not(.more) .np-options { display: none; }
 .np-options { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; order: -1; } /* left of ▶, so the buttons stay where they are */
-#np-more { padding: .4rem .85rem; font-size: .85rem; white-space: nowrap; }
+#np-more { display: none; padding: .4rem .85rem; font-size: .85rem; white-space: nowrap; } /* phones only */
 #np-more span { display: inline-block; transition: transform .15s; }
 #now-playing.more #np-more span { transform: rotate(180deg); }
 button.round { width: 2.5rem; height: 2.5rem; padding: 0; font-size: 1rem; display: grid; place-items: center; }
@@ -310,8 +309,9 @@ body.dragging .dropzone { border-color: var(--gold, #ffc857); }
   .np-title { font-size: .95rem; }
   .np-controls { display: contents; }
   button.round { width: 2.7rem; height: 2.7rem; min-height: 0; }
-  #np-more { min-height: 2.4rem; padding: .3rem .7rem; }
+  #np-more { display: inline-block; min-height: 2.4rem; padding: .3rem .7rem; }
   .np-options { order: 5; flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .9rem; }
+  #now-playing:not(.more) .np-options { display: none; }
   .field { font-size: .8rem; }
   .field input[type=number] { width: 3.4rem; padding: .3rem; }
   .field input[type=range] { width: 100%; min-width: 5rem; }

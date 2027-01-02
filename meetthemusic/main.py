@@ -47,7 +47,7 @@ from .llm import LLM, ChatTurn, VisionReading, ASKS_ITSELF
 from .logging_setup import configure_logging, log_event, request_id_var, timed, why
 from .omr import OmrResult, read_music
 from .orientation import axis_candidates, rotate
-from . import best, changes, confidence, edits, lines, progress, recheck, retries, serve, starts, stock, trace
+from . import best, changes, confidence, edits, lines, progress, recheck, retries, serve, speed, starts, stock, trace
 from .layout import Layout, apply_layout, drop_unprinted_clefs, drop_unproven_changes, fitting_time, from_reading as layout_from_reading
 from .barfix import drop_false_endings, drop_filler, pad_short_bars
 from .pagecheck import PhotoFault
@@ -286,16 +286,43 @@ async def _fresh_start() -> bool:
     return outcome == "ready"
 
 
-@app.post("/api/fresh")
-async def fresh() -> dict[str, bool]:
-    """The page asks this before it sends a photo."""
+HOLD_S, HOLD_LINE_S = 60.0, 2.0  # the longest a slow server keeps busy, and how often it says so meanwhile
+
+
+async def _slow_server() -> bool:
+    return await asyncio.to_thread(speed.is_slow, settings.slow_server_ms)
+
+
+async def _hold() -> AsyncIterator[str]:
+    """Keeps this server busy, so that Lambda gives the photo to another. It ends when the page lets go."""
+    until = time.monotonic() + HOLD_S
+    while time.monotonic() < until:
+        yield '{"slow": true}\n'
+        await asyncio.sleep(HOLD_LINE_S)
+
+
+class FreshRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+
+    any_server: bool = False  # the page has moved on often enough: a slow server will do
+
+
+@app.post("/api/fresh", response_model=None)
+async def fresh(body: FreshRequest) -> dict[str, bool] | StreamingResponse:
+    """The page asks this before it sends a photo. A slow server answers in lines of JSON for as long as the page listens, and isn't made fresh."""
+    if not body.any_server and await _slow_server():
+        log_event("slow_server_held")
+        return StreamingResponse(_hold(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
     return {"replaced": await _fresh_start()}
 
 
 @app.post("/api/analyze", response_model=AnalyzeResponse)
 async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of sheet music")],
                         anyway: Annotated[bool, Form(description="Read the photo even if it should be retaken")] = False,
-                        stream: Annotated[bool, Form(description="Answer in lines of JSON: how the reading is going, then the result")] = False):
+                        stream: Annotated[bool, Form(description="Answer in lines of JSON: how the reading is going, then the result")] = False,
+                        any_server: Annotated[bool, Form(description="Read the photo even on a slow server")] = True):
+    if not any_server and await _slow_server():  # the page asked another copy of the app. It asks again, which keeps this one busy, and sends the photo again
+        raise AppError(ErrorCode.SLOW_SERVER, "This server is slow. Please send the photo again.")
     if await _fresh_start():  # the page asked another copy of the app, or didn't ask. It sends the photo again
         raise AppError(ErrorCode.FRESH_START, "The app has just started over. Please send the photo again.")
     trace.begin(settings.log_dir)

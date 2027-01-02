@@ -101,6 +101,8 @@ class Settings(BaseSettings):
     # The most note readers running at once in this process; the others wait their turn (progress.run). 0 = no cap beyond the four each step starts.
     # Each takes about 1 GB, and four of them ran out of memory in 3,008 MB, so the Lambda runs one (deploy/template.yaml).
     readers_at_once: int = Field(default=0, ge=0)
+    # A server that takes longer than this over a short piece of work is slow, and the page sends its photo to another (meetthemusic/speed.py). 0 = never.
+    slow_server_ms: float = Field(default=0, ge=0)
     check_photos: bool = True  # look the photo over first: put right what can be, ask for a new one if it can't be read (meetthemusic/pagecheck.py)
     prepare_pages: bool = True  # erase words (not music terms) before reading; never crops or resizes (meetthemusic/prepare.py)
     # If more than this share of measures have the wrong length, retry upside down.

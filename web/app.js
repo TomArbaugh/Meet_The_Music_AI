@@ -84,7 +84,7 @@ const ERROR_TYPES = {
   OFF_TOPIC: "Off topic", RATE_LIMITED: "Too many requests", FORBIDDEN: "Not allowed", BUDGET_REACHED: "Monthly budget reached",
   VISITOR_LIMIT: "Daily limit reached", REQUEST_TOO_LARGE: "Request too large", LLM_NOT_CONFIGURED: "Model not set up",
   LLM_AUTH: "Model sign-in problem", MODEL_THROTTLED: "Model busy", MODEL_REFUSAL: "Model declined",
-  MODEL_UNAVAILABLE: "Model unavailable", INTERNAL: "Something went wrong", FRESH_START: "Please send it again", UNREACHABLE: "Couldn't reach the server", BUSY: "Still reading the last photo", ONE_PHOTO: "One photo at a time", NO_MENU_PASTE: "Can't paste from a menu", CLIPBOARD: "Clipboard not allowed",
+  MODEL_UNAVAILABLE: "Model unavailable", INTERNAL: "Something went wrong", FRESH_START: "Please send it again", SLOW_SERVER: "Please send it again", UNREACHABLE: "Couldn't reach the server", BUSY: "Still reading the last photo", ONE_PHOTO: "One photo at a time", NO_MENU_PASTE: "Can't paste from a menu", CLIPBOARD: "Clipboard not allowed",
 };
 const errorType = (err) => ERROR_TYPES[err?.code] || "Something went wrong";
 
@@ -269,7 +269,8 @@ $("view-switch").addEventListener("click", () => setView(document.body.dataset.v
 $("chat-to-music").addEventListener("click", () => setView("music"));
 document.body.dataset.view = "music";
 
-// The player shows the song, the bar and ▶ ■. The rest (bars, tempo, chords, swing and feel) waits behind its Options button.
+// On a phone the player shows the song, the bar and ▶ ■, and the rest (bars, tempo, chords, swing and feel) waits behind its Options button.
+// A computer has room for all of it.
 $("np-more").addEventListener("click", () => {
   const open = nowPlaying.classList.toggle("more");
   $("np-more").setAttribute("aria-expanded", String(open));
@@ -558,13 +559,8 @@ const WAIT_TEXT = {
   longer: "This page will take longer than usual. I'm still reading it…",
   reread: "This page is hard to read, so parts of it are being read again.",
 };
-// "2 more minutes and 15 more seconds": what is left of the three minutes a reading may take.
-function timeLeft(seconds) {
-  const s = Math.max(0, Math.ceil(seconds)), some = (n, unit) => `${n} more ${unit}${n === 1 ? "" : "s"}`;
-  return [Math.floor(s / 60) && some(Math.floor(s / 60), "minute"), (s % 60 || s === 0) && some(s % 60, "second")].filter(Boolean).join(" and ");
-}
-// The time now where the person is, such as "10:42 AM EST", from their own device.
-const clockTime = () => new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit", timeZoneName: "short" });
+// When a reading stops trying, where the person is, such as "10:45 AM EST". Rounded up to the minute, so it never stops before the time it gave.
+const stopTime = (seconds) => new Date(Math.ceil((Date.now() + seconds * 1000) / 60000) * 60000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit", timeZoneName: "short" });
 let readingAbort = null;
 
 // The lines of JSON the server sends while it reads a photo: { progress } many times, then { result } or { error }.
@@ -592,15 +588,35 @@ $("retake").addEventListener("click", () => {
   if (phone.matches) $("camera").click(); // on a phone the camera opens at once
 });
 
-// Every photo is read by a fresh copy of the app, which takes a few seconds to start if the last one has read a photo (meetthemusic/serve.py). The photo may
-// still reach another copy than the one that was asked: that one starts over too and says so, and the photo is sent again.
+// Every photo is read by a fresh copy of the app, which takes a few seconds to start if the last one has read a photo (meetthemusic/serve.py), and not on a
+// slow server if there is another (meetthemusic/speed.py). A slow one is kept busy until the photo has been taken, or it could be given the photo again. The
+// photo may still reach another copy than the one that was asked: that one says what is wrong with it, and the photo is sent again.
+const MOST_SLOW = 2; // after this many slow servers, any will do
+const MOST_SENDS = 4;
 async function sendPhoto(form, signal) {
-  await post("/api/fresh", "{}", signal);
-  for (let tries = 1; ; tries++) {
-    const res = await post("/api/analyze", form, signal);
-    if (res.ok) return res;
-    const error = (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
-    if (error.code !== "FRESH_START" || tries === 3) throw error;
+  const held = [];
+  const getReady = async () => {
+    for (;;) {
+      const any = held.length >= MOST_SLOW, hold = new AbortController();
+      signal.addEventListener("abort", () => hold.abort());
+      const res = await post("/api/fresh", JSON.stringify({ any_server: any }), hold.signal);
+      if (!res.ok || !res.headers.get("Content-Type")?.includes("ndjson")) return;
+      held.push(hold);
+      logAction("slow_server", { held: held.length });
+    }
+  };
+  try {
+    await getReady();
+    for (let sends = 1; ; sends++) {
+      form.set("any_server", String(held.length >= MOST_SLOW || sends >= MOST_SENDS - 1));
+      const res = await post("/api/analyze", form, signal);
+      if (res.ok) return res;
+      const error = (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
+      if (!["FRESH_START", "SLOW_SERVER"].includes(error.code) || sends === MOST_SENDS) throw error;
+      if (error.code === "SLOW_SERVER") await getReady();
+    }
+  } finally {
+    for (const hold of held) hold.abort();
   }
 }
 
@@ -620,7 +636,7 @@ async function readNewSong(file, hash) {
     if (!notice || notice === told) return;
     told = notice;
     logAction("wait_notice", { notice, seconds: Math.round((performance.now() - started) / 1000) });
-    const text = notice === "reread" ? `${clockTime()}: ${WAIT_TEXT.reread} I'll try for up to ${timeLeft(state.left)}.` : WAIT_TEXT[notice];
+    const text = notice === "reread" ? `${WAIT_TEXT.reread} I'll keep trying until ${stopTime(state.left)}.` : WAIT_TEXT[notice];
     setStatus(text);
     setBusy(text);
     show("retake", notice === "reread");

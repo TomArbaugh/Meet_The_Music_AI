@@ -1,4 +1,4 @@
-"""The fresh start after 46 minutes without use (meetthemusic/serve.py)."""
+"""The fresh start before every photo (meetthemusic/serve.py)."""
 import http.client
 import os
 import socket
