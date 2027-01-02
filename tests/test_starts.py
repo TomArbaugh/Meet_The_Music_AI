@@ -122,3 +122,26 @@ def test_every_staff_is_found_on_a_whole_page_and_on_one_cut_short(height):
     found = starts.find(page)
     assert [round(float(np.median(s.line(s.x, 2))) / 10) for s in found] == [round((top + 32) / 10) for top in tops]
     assert len(starts.starts(page, found, None)) == len(tops)
+
+
+def page_of(*keys, staves=3):
+    """A page of that many staves to a line, whose starts have these keys, top to bottom."""
+    found = [start(200 + 100 * i, seen("bass", .9, k)) for i, k in enumerate(keys)]
+    starts.settle(found, [], [])
+    starts.remember(found[::-1], 0)
+    return found
+
+
+def test_each_staff_of_a_line_has_its_own_key():
+    page_of(1, 3, 3, 1, 3, 3)
+    assert starts.keys_of_parts(3, 2) == [1, 3, 3]
+    assert starts.keys_of_parts(3, 3) == starts.keys_of_parts(3, 1) == [None] * 3  # a staff wasn't found: whose is whose isn't known
+    starts.remember([], 0)
+    assert starts.keys_of_parts(3, 2) == [None] * 3
+
+
+def test_an_unknown_start_gives_no_key():
+    found = [start(200, seen()), start(300, seen("treble", .9, 3))]
+    starts.settle(found, [], [])
+    starts.remember(found, 0)
+    assert starts.keys_of_parts(2, 1) == [None, 3]

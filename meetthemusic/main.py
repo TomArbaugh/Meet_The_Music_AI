@@ -351,9 +351,10 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
 
 PROGRESS_EVERY_S = 2.0
 CANNOT_READ = "I'm sorry, this picture cannot be read"
-LONGEST_READING_S = 180.0  # a photo that isn't read by then needs a better picture (Lambda's own limit, in deploy/template.yaml, is a little longer)
+LONGEST_READING_S = 300.0  # a photo that isn't read by then needs a better picture (Lambda's own limit, in deploy/template.yaml, is a little longer)
 FINISH_S = 20.0  # of those, kept for the last checks and the analysis once the notes are read
 LOOKS_DONE_S, CHANGES_DONE_S = 4.0, 11.0  # the last questions to Claude must be answered by this long before the end. They only check: unanswered, the reading is shown without them
+CLAUDE_STARTS_S = 90.0  # the longest the notes wait for Claude to name a clef that homr is unsure of
 LEAST_FOR_ROWS_S = 30.0  # with less time than this left, the page isn't cut into rows
 _stopping: set[asyncio.Task] = set()  # readings that were stopped and are winding down
 
@@ -367,7 +368,7 @@ class Again:
 
 async def _with_progress(reading, now: progress.Progress) -> AsyncIterator[str]:
     """One line of JSON every two seconds while the photo is read ({"progress": ...}), then {"result": ...} or {"error": ...}. If the person
-    goes away or stops it, or it isn't done in three minutes, the reading is stopped too."""
+    goes away or stops it, or it isn't done in five minutes, the reading is stopped too."""
     task = asyncio.create_task(reading)
     try:
         while not task.done():
@@ -375,7 +376,7 @@ async def _with_progress(reading, now: progress.Progress) -> AsyncIterator[str]:
             yield json.dumps({"progress": {**state, "left": round(max(LONGEST_READING_S - state["elapsed"], 0), 1)}}) + "\n"
             await asyncio.wait({task}, timeout=PROGRESS_EVERY_S)
             if not task.done() and now.state()["elapsed"] >= LONGEST_READING_S:
-                err = AppError(ErrorCode.OMR_TIMEOUT, "This photo couldn't be read in 3 minutes. Please take a better picture: closer, flat and in even light.")
+                err = AppError(ErrorCode.OMR_TIMEOUT, "This photo couldn't be read in 5 minutes. Please take a better picture: closer, flat and in even light.")
                 log_event("app_error", logging.WARNING, code=err.code.value, error_message=err.message, details=err.details)
                 yield json.dumps(err.to_dict(request_id_var.get(), PRODUCTION)) + "\n"
                 return  # the reading is stopped below
@@ -590,7 +591,7 @@ async def _read_photo(data: bytes, anyway: bool, again: Again | None = None) -> 
         if layout_notes:
             warn(warnings, "Layout set from the printed page", "; ".join(layout_notes))
             await run_in_threadpool(trace.stage, "layout", musicxml, notes=layout_notes)
-    musicxml, signs = await run_in_threadpool(drop_unproven_changes, musicxml, page)
+    musicxml, signs = await run_in_threadpool(drop_unproven_changes, musicxml, page, starts.keys_of_parts)
     musicxml, clefs_dropped = await run_in_threadpool(drop_unprinted_clefs, musicxml, page)
     signs["dropped"] += clefs_dropped
     log_event("signature_changes", **signs)
@@ -689,7 +690,7 @@ async def _settle_starts(found: list[starts.Start], claude, page, way: int) -> N
     starts.settle(found, [], [])
     unsure = [s for s in found if not s.by]
     if unsure and claude is not None:
-        looked = (await _in_time([asyncio.shield(claude)], LONGEST_READING_S / 2))[0]
+        looked = (await _in_time([asyncio.shield(claude)], CLAUDE_STARTS_S))[0]
         if isinstance(looked, tuple):
             on_page = await run_in_threadpool(staves_on, page)
             boxes = sorted(on_page.staves, key=lambda s: s.top + s.bottom) if on_page else []  # as recheck.start_pictures numbers them

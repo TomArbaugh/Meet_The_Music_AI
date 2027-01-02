@@ -172,9 +172,11 @@ def _apply_signatures(parts: list, sharps: int | None, time: tuple[int, int] | N
     return said
 
 
-def drop_unproven_changes(xml: str, page: changes.Page | None = None) -> tuple[str, dict]:
+def drop_unproven_changes(xml: str, page: changes.Page | None = None, printed_keys=None) -> tuple[str, dict]:
     """(the music without the changes of key or time that the notes don't agree with, what was kept and what was dropped). For the signatures that
-    apply_layout had nothing to say about, such as the keys of a page with several staves."""
+    apply_layout had nothing to say about, such as the keys of a page with several staves. `printed_keys(staves, lines)`: the key each staff is known to
+    start with, or None for one that isn't (starts.keys_of_parts). It opens that staff, whatever the note reader has there: a line where it missed the
+    staff is filled with rests, under the key of the staff below."""
     score = converter.parse(xml)
     parts = list(score.parts) if hasattr(score, "parts") and len(score.parts) else [score]
 
@@ -196,8 +198,9 @@ def drop_unproven_changes(xml: str, page: changes.Page | None = None) -> tuple[s
         dropped += [f"{a}/{b} at bar {i + 1}" for i, (a, b) in sorted({x for h in had for x in h} - set(times))]
         changes.write_times(parts, times)
     kept_keys = []
+    opening = printed_keys(len(parts), len(changes.line_starts(parts))) if printed_keys else [None] * len(parts)
     for k, part in enumerate(parts):
-        had_keys, keys = written(part, key.KeySignature, lambda s: s.sharps), changes.keys(part, None, page, k)
+        had_keys, keys = written(part, key.KeySignature, lambda s: s.sharps), changes.keys(part, opening[k], page, k)
         kept_keys.append(keys)
         if keys and had_keys != keys:
             altered = True

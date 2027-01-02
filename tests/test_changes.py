@@ -109,6 +109,25 @@ def test_a_page_with_several_staves_loses_only_the_changes_that_are_not_real():
     assert signs(out)[1] == [(1, 1)] and said["dropped"] == ["no sharps or flats at bar 3 of staff 1", "1 sharp at bar 5 of staff 1"]
 
 
+def test_a_solo_keeps_its_own_key_when_its_first_line_was_missed():
+    """Dragon 6: the solo is printed in G over a piano in A. The note reader missed it on the first line, which was filled with rests in the piano's key."""
+    solo = staff([(4, 1)] * 6, {1: "4/4"}, {1: 3, 5: 1})
+    for m in changes.bars_of(solo)[:4]:
+        for n in list(m.notes):
+            m.replace(n, note.Rest(quarterLength=1))
+    sharp = changes.bars_of(solo)[4]
+    for n in list(sharp.notes):
+        n.pitch = note.Note("C#4").pitch  # more like A than G
+    piano = staff([(4, 2)] * 6, {1: "4/4"}, {1: 3})
+    music = xml(solo, piano)
+    opens = lambda out: [changes.keys(p, None) for p in best.parts_of(out)[1]]  # noqa: E731
+    assert opens(drop_unproven_changes(music)[0])[0] == [(0, 3)]  # what went wrong
+    asked = []
+    out, _ = drop_unproven_changes(music, None, lambda staves, lines: asked.append((staves, lines)) or [1, 3])
+    assert opens(out) == [[(0, 1)], [(0, 3)]] and asked == [(2, 2)]
+    assert opens(drop_unproven_changes(music, None, lambda staves, lines: [None, None])[0])[0] == [(0, 3)]
+
+
 def test_nothing_is_touched_when_there_is_nothing_to_drop():
     music = xml(staff(beats(4, 4, 3, 3), {1: "4/4", 3: "3/4"}, {1: 0}))
     assert drop_unproven_changes(music)[0] is music

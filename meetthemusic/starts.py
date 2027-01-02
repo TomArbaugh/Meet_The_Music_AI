@@ -361,6 +361,17 @@ def for_page(rotation: int) -> dict[str, str]:
     return {"MT_STARTS": json.dumps({"by": "place", "starts": [{"line": s.line, "clef": s.clef, "sharps": s.sharps} for s in there]})} if there else {}
 
 
+def keys_of_parts(parts: int, lines: int) -> list[int | None]:
+    """The key printed at the start of each staff of a system, top staff first, on a page where every line has all its staves. It is the
+    first line's: a change further on is for changes.py to judge. None where it isn't known. A solo may be in another key
+    than the piano under it: one for a double bass tuned a tone higher is."""
+    now = _page.get()
+    found = sorted(now[0], key=lambda s: s.line[0][1]) if now else []
+    if not parts or len(found) != parts * lines:
+        return [None] * parts
+    return [found[k].sharps if found[k].clef else None for k in range(parts)]
+
+
 def near(x: float, y: float, space: float) -> Start | None:
     """The known start of the staff whose middle line is at this height there."""
     best = min(known(), key=lambda s: abs(s.y_at(x) - y), default=None)

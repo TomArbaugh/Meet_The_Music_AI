@@ -94,7 +94,7 @@ def test_the_page_hears_from_the_server_until_the_result(monkeypatch):
     r = _post(monkeypatch, read)
     got = _lines(r)
     assert r.status_code == 200 and len(got) >= 4 and all(set(g) == {"progress"} for g in got[:-1])
-    assert set(got[0]["progress"]) == {"elapsed", "longer", "reread", "left"} and got[0]["progress"]["left"] == pytest.approx(180, abs=1) and got[-1]["result"]["musicxml"] == song["musicxml"]
+    assert set(got[0]["progress"]) == {"elapsed", "longer", "reread", "left"} and got[0]["progress"]["left"] == pytest.approx(300, abs=1) and got[-1]["result"]["musicxml"] == song["musicxml"]
 
 
 def test_a_problem_found_while_reading_is_the_last_line(monkeypatch):
@@ -135,8 +135,8 @@ def test_a_reading_is_stopped_when_the_person_goes_away():
     assert asyncio.run(go()) == (True, [True], 0)
 
 
-def test_a_reading_that_is_not_done_in_three_minutes_asks_for_a_better_picture(monkeypatch):
-    assert main.LONGEST_READING_S == 180
+def test_a_reading_that_is_not_done_in_time_asks_for_a_better_picture(monkeypatch):
+    assert main.LONGEST_READING_S == 300
     ended = []
 
     async def slow(data, anyway):

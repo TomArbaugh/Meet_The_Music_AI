@@ -103,7 +103,7 @@ Resources:
       Architectures: [arm64]
       Role: !GetAtt AppRole.Arn
       MemorySize: 3008        # the most a new AWS account may use. It fits one note reader at a time (MT_READERS_AT_ONCE); CPU comes in proportion (1.7)
-      Timeout: 200            # the app itself stops a reading at 3 minutes and says so; this leaves it time to
+      Timeout: 320            # the app itself stops a reading at 5 minutes and says so; this leaves it time to
       EphemeralStorage: {Size: 1024}
       ReservedConcurrentExecutions: !If [CapConcurrency, !Ref ReservedConcurrency, !Ref "AWS::NoValue"]
       Environment:

@@ -559,6 +559,7 @@ async function analyzeFile(file, keepNotice = false) {
 // some of the page has to be read again ("reread").
 const TELL_LONGER_MS = 30000;
 const TELL_REREAD_MS = 45000;
+const GIVE_UP_MS = 180000; // from here on the button says "Give up?": the picture may be fine, and it has been a long wait
 const waitNotice = (ms, state) => state.reread && ms >= TELL_REREAD_MS ? "reread" : state.longer && ms >= TELL_LONGER_MS ? "longer" : null;
 const WAIT_TEXT = {
   longer: "This page will take longer than usual. I'm still reading it…",
@@ -587,10 +588,12 @@ async function readLines(res, onProgress) {
   }
 }
 
+const BETTER = "Take a better picture", GIVE_UP = "Give up?";
 $("retake").addEventListener("click", () => {
   if (!readingAbort) return;
+  const better = $("retake").textContent !== GIVE_UP;
   readingAbort.abort();
-  if (phone.matches) $("camera").click(); // on a phone the camera opens at once
+  if (better && phone.matches) $("camera").click(); // on a phone the camera opens at once
 });
 
 // Every photo is read by a fresh copy of the app, which takes a few seconds to start if the last one has read a photo (meetthemusic/serve.py), and not on a
@@ -651,7 +654,12 @@ async function readNewSong(file, hash, { tried = [], session: refused = null } =
   readingAbort = abort;
   const started = performance.now();
   let state = {}, told = null, stopped = false;
+  $("retake").textContent = BETTER;
   const timer = setInterval(() => {
+    if (performance.now() - started >= GIVE_UP_MS && $("retake").textContent !== GIVE_UP) {
+      $("retake").textContent = GIVE_UP;
+      show("retake", true);
+    }
     const notice = waitNotice(performance.now() - started, state);
     if (!notice || notice === told) return;
     told = notice;
@@ -659,7 +667,7 @@ async function readNewSong(file, hash, { tried = [], session: refused = null } =
     const text = notice === "reread" ? `${WAIT_TEXT.reread} I'll keep trying until ${stopTime(state.left)}.` : WAIT_TEXT[notice];
     setStatus(text);
     setBusy(text);
-    show("retake", notice === "reread");
+    show("retake", notice === "reread" || $("retake").textContent === GIVE_UP);
   }, 250);
   try {
     const res = await sendPhoto(form, abort.signal, tried);
@@ -700,7 +708,7 @@ async function readNewSong(file, hash, { tried = [], session: refused = null } =
   } finally {
     clearInterval(timer);
     readingAbort = null;
-    setStatus(stopped ? "Stopped. Add a better picture when you're ready." : null);
+    setStatus(stopped ? $("retake").textContent === GIVE_UP ? "Stopped." : "Stopped. Add a better picture when you're ready." : null);
     if (stopped) setTimeout(() => { if (!analyzing) setStatus(null); }, 6000);
     setBusy(null);
   }
