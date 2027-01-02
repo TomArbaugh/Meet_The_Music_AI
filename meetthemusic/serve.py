@@ -65,7 +65,9 @@ def _renew() -> str:
 def _app(port: int) -> None:
     import uvicorn
 
-    server = uvicorn.Server(uvicorn.Config("meetthemusic.main:app", access_log=False, timeout_graceful_shutdown=int(STOP_S)))
+    # A connection for every request. Lambda's adapter would keep one to use again, and after a fresh start it leads to an app that is gone: the photo sent
+    # next was lost that way.
+    server = uvicorn.Server(uvicorn.Config("meetthemusic.main:app", access_log=False, timeout_graceful_shutdown=int(STOP_S), headers=[("connection", "close")]))
 
     def tell() -> None:
         while not server.started:

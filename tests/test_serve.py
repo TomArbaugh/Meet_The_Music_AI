@@ -1,4 +1,5 @@
 """The fresh start after 46 minutes without use (meetthemusic/serve.py)."""
+import http.client
 import os
 import socket
 import subprocess
@@ -77,6 +78,9 @@ def test_a_used_app_is_replaced_and_an_unused_one_is_not(tmp_path):
                     break
             time.sleep(0.1)
         assert _ask(port, "/api/health") == 200  # waits in line until the app is up
+        kept = http.client.HTTPConnection("127.0.0.1", port, timeout=60)  # as Lambda's adapter asks: it would use its connection again
+        kept.request("GET", "/api/health")
+        assert kept.getresponse().getheader("connection") == "close"
         first = _children(keeper.pid)
         assert _ask(port, "/api/fresh", b"{}") == 200 and _children(keeper.pid) == first
         assert _ask(port, "/api/analyze", PHOTO, "multipart/form-data; boundary=x") == 400  # not a picture, but it was given one
