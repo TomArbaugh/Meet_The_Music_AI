@@ -84,7 +84,7 @@ const ERROR_TYPES = {
   OFF_TOPIC: "Off topic", RATE_LIMITED: "Too many requests", FORBIDDEN: "Not allowed", BUDGET_REACHED: "Monthly budget reached",
   VISITOR_LIMIT: "Daily limit reached", REQUEST_TOO_LARGE: "Request too large", LLM_NOT_CONFIGURED: "Model not set up",
   LLM_AUTH: "Model sign-in problem", MODEL_THROTTLED: "Model busy", MODEL_REFUSAL: "Model declined",
-  MODEL_UNAVAILABLE: "Model unavailable", INTERNAL: "Something went wrong", UNREACHABLE: "Couldn't reach the server", BUSY: "Still reading the last photo", ONE_PHOTO: "One photo at a time", NO_MENU_PASTE: "Can't paste from a menu", CLIPBOARD: "Clipboard not allowed",
+  MODEL_UNAVAILABLE: "Model unavailable", INTERNAL: "Something went wrong", FRESH_START: "Please send it again", UNREACHABLE: "Couldn't reach the server", BUSY: "Still reading the last photo", ONE_PHOTO: "One photo at a time", NO_MENU_PASTE: "Can't paste from a menu", CLIPBOARD: "Clipboard not allowed",
 };
 const errorType = (err) => ERROR_TYPES[err?.code] || "Something went wrong";
 
@@ -592,6 +592,18 @@ $("retake").addEventListener("click", () => {
   if (phone.matches) $("camera").click(); // on a phone the camera opens at once
 });
 
+// Every photo is read by a fresh copy of the app, which takes a few seconds to start if the last one has read a photo (meetthemusic/serve.py). The photo may
+// still reach another copy than the one that was asked: that one starts over too and says so, and the photo is sent again.
+async function sendPhoto(form, signal) {
+  await post("/api/fresh", "{}", signal);
+  for (let tries = 1; ; tries++) {
+    const res = await post("/api/analyze", form, signal);
+    if (res.ok) return res;
+    const error = (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
+    if (error.code !== "FRESH_START" || tries === 3) throw error;
+  }
+}
+
 async function readNewSong(file, hash) {
   show("empty", false);
   setStatus("Reading the music. This takes 10–60 seconds…");
@@ -614,8 +626,7 @@ async function readNewSong(file, hash) {
     show("retake", notice === "reread");
   }, 250);
   try {
-    const res = await post("/api/analyze", form, abort.signal);
-    if (!res.ok) throw (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
+    const res = await sendPhoto(form, abort.signal);
     const answer = await readLines(res, (progress) => { state = progress; });
     logAction("photo_read", { status: res.status, request_id: res.headers.get("x-request-id"), failed: answer?.error?.code || null });
     if (!answer) throw new Error("The connection closed before the reading was done.");

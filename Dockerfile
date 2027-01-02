@@ -31,4 +31,4 @@ COPY scripts/warm_models.py ./scripts/warm_models.py
 # Bake the OMR and OCR models in (Lambda's disk is read-only at run time). Settings are not needed for this step.
 RUN MT_ENV=development python scripts/warm_models.py
 
-CMD ["python", "-m", "uvicorn", "meetthemusic.main:app", "--host", "0.0.0.0", "--port", "8080", "--no-access-log"]
+CMD ["python", "-m", "meetthemusic.serve"]

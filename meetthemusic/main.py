@@ -1,6 +1,7 @@
 """Meet the Music: HTTP API and static web app.
 
     POST /api/analyze   photo → MusicXML + music21 analysis (+ signature for chat)
+    POST /api/fresh     a fresh app for the next photo
     POST /api/recheck   the same photo again, for the things the person says are wrong
     POST /api/edit      changes the person asked for in the chat
     POST /api/chat      streaming tutor reply (Server-Sent Events)
@@ -46,7 +47,7 @@ from .llm import LLM, ChatTurn, VisionReading, ASKS_ITSELF
 from .logging_setup import configure_logging, log_event, request_id_var, timed, why
 from .omr import OmrResult, read_music
 from .orientation import axis_candidates, rotate
-from . import best, changes, confidence, edits, lines, progress, recheck, retries, starts, stock, trace
+from . import best, changes, confidence, edits, lines, progress, recheck, retries, serve, starts, stock, trace
 from .layout import Layout, apply_layout, drop_unprinted_clefs, drop_unproven_changes, fitting_time, from_reading as layout_from_reading
 from .barfix import drop_false_endings, drop_filler, pad_short_bars
 from .pagecheck import PhotoFault
@@ -276,11 +277,29 @@ async def _read_upload(file: UploadFile, s: Settings) -> bytes:
     return data
 
 
+async def _fresh_start() -> bool:
+    """Replaces this app by a new one if it has read a photo, so none is read among what an earlier one left behind (serve.py). True if it was replaced."""
+    with_it = time.monotonic()
+    outcome = await asyncio.to_thread(serve.renew_if_used)
+    if outcome is not None:
+        log_event("server_cleared", logging.INFO if outcome == "ready" else logging.WARNING, outcome=outcome, duration_ms=round((time.monotonic() - with_it) * 1000))
+    return outcome == "ready"
+
+
+@app.post("/api/fresh")
+async def fresh() -> dict[str, bool]:
+    """The page asks this before it sends a photo."""
+    return {"replaced": await _fresh_start()}
+
+
 @app.post("/api/analyze", response_model=AnalyzeResponse)
 async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of sheet music")],
                         anyway: Annotated[bool, Form(description="Read the photo even if it should be retaken")] = False,
                         stream: Annotated[bool, Form(description="Answer in lines of JSON: how the reading is going, then the result")] = False):
+    if await _fresh_start():  # the page asked another copy of the app, or didn't ask. It sends the photo again
+        raise AppError(ErrorCode.FRESH_START, "The app has just started over. Please send the photo again.")
     trace.begin(settings.log_dir)
+    serve.used()
     log_event("upload", content_type=image.content_type, size_bytes=image.size)
     budget.check_song()  # this visitor's songs for the day (and a pause if the totals can't be read)
     check_declared_type(image.content_type, image.filename)
@@ -1019,6 +1038,7 @@ async def recheck_photo(image: Annotated[UploadFile, File(description="The page 
                         clef: Annotated[Literal["", "treble", "bass", "alto", "tenor"], Form(description="The clef the person says is printed")] = ""):
     """Answers in lines of JSON like a photo that is read: how it is going, then the result."""
     trace.begin(settings.log_dir)
+    serve.used()
     ticked = [c for c in recheck.CATEGORIES if c in {x.strip() for x in checks.split(",")}]
     if not ticked:
         raise AppError(ErrorCode.INVALID_REQUEST, "Choose at least one thing to check.")
