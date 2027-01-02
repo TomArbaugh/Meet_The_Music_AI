@@ -94,6 +94,15 @@ def test_a_used_app_is_replaced_and_an_unused_one_is_not(tmp_path):
                 break
             time.sleep(0.1)
         assert len(second) == 1 and second != first
+        for _ in range(4):  # a photo sent the moment the page hears of the fresh start must reach the new app: the old one would be cut off while it read
+            assert _ask(port, "/api/analyze", PHOTO, "multipart/form-data; boundary=x") == 400
+            assert _ask(port, "/api/fresh", b"{}") == 200
+        assert _ask(port, "/api/analyze", PHOTO, "multipart/form-data; boundary=x") == 400
+        for _ in range(100):
+            second = _children(keeper.pid)
+            if len(second) == 1:
+                break
+            time.sleep(0.1)
         os.kill(int(second[0]), 9)
         assert keeper.wait(10) != 0  # a crash still ends the whole thing, so Lambda starts over
     finally:

@@ -98,7 +98,12 @@ function setBusy(text) {
   busyTimer = setTimeout(() => show("busy", true), 150); // a switch that takes a blink needs no pinwheel
 }
 
+// The button under an error that sends the same photo to other servers. `photo`: { file, hash, tried, session }, or null for no button.
+let retry = null;
+function offerRetry(photo) { retry = photo; show("try-again", !!photo); }
+
 function setError(err) {
+  offerRetry(null);
   if (!err) { show("error", false); return; }
   logAction("error_shown", { code: err.code || null, request_id: err.request_id || null });
   const id = err.request_id ? ` (reference: ${err.request_id})` : "";
@@ -589,26 +594,27 @@ $("retake").addEventListener("click", () => {
 });
 
 // Every photo is read by a fresh copy of the app, which takes a few seconds to start if the last one has read a photo (meetthemusic/serve.py), and not on a
-// slow server if there is another (meetthemusic/speed.py). A slow one is kept busy until the photo has been taken, or it could be given the photo again. The
+// slow server, or one that has tried this photo, if there is another (meetthemusic/speed.py). Such a server is kept busy until the photo has been taken, or it could be given the photo again. The
 // photo may still reach another copy than the one that was asked: that one says what is wrong with it, and the photo is sent again.
-const MOST_SLOW = 2; // after this many slow servers, any will do
-const MOST_SENDS = 4;
-async function sendPhoto(form, signal) {
-  const held = [];
+const MOST_HELD = 2, MOST_HELD_AGAIN = 5; // after this many servers that won't do, any will. A photo that is tried again has to get past those that tried it
+const MOST_SENDS = 6;
+async function sendPhoto(form, signal, tried) {
+  const held = [], most = tried.length ? MOST_HELD_AGAIN : MOST_HELD, names = tried.slice(-20).join(",");
+  form.set("tried", names);
   const getReady = async () => {
     for (;;) {
-      const any = held.length >= MOST_SLOW, hold = new AbortController();
+      const any = held.length >= most, hold = new AbortController();
       signal.addEventListener("abort", () => hold.abort());
-      const res = await post("/api/fresh", JSON.stringify({ any_server: any }), hold.signal);
+      const res = await post("/api/fresh", JSON.stringify({ any_server: any, tried: names }), hold.signal);
       if (!res.ok || !res.headers.get("Content-Type")?.includes("ndjson")) return;
       held.push(hold);
-      logAction("slow_server", { held: held.length });
+      logAction("server_held", { held: held.length });
     }
   };
   try {
     await getReady();
     for (let sends = 1; ; sends++) {
-      form.set("any_server", String(held.length >= MOST_SLOW || sends >= MOST_SENDS - 1));
+      form.set("any_server", String(held.length >= most || sends >= MOST_SENDS - 1));
       const res = await post("/api/analyze", form, signal);
       if (res.ok) return res;
       const error = (await res.json().catch(() => null))?.error || { message: `Server error (${res.status}).` };
@@ -620,7 +626,21 @@ async function sendPhoto(form, signal) {
   }
 }
 
-async function readNewSong(file, hash) {
+// What another server might still get right. Anything else is about the picture, or a limit.
+const WORTH_ANOTHER = ["CANNOT_READ", "OMR_TIMEOUT", "OMR_FAILED", "ANALYSIS_FAILED", "INTERNAL", "UNREACHABLE", "FRESH_START", "SLOW_SERVER", undefined];
+
+$("try-again").addEventListener("click", async () => {
+  if (analyzing || !retry) return;
+  const photo = retry;
+  logAction("photo_tried_again", { servers: photo.tried.length });
+  setError(null);
+  analyzing = true;
+  try { await readNewSong(photo.file, photo.hash, photo); }
+  finally { analyzing = false; setBusy(null); }
+});
+
+// The last part is for a photo that is tried again: the names of the servers that tried it, and the song if it was turned down.
+async function readNewSong(file, hash, { tried = [], session: refused = null } = {}) {
   show("empty", false);
   setStatus("Reading the music. This takes 10–60 seconds…");
   setBusy("Reading the music. This takes 10–60 seconds…");
@@ -642,7 +662,8 @@ async function readNewSong(file, hash) {
     show("retake", notice === "reread");
   }, 250);
   try {
-    const res = await sendPhoto(form, abort.signal);
+    const res = await sendPhoto(form, abort.signal, tried);
+    if (res.headers.get("x-server")) tried = [...tried, res.headers.get("x-server")];
     const answer = await readLines(res, (progress) => { state = progress; });
     logAction("photo_read", { status: res.status, request_id: res.headers.get("x-request-id"), failed: answer?.error?.code || null });
     if (!answer) throw new Error("The connection closed before the reading was done.");
@@ -664,14 +685,17 @@ async function readNewSong(file, hash) {
       music_signature: body.music_signature,
       playback: body.playback,
       history: [],
-      ...(answer.reading ? { not_opened: true } : {}),
+      ...(refused ? { id: refused.id, created: refused.created, history: refused.history } : {}), // it takes the place of the one that was turned down
+      ...(answer.reading ? { not_opened: true, photo: file, tried } : {}), // the photo itself is kept only while it may be tried again
     };
     await saveSession(session);
     await openSession(session);
   } catch (err) {
     stopped = abort.signal.aborted;
-    if (stopped) { logAction("reading_stopped", { seconds: Math.round((performance.now() - started) / 1000) }); if (!current) show("empty", true); return; }
-    setError(err instanceof Error ? { code: "UNREACHABLE" } : err);
+    if (stopped) { logAction("reading_stopped", { seconds: Math.round((performance.now() - started) / 1000) }); if (refused) await openSession(refused); else if (!current) show("empty", true); return; }
+    const error = err instanceof Error ? { code: "UNREACHABLE" } : err;
+    setError(error);
+    if (WORTH_ANOTHER.includes(error.code)) offerRetry({ file, hash, tried, session: refused });
     if (!current) show("empty", true);
   } finally {
     clearInterval(timer);
@@ -751,11 +775,14 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("stoc
 // ---------- A picture that was turned down ------------------------------------------------
 const CANNOT_READ = "I'm sorry, this picture cannot be read";
 
+// It is opened after all: the photo kept for another try is no longer needed.
+function settle(session) { for (const key of ["not_opened", "photo", "tried"]) delete session[key]; }
+
 // They know it will be wrong, and want it all the same. The reading is already here, so nothing is sent or read again.
 async function openAnyway(session) {
   if (!session.not_opened) return;
   logAction("opened_anyway", { title: session.title, weak: session.analysis.turned_down.map((w) => w.category).join(",") });
-  delete session.not_opened;
+  settle(session);
   await saveSession(session);
   if (current?.id === session.id) await openSession(session);
 }
@@ -781,6 +808,7 @@ async function openSession(session) {
     player.stop();
     show("now-playing", false);
     setError({ code: "CANNOT_READ", message: CANNOT_READ });
+    if (session.photo) offerRetry({ file: session.photo, hash: session.hash, tried: session.tried, session });
     renderMessages();
     updateSwitch();
     enableChat(true);
@@ -1085,7 +1113,7 @@ async function changeSong(session, url, body, signal, lines) {
   const { analysis, signature, musicxml, music_signature, playback, text, changed = true } = answer.result;
   if (changed) {
     Object.assign(session, { analysis, signature, musicxml, music_signature, playback });
-    delete session.not_opened; // a picture that was turned down opens with the change they asked for
+    settle(session); // a picture that was turned down opens with the change they asked for
   }
   return { text, changed };
 }

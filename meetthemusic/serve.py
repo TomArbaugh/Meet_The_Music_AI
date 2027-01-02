@@ -26,6 +26,7 @@ STOP_S = 10.0  # the longest the old one may take to end
 LINK = "MT_SERVE_LINK"  # the number of the open file the app and this program talk through
 
 _one = threading.Lock()
+_server: Any = None  # the web server this app runs in, when this program started it
 _used = False  # whether this app has been given a photo
 
 
@@ -48,6 +49,13 @@ def renew_if_used() -> str | None:
         _one.release()
 
 
+def stop_listening() -> None:
+    """Called on the server's own loop when a new app is ready, before the page is told. Ending takes a moment, and a photo that came in meanwhile was
+    taken by this app and cut off STOP_S later. What is waiting in line goes to the new app, which listens on the same port."""
+    for listener in getattr(_server, "servers", ()):
+        listener.close()
+
+
 def _renew() -> str:
     with socket.socket(fileno=os.dup(int(os.environ[LINK]))) as link:
         link.settimeout(START_S + 10)
@@ -65,9 +73,13 @@ def _renew() -> str:
 def _app(port: int) -> None:
     import uvicorn
 
+    from meetthemusic import serve  # the copy of this module that the app uses: this one is "__main__"
+
     # A connection for every request. Lambda's adapter would keep one to use again, and after a fresh start it leads to an app that is gone: the photo sent
     # next was lost that way.
     server = uvicorn.Server(uvicorn.Config("meetthemusic.main:app", access_log=False, timeout_graceful_shutdown=int(STOP_S), headers=[("connection", "close")]))
+
+    serve._server = server
 
     def tell() -> None:
         while not server.started:

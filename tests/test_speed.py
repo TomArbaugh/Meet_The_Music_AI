@@ -17,6 +17,7 @@ NO_PICTURE = {"image": ("x.jpg", b"not an image" * 20, "image/jpeg")}
 @pytest.fixture(autouse=True)
 def server(monkeypatch, tmp_path):
     """A server that was never measured, with an app that has read nothing."""
+    monkeypatch.setattr(speed, "name", lambda: "aaaaaaaaaaaa")
     monkeypatch.setattr(speed, "_note", lambda: tmp_path / "speed")
     monkeypatch.setattr(serve, "_used", False)
     monkeypatch.setattr(main.settings, "slow_server_ms", 68)
@@ -61,7 +62,7 @@ def test_a_slow_server_keeps_busy_and_is_not_made_fresh(monkeypatch):
     r = TestClient(main.app).post("/api/fresh", json={})
     assert r.headers["content-type"].startswith("application/x-ndjson")
     lines = [json.loads(line) for line in r.text.splitlines()]
-    assert len(lines) >= 2 and all(line == {"slow": True} for line in lines)
+    assert len(lines) >= 2 and all(line == {"held": "slow"} for line in lines)
 
 
 @pytest.mark.parametrize("ms, body", [(40, {}), (82, {"any_server": True})])
@@ -75,3 +76,24 @@ def test_a_photo_that_reaches_a_slow_server_is_sent_back(monkeypatch, any_server
     takes(monkeypatch, 82)
     r = TestClient(main.app).post("/api/analyze", files=NO_PICTURE, data={"any_server": any_server} if any_server else {})
     assert r.json()["error"]["code"] == code  # a page that doesn't know how to move on gets its photo read
+
+
+def test_a_server_that_tried_the_photo_passes_it_on(monkeypatch):
+    takes(monkeypatch, 40)
+    client, tried = TestClient(main.app), "bbbbbbbbbbbb,aaaaaaaaaaaa"
+    assert json.loads(client.post("/api/fresh", json={"tried": tried}).text.splitlines()[0]) == {"held": "tried"}
+    assert client.post("/api/fresh", json={"tried": "bbbbbbbbbbbb"}).json() == {"replaced": False}
+    assert client.post("/api/fresh", json={"tried": tried, "any_server": True}).json() == {"replaced": False}
+    sent = lambda names: client.post("/api/analyze", files=NO_PICTURE, data={"any_server": "false", "tried": names}).json()["error"]["code"]
+    assert sent(tried) == "SLOW_SERVER" and sent("bbbbbbbbbbbb") == "INVALID_IMAGE"
+    assert client.post("/api/fresh", json={"tried": "x; rm"}).status_code == 400
+
+
+def test_a_server_keeps_its_name(monkeypatch, tmp_path):
+    monkeypatch.undo()
+    monkeypatch.setattr(speed.tempfile, "gettempdir", lambda: str(tmp_path))
+    speed.name.cache_clear()
+    first = speed.name()
+    speed.name.cache_clear()  # as after a fresh start
+    assert speed.name() == first and re.fullmatch(main.SERVER_NAMES, first)
+    speed.name.cache_clear()

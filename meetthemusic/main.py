@@ -281,6 +281,8 @@ async def _fresh_start() -> bool:
     """Replaces this app by a new one if it has read a photo, so none is read among what an earlier one left behind (serve.py). True if it was replaced."""
     with_it = time.monotonic()
     outcome = await asyncio.to_thread(serve.renew_if_used)
+    if outcome == "ready":
+        serve.stop_listening()
     if outcome is not None:
         log_event("server_cleared", logging.INFO if outcome == "ready" else logging.WARNING, outcome=outcome, duration_ms=round((time.monotonic() - with_it) * 1000))
     return outcome == "ready"
@@ -289,15 +291,21 @@ async def _fresh_start() -> bool:
 HOLD_S, HOLD_LINE_S = 60.0, 2.0  # the longest a slow server keeps busy, and how often it says so meanwhile
 
 
-async def _slow_server() -> bool:
-    return await asyncio.to_thread(speed.is_slow, settings.slow_server_ms)
+SERVER_NAMES = r"^([0-9a-f]{12}(,[0-9a-f]{12}){0,19})?$"
 
 
-async def _hold() -> AsyncIterator[str]:
+async def _pass_on(tried: str) -> str | None:
+    """Why the photo should go to another server, if it should. `tried`: the names of those that have read it, separated by commas."""
+    if speed.name() in tried.split(","):
+        return "tried"
+    return "slow" if await asyncio.to_thread(speed.is_slow, settings.slow_server_ms) else None
+
+
+async def _hold(why: str) -> AsyncIterator[str]:
     """Keeps this server busy, so that Lambda gives the photo to another. It ends when the page lets go."""
     until = time.monotonic() + HOLD_S
     while time.monotonic() < until:
-        yield '{"slow": true}\n'
+        yield json.dumps({"held": why}) + "\n"
         await asyncio.sleep(HOLD_LINE_S)
 
 
@@ -305,14 +313,16 @@ class FreshRequest(BaseModel):
     model_config = {"extra": "forbid"}
 
     any_server: bool = False  # the page has moved on often enough: a slow server will do
+    tried: str = Field(default="", max_length=300, pattern=SERVER_NAMES)
 
 
 @app.post("/api/fresh", response_model=None)
 async def fresh(body: FreshRequest) -> dict[str, bool] | StreamingResponse:
-    """The page asks this before it sends a photo. A slow server answers in lines of JSON for as long as the page listens, and isn't made fresh."""
-    if not body.any_server and await _slow_server():
-        log_event("slow_server_held")
-        return StreamingResponse(_hold(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+    """The page asks this before it sends a photo. A server that is slow, or has tried this photo, answers in lines of JSON
+    to keep busy, and isn't made fresh."""
+    if not body.any_server and (why := await _pass_on(body.tried)):
+        log_event("server_held", reason=why)
+        return StreamingResponse(_hold(why), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
     return {"replaced": await _fresh_start()}
 
 
@@ -320,9 +330,10 @@ async def fresh(body: FreshRequest) -> dict[str, bool] | StreamingResponse:
 async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of sheet music")],
                         anyway: Annotated[bool, Form(description="Read the photo even if it should be retaken")] = False,
                         stream: Annotated[bool, Form(description="Answer in lines of JSON: how the reading is going, then the result")] = False,
-                        any_server: Annotated[bool, Form(description="Read the photo even on a slow server")] = True):
-    if not any_server and await _slow_server():  # the page asked another copy of the app. It asks again, which keeps this one busy, and sends the photo again
-        raise AppError(ErrorCode.SLOW_SERVER, "This server is slow. Please send the photo again.")
+                        any_server: Annotated[bool, Form(description="Read the photo even on a slow server")] = True,
+                        tried: Annotated[str, Form(description="Servers that have tried this photo", max_length=300, pattern=SERVER_NAMES)] = ""):
+    if not any_server and await _pass_on(tried):  # the page asked another copy of the app. It asks again, which keeps this one busy, and sends the photo again
+        raise AppError(ErrorCode.SLOW_SERVER, "Another server should read this. Please send the photo again.")
     if await _fresh_start():  # the page asked another copy of the app, or didn't ask. It sends the photo again
         raise AppError(ErrorCode.FRESH_START, "The app has just started over. Please send the photo again.")
     trace.begin(settings.log_dir)
@@ -333,7 +344,8 @@ async def analyze_photo(image: Annotated[UploadFile, File(description="Photo of 
     data = await _read_upload(image, settings)
     if stream:
         now = progress.begin(LONGEST_READING_S)
-        return StreamingResponse(_with_progress(_read_photo(data, anyway), now), media_type="application/x-ndjson", headers={"Cache-Control": "no-store"})
+        return StreamingResponse(_with_progress(_read_photo(data, anyway), now), media_type="application/x-ndjson",
+                                 headers={"Cache-Control": "no-store", "x-server": speed.name()})
     return await _read_photo(data, anyway)
 
 

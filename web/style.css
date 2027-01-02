@@ -95,6 +95,7 @@ select option { background: var(--stage-2); }
 @keyframes spin { to { transform: rotate(360deg); } }
 .file-input { position: absolute; width: 1px; height: 1px; opacity: 0; overflow: hidden; pointer-events: none; }
 /* A pinwheel over the page while a song is being opened or read */
+#try-again { align-self: flex-start; }
 .busy { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1rem;
   background: rgba(20, 12, 34, .62); backdrop-filter: blur(2px); color: var(--ink); font-weight: 600; text-align: center; padding: 1rem; }
 .busy.hidden { display: none; }

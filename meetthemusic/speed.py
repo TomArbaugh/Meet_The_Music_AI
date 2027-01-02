@@ -1,14 +1,17 @@
 """Tells a slow server from a normal one before it is given a photo.
 
 Lambda runs each copy of the app on a server of Amazon's choosing, and now and then one is much slower. On 1 January 2027 one took 1.7 times as long as the
-others over every step, so Dragon 6 ran out of time there and was refused, while two others read it. The slow ones have an older processor (0xd0c in the log, against 0xd40). Such a server stays slow, and restarting the app
-doesn't move it. So the page moves on instead: a slow server says so and keeps busy, and Lambda has to give the photo to another (main.py, sendPhoto in app.js).
+others over every step, so Dragon 6 ran out of time there and was refused, while two others read it. The slow ones have an
+older processor (0xd0c in the log, against 0xd40). Such a server stays slow, and restarting the app doesn't move it. So the page moves on instead: a slow
+server says so and keeps busy, and Lambda has to give the photo to another (main.py, sendPhoto in app.js). A photo that is tried again moves on in the same
+way from the servers that have tried it, which are known by a name.
 
 The test is the app's own search for staves, on a small page drawn here: the same kind of work a photo needs, so it slows down with it.
 """
 from __future__ import annotations
 
 import os
+import secrets
 import tempfile
 import time
 from functools import lru_cache
@@ -49,6 +52,18 @@ def measure() -> float:
 def _note() -> Path:
     """Where the measurement is kept: on the server's own disk, so that it outlives a fresh start of the app (serve.py)."""
     return Path(tempfile.gettempdir()) / "mt-server-speed"
+
+
+@lru_cache(maxsize=1)
+def name() -> str:
+    """This server's name: random, and kept on its disk, so that it is the same after a fresh start of the app."""
+    path = Path(tempfile.gettempdir()) / "mt-server-name"
+    try:
+        if not path.exists():
+            path.write_text(secrets.token_hex(6))
+        return path.read_text()
+    except OSError:
+        return secrets.token_hex(6)
 
 
 def _known() -> float | None:
