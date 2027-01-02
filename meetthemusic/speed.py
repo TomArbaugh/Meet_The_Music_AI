@@ -1,7 +1,7 @@
 """Tells a slow server from a normal one before it is given a photo.
 
 Lambda runs each copy of the app on a server of Amazon's choosing, and now and then one is much slower. On 1 January 2027 one took 1.7 times as long as the
-others over every step, so Dragon 6 ran out of time there and was refused, while two others read it. Such a server stays slow, and restarting the app
+others over every step, so Dragon 6 ran out of time there and was refused, while two others read it. The slow ones have an older processor (0xd0c in the log, against 0xd40). Such a server stays slow, and restarting the app
 doesn't move it. So the page moves on instead: a slow server says so and keeps busy, and Lambda has to give the photo to another (main.py, sendPhoto in app.js).
 
 The test is the app's own search for staves, on a small page drawn here: the same kind of work a photo needs, so it slows down with it.
